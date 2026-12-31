@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Terminal UI for Claude Code agents: live sessions and searchable history"
+license = "MIT"
 repository = "https://github.com/AlfonsoUceda/dogwatch"
 publish = false
 

@@ -52,3 +52,7 @@ The index is a cache in your user cache directory (`dogwatch/`), readable only b
 holds conversation text, which can include secrets that appeared in a session. Deleting it
 is safe. When Claude Code deletes a transcript (after 30 days by default, see
 `cleanupPeriodDays`), it leaves the index too.
+
+## Licence
+
+[MIT](LICENSE)
