@@ -8,6 +8,7 @@ past session, searchable across all your projects.
 - **See who needs you.** Agents waiting for a permission or an answer come first, then the
   ones still working, then the finished ones.
 - **Jump in and out.** `enter` attaches to an agent. Detach, and you are back in dogwatch.
+- **See where your tokens go.** Usage by session and by project, with subagents, models and days.
 - **Find that old conversation.** Search the full text of your past sessions, step through
   the matches, and resume the one you were looking for.
 
@@ -33,6 +34,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | - | - |
 | `enter` | Attach to the agent, or resume the past session |
 | `/` | Search every conversation; `ctrl+n` and `ctrl+p` step through matches |
+| `u` | Show the tokens used, by session or by project |
 | `n` | Start a background agent |
 | `l`, `x` | Show an agent's logs, or stop it (asks first) |
 | `tab` | Switch between the list and the conversation; in a search, keep to one project |
@@ -47,6 +49,18 @@ Type a few words, or the start of them. dogwatch lists the sessions that contain
 newest first, and opens each one at the match.
 
 ![A search for "session cookie" with two sessions found and the matches highlighted](docs/search.png)
+
+## Usage
+
+Press `u` to see which sessions used the most tokens. `tab` switches to projects, `enter` on a
+project shows its sessions, and `t` changes the period.
+
+![Tokens used by each project, and by kind, model and day for the selected one](docs/usage.png)
+
+The numbers come from the transcripts, so they cover the sessions that Claude Code still
+keeps. The work of subagents counts towards the session that started them. Most tokens are
+usually cache reads, the conversation so far being read again on each turn, which cost much less than the
+others. dogwatch shows tokens, not money or how much of your plan is left.
 
 ## From scripts
 
@@ -75,6 +89,7 @@ keep more history, raise `cleanupPeriodDays` in your Claude Code settings.
 | `src/agents.rs` | Reads live agents from `claude agents --json`, the documented interface |
 | `src/transcript.rs` | Parses `~/.claude/projects` transcripts. The format is internal to Claude Code, so only this file knows it |
 | `src/index.rs` | Keeps a SQLite full-text index, reading only what was appended |
+| `src/usage.rs`, `src/usage_ui.rs` | Add up and draw the usage screen |
 | `src/app.rs` | What the screen shows and what each key does |
 | `src/ui.rs`, `src/theme.rs` | Draw it |
 | `src/tui.rs` | Event loop, and background refresh every two seconds |

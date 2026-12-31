@@ -3,6 +3,7 @@
 use crate::agents::{self, Agent, Phase};
 use crate::index::{Index, Message, Session};
 use crate::open;
+use crate::usage::Screen;
 use anyhow::Result;
 use chrono::{DateTime, Local, TimeZone};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -92,6 +93,8 @@ pub struct App {
     pub past: usize,
     pub selected: usize,
     pub search: Option<Search>,
+    /// Set while the usage screen is shown.
+    pub usage: Option<Screen>,
     pub dialog: Dialog,
     pub reading: bool,
     pub notice: Option<String>,
@@ -120,6 +123,7 @@ impl App {
             past: 0,
             selected: 0,
             search: None,
+            usage: None,
             dialog: Dialog::None,
             reading: false,
             notice: None,
@@ -156,6 +160,9 @@ impl App {
 
     /// Rebuilds the list from the agents and the index, keeping the selection.
     pub fn reload(&mut self) -> Result<()> {
+        if let Some(usage) = &mut self.usage {
+            usage.load(&self.index, &self.agents)?;
+        }
         let key = self.current().map(|i| i.key.clone());
         let query = self.query().to_string();
         let sessions = self.index.search(&query)?;
@@ -309,6 +316,10 @@ impl App {
             return Ok(self.dialog_key(key.code, ctrl));
         }
 
+        if self.usage.is_some() {
+            return self.usage_key(key.code);
+        }
+
         // The same everywhere.
         match key.code {
             KeyCode::PageUp => return Ok(self.scroll_to(top.saturating_sub(page.max(2) - 1))),
@@ -331,6 +342,11 @@ impl App {
                 self.reading = false;
                 self.search_again()?;
             }
+            KeyCode::Char('u') => {
+                let mut usage = Screen::default();
+                usage.load(&self.index, &self.agents)?;
+                self.usage = Some(usage);
+            }
             KeyCode::Tab => self.reading = !self.reading,
             KeyCode::Esc => self.reading = false,
             KeyCode::Up | KeyCode::Char('k') if self.reading => {
@@ -351,6 +367,32 @@ impl App {
                 self.dialog = Dialog::NewAgent { prompt: String::new(), dirs, dir: 0 };
             }
             _ => {}
+        }
+        Ok(Action::None)
+    }
+
+    fn usage_key(&mut self, code: KeyCode) -> Result<Action> {
+        let today = self.now.date_naive();
+        let Some(usage) = &mut self.usage else { return Ok(Action::None) };
+        match code {
+            KeyCode::Char('q') => return Ok(Action::Quit),
+            KeyCode::Char('?') => self.dialog = Dialog::Help,
+            KeyCode::Esc | KeyCode::Char('u') => {
+                if code == KeyCode::Char('u') || !usage.back() {
+                    self.usage = None;
+                }
+            }
+            KeyCode::Enter => {
+                let Some(id) = usage.enter(today) else { return Ok(Action::None) };
+                match self.items.iter().position(|i| i.session.as_ref().is_some_and(|s| s.id == id)) {
+                    Some(i) => {
+                        self.select(i)?;
+                        return Ok(self.open());
+                    }
+                    None => return Ok(self.say("It has no conversation to open.".into())),
+                }
+            }
+            _ => usage.key(code, today),
         }
         Ok(Action::None)
     }

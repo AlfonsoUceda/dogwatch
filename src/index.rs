@@ -1,7 +1,8 @@
 //! SQLite index over the transcripts. It is a cache: it can be deleted at any time, and
 //! a session leaves it when Claude Code removes the transcript.
 
-use crate::transcript::{self, Role};
+use crate::transcript::{self, Role, Tokens, Usage};
+use crate::usage::Used;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use std::collections::{HashMap, HashSet};
@@ -11,7 +12,7 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 /// Most messages loaded into the preview at once.
 const PREVIEW_LIMIT: i64 = 1500;
 
@@ -61,6 +62,7 @@ impl Index {
         if version != SCHEMA_VERSION {
             tx.execute_batch(
                 "DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS messages; DROP TABLE IF EXISTS sessions;
+                 DROP TABLE IF EXISTS usage; DROP TABLE IF EXISTS agent_files;
                  CREATE TABLE sessions(
                    row INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, id TEXT NOT NULL,
                    cwd TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '',
@@ -72,6 +74,15 @@ impl Index {
                  CREATE INDEX messages_session ON messages(session, id);
                  CREATE VIRTUAL TABLE fts USING fts5(
                    text, content='messages', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
+                 CREATE TABLE usage(
+                   id TEXT NOT NULL, session INTEGER NOT NULL, at INTEGER NOT NULL, model TEXT NOT NULL,
+                   subagent INTEGER NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL,
+                   cache_write INTEGER NOT NULL, cache_read INTEGER NOT NULL,
+                   PRIMARY KEY (id, session)) WITHOUT ROWID;
+                 CREATE INDEX usage_session ON usage(session);
+                 CREATE TABLE agent_files(
+                   path TEXT PRIMARY KEY, session INTEGER NOT NULL, offset INTEGER NOT NULL);
+                 CREATE INDEX agent_files_session ON agent_files(session);
                  CREATE TRIGGER messages_added AFTER INSERT ON messages BEGIN
                    INSERT INTO fts(rowid, text) VALUES (new.id, new.text); END;
                  CREATE TRIGGER messages_removed AFTER DELETE ON messages BEGIN
@@ -91,6 +102,9 @@ impl Index {
         for path in &files {
             // One unreadable transcript should not hide all the others.
             changed |= self.update(path).unwrap_or(false);
+            for agent in subagents(path) {
+                changed |= self.update_subagent(path, &agent).unwrap_or(false);
+            }
         }
         let known: Vec<(i64, String)> = {
             let mut q = self.db.prepare("SELECT row, path FROM sessions")?;
@@ -101,6 +115,8 @@ impl Index {
             if !present.contains(&path) {
                 let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute("DELETE FROM messages WHERE session = ?", [row])?;
+                tx.execute("DELETE FROM usage WHERE session = ?", [row])?;
+                tx.execute("DELETE FROM agent_files WHERE session = ?", [row])?;
                 tx.execute("DELETE FROM sessions WHERE row = ?", [row])?;
                 tx.commit()?;
                 changed = true;
@@ -136,6 +152,7 @@ impl Index {
         if offset > size {
             // The file was rewritten, so start over.
             tx.execute("DELETE FROM messages WHERE session = ?", [row])?;
+            tx.execute("DELETE FROM usage WHERE session = ? AND subagent = 0", [row])?;
             tx.execute(
                 "UPDATE sessions SET cwd='', branch='', title='', prompt='', updated_at=0 WHERE row = ?",
                 [row],
@@ -179,6 +196,9 @@ impl Index {
                     params![at, row],
                 )?;
             }
+            if let Some(usage) = &entry.usage {
+                add_usage(&tx, row, entry.at, usage, false)?;
+            }
             for (role, text) in &entry.messages {
                 tx.prepare_cached("INSERT INTO messages(session, role, text) VALUES (?, ?, ?)")?
                     .execute(params![row, role.as_str(), text])?;
@@ -195,6 +215,83 @@ impl Index {
         tx.execute("UPDATE sessions SET offset = ? WHERE row = ?", params![offset, row])?;
         tx.commit()?;
         Ok(offset != start)
+    }
+
+    /// Adds the tokens of a subagent to the session that started it.
+    fn update_subagent(&mut self, session: &Path, path: &Path) -> Result<bool> {
+        let key = path.to_string_lossy().into_owned();
+        let mut file = File::open(path)?;
+        let size = file.metadata()?.len() as i64;
+        let stored = |db: &Connection| {
+            db.query_row("SELECT offset FROM agent_files WHERE path = ?", [&key], |r| r.get::<_, i64>(0))
+                .optional()
+        };
+        if stored(&self.db)? == Some(size) {
+            return Ok(false);
+        }
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: i64 =
+            tx.query_row("SELECT row FROM sessions WHERE path = ?", [session.to_string_lossy()], |r| {
+                r.get(0)
+            })?;
+        // Reading a rewritten file again is harmless: each answer is stored once.
+        let start = stored(&tx)?.filter(|offset| *offset <= size).unwrap_or(0);
+        let mut offset = start;
+        file.seek(SeekFrom::Start(offset as u64))?;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line)?;
+            if n == 0 || line.last() != Some(&b'\n') {
+                break;
+            }
+            offset += n as i64;
+            let entry = transcript::parse_line(&String::from_utf8_lossy(&line)).unwrap_or_default();
+            if let Some(usage) = &entry.usage {
+                add_usage(&tx, row, entry.at, usage, true)?;
+            }
+        }
+        tx.execute("INSERT OR REPLACE INTO agent_files VALUES (?, ?, ?)", params![key, row, offset])?;
+        tx.commit()?;
+        Ok(offset != start)
+    }
+
+    /// Tokens per session, day, model, and whether a subagent used them. An answer that was
+    /// copied into a fork counts only for the session that was indexed first.
+    pub fn usage(&self) -> Result<Vec<Used>> {
+        let mut q = self.db.prepare_cached(
+            "SELECT session, date(at / 1000, 'unixepoch', 'localtime') AS day, model, subagent,
+                    sum(input), sum(output), sum(cache_write), sum(cache_read)
+             FROM usage u
+             WHERE NOT EXISTS (SELECT 1 FROM usage o WHERE o.id = u.id AND o.session < u.session)
+             GROUP BY session, day, model, subagent",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok(Used {
+                session: r.get(0)?,
+                day: r.get::<_, String>(1)?.parse().unwrap_or_default(),
+                model: r.get(2)?,
+                subagent: r.get(3)?,
+                tokens: Tokens {
+                    input: r.get(4)?,
+                    output: r.get(5)?,
+                    cache_write: r.get(6)?,
+                    cache_read: r.get(7)?,
+                },
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Every session, also those without a conversation to show.
+    pub fn sessions(&self) -> Result<Vec<Session>> {
+        let mut q = self.db.prepare_cached(
+            "SELECT row, id, cwd, branch, CASE WHEN title <> '' THEN title ELSE prompt END, updated_at
+             FROM sessions",
+        )?;
+        let rows = q.query_map([], session_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Sessions where every word of the query appears somewhere, newest first.
@@ -275,6 +372,30 @@ impl Index {
     }
 }
 
+/// The lines of one answer can report less than its last line does, so keep the most.
+fn add_usage(db: &Connection, session: i64, at: Option<i64>, usage: &Usage, subagent: bool) -> Result<()> {
+    let t = &usage.tokens;
+    db.prepare_cached(
+        "INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id, session) DO UPDATE SET
+           input = max(input, excluded.input), output = max(output, excluded.output),
+           cache_write = max(cache_write, excluded.cache_write),
+           cache_read = max(cache_read, excluded.cache_read)",
+    )?
+    .execute(params![
+        usage.id,
+        session,
+        at.unwrap_or(0),
+        usage.model,
+        subagent,
+        t.input,
+        t.output,
+        t.cache_write,
+        t.cache_read
+    ])?;
+    Ok(())
+}
+
 fn session_from_row(r: &rusqlite::Row) -> rusqlite::Result<Session> {
     Ok(Session {
         row: r.get(0)?,
@@ -320,6 +441,23 @@ fn transcripts(projects: &Path) -> Result<Vec<PathBuf>> {
         out.extend(files.flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "jsonl")));
     }
     Ok(out)
+}
+
+/// Transcripts of a session's subagents: `<session>/subagents/**/*.jsonl` next to its own.
+fn subagents(session: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut dirs = vec![session.with_extension("").join("subagents")];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "jsonl") {
+                out.push(path);
+            }
+        }
+    }
+    out
 }
 
 /// Transcripts can hold secrets, so the copy in the index is readable by its owner only.
@@ -438,6 +576,39 @@ mod tests {
         append(&dir.join("s1.jsonl"), &(moved.clone() + &line("user", "b", 2) + &moved));
         index.refresh().unwrap();
         assert_eq!(index.by_id("s1").unwrap().unwrap().cwd, "/work/shop");
+    }
+
+    #[test]
+    fn counts_each_answer_once_with_its_subagents() {
+        let (_tmp, mut index, dir) = setup();
+        let answer = |id: &str, output: i64, sidechain: bool| {
+            let line = serde_json::json!({"type": "assistant", "isSidechain": sidechain, "cwd": "/work/shop",
+                "timestamp": "2026-12-31T10:00:00Z", "message": {"id": id, "model": "claude-opus-5-6",
+                "content": [], "usage": {"input_tokens": 1, "output_tokens": output}}});
+            format!("{line}\n")
+        };
+        let total = |index: &Index| index.usage().unwrap().iter().map(|u| u.tokens.total()).sum::<i64>();
+        // Two lines of one answer, where the first was written before the answer ended.
+        append(&dir.join("s1.jsonl"), &(answer("m1", 5, false) + &answer("m1", 99, false)));
+        index.refresh().unwrap();
+        assert_eq!(total(&index), 100);
+
+        let sub = dir.join("s1/subagents");
+        fs::create_dir_all(&sub).unwrap();
+        append(&sub.join("agent-a.jsonl"), &answer("m2", 49, true));
+        assert!(index.refresh().unwrap());
+        assert!(!index.refresh().unwrap());
+        assert_eq!(total(&index), 150);
+        assert_eq!(index.usage().unwrap().iter().filter(|u| u.subagent).count(), 1);
+
+        // A fork starts with a copy of the conversation.
+        append(&dir.join("s2.jsonl"), &(answer("m1", 99, false) + &answer("m3", 9, false)));
+        index.refresh().unwrap();
+        assert_eq!(total(&index), 160);
+
+        fs::remove_file(dir.join("s1.jsonl")).unwrap();
+        index.refresh().unwrap();
+        assert_eq!(total(&index), 110);
     }
 
     #[cfg(unix)]

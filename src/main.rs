@@ -6,6 +6,8 @@ mod theme;
 mod transcript;
 mod tui;
 mod ui;
+mod usage;
+mod usage_ui;
 
 use agents::Agent;
 use anyhow::{Context, Result, bail};

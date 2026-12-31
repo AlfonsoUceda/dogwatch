@@ -5,6 +5,7 @@ use crate::app::{App, Dialog, Group, Item};
 use crate::index::terms;
 use crate::theme::theme;
 use crate::transcript::Role;
+use crate::usage_ui;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -30,13 +31,13 @@ pub struct View {
     match_line: Option<usize>,
 }
 
-fn plain() -> Style {
+pub fn plain() -> Style {
     Style::new().fg(theme().text)
 }
-fn dim() -> Style {
+pub fn dim() -> Style {
     Style::new().fg(theme().dim)
 }
-fn bold(style: Style) -> Style {
+pub fn bold(style: Style) -> Style {
     style.add_modifier(Modifier::BOLD)
 }
 
@@ -51,20 +52,32 @@ pub fn draw(frame: &mut Frame, app: &mut App, view: &mut View) {
     let body = Rect::new(0, 2, w, h - 4);
     let rule = Style::new().fg(theme().rule);
     let line = "─".repeat(w as usize);
-    header(frame, app, Rect::new(1, 0, w - 2, 1));
+    if app.usage.is_some() {
+        usage_ui::header(frame, app, Rect::new(1, 0, w - 2, 1));
+    } else {
+        header(frame, app, Rect::new(1, 0, w - 2, 1));
+    }
     frame.render_widget(Line::styled(line.clone(), rule), Rect::new(0, 1, w, 1));
     frame.render_widget(Line::styled(line, rule), Rect::new(0, h - 2, w, 1));
 
     if w < NARROW {
         let conversation = Rect::new(1, body.y, w - 2, body.height);
-        if app.reading || !matches!(app.dialog, Dialog::None | Dialog::Stop { .. }) {
+        let help = matches!(app.dialog, Dialog::Help);
+        if app.usage.is_some() && !help {
+            usage_ui::narrow(frame, app, conversation);
+        } else if app.reading || !matches!(app.dialog, Dialog::None | Dialog::Stop { .. }) {
             right(frame, app, view, conversation);
         } else {
             list(frame, app, view, body);
         }
     } else {
         let left = if w >= 100 { 40 } else { 33 };
-        list(frame, app, view, Rect::new(0, body.y, left, body.height));
+        let pane = Rect::new(0, body.y, left, body.height);
+        if app.usage.is_some() {
+            usage_ui::list(frame, app, pane);
+        } else {
+            list(frame, app, view, pane);
+        }
         for y in 1..h - 1 {
             let joint = if y == 1 {
                 "┬"
@@ -81,7 +94,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, view: &mut View) {
 }
 
 /// One row with text on both ends. The right end wins when they do not fit.
-fn ends(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) -> Line<'static> {
+pub fn ends(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) -> Line<'static> {
     let right_width: usize = right.iter().map(Span::width).sum();
     let mut spans = fit(left, width.saturating_sub(right_width + usize::from(right_width > 0)));
     let used: usize = spans.iter().map(Span::width).sum();
@@ -91,7 +104,7 @@ fn ends(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) -> Li
 }
 
 /// Cuts styled text to a width, ending it with an ellipsis when something is lost.
-fn fit(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
+pub fn fit(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
     if spans.iter().map(Span::width).sum::<usize>() <= width {
         return spans;
     }
@@ -164,6 +177,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         }
         (Dialog::NewAgent { .. }, _) => hints(&[("enter", "start"), ("esc", "cancel")]),
         (Dialog::Help, _) => hints(&[("any key", "close")]),
+        _ if app.usage.is_some() => usage_ui::keys(app),
         (_, Some(s)) => hints(&[
             ("enter", "resume"),
             ("ctrl+n/p", "next, previous match"),
@@ -177,8 +191,9 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             ("enter", "open"),
             ("l", "logs"),
             ("x", "stop"),
-            ("n", "new agent"),
+            ("n", "new"),
             ("/", "search"),
+            ("u", "usage"),
             ("tab", "pane"),
             ("?", "help"),
         ]),
@@ -186,7 +201,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Line::from(fit(keys, area.width as usize)), area);
 }
 
-fn hints(keys: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
+pub fn hints(keys: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
     let mut out = Vec::new();
     for (i, (key, what)) in keys.iter().enumerate() {
         if i > 0 {
@@ -224,7 +239,7 @@ fn waiting(item: &Item) -> (String, String) {
     }
 }
 
-fn folder(path: &str) -> String {
+pub fn folder(path: &str) -> String {
     path.trim_end_matches('/').rsplit('/').next().unwrap_or(path).to_string()
 }
 
@@ -380,6 +395,9 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
         }
         _ => {}
     }
+    if app.usage.is_some() {
+        return usage_ui::detail(frame, app, area);
+    }
     let Some(item) = app.current() else { return };
     let width = area.width as usize;
 
@@ -527,6 +545,7 @@ fn help(frame: &mut Frame, area: Rect) {
         ("x", "stop an agent, asks first"),
         ("n", "start a new agent"),
         ("/", "search every conversation"),
+        ("u", "tokens used, by session and project"),
         ("tab", "switch between the two panes"),
         ("pgup pgdn", "scroll the conversation"),
         ("q", "quit; agents keep running"),
