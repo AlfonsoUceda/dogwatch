@@ -13,8 +13,13 @@ use ratatui::widgets::{Block, Paragraph};
 use unicode_normalization::char::decompose_canonical;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+#[path = "ui_changes.rs"]
+mod changes;
+
 /// Below this width the two panes do not fit side by side, so one is shown at a time.
 const NARROW: u16 = 64;
+/// Below this width, reading a diff takes the whole window.
+const DIFF_ALONE: u16 = 140;
 /// Width of the speaker column in the conversation.
 const SPEAKER: usize = 7;
 
@@ -28,6 +33,7 @@ pub struct View {
     laid_out: Option<(u64, usize)>,
     lines: Vec<Line<'static>>,
     match_line: Option<usize>,
+    changes: changes::Layout,
 }
 
 fn plain() -> Style {
@@ -55,7 +61,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, view: &mut View) {
     frame.render_widget(Line::styled(line.clone(), rule), Rect::new(0, 1, w, 1));
     frame.render_widget(Line::styled(line, rule), Rect::new(0, h - 2, w, 1));
 
-    if w < NARROW {
+    if w < NARROW || (w < DIFF_ALONE && app.reading && app.showing_changes()) {
         let conversation = Rect::new(1, body.y, w - 2, body.height);
         if app.reading || !matches!(app.dialog, Dialog::None | Dialog::Stop { .. }) {
             right(frame, app, view, conversation);
@@ -170,14 +176,22 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             ("tab", if s.project.is_some() { "all projects" } else { "this project" }),
             ("esc", "clear"),
         ]),
+        _ if app.reading && app.showing_changes() => hints(&[
+            ("↑↓", "scroll"),
+            ("←→", "file"),
+            ("enter", "open agent"),
+            ("tab", "list"),
+            ("d", "conversation"),
+        ]),
         _ if app.reading => {
             hints(&[("↑↓", "scroll"), ("g/G", "start, end"), ("enter", "open"), ("tab", "back to list")])
         }
         _ => hints(&[
             ("enter", "open"),
+            ("d", "diff"),
             ("l", "logs"),
             ("x", "stop"),
-            ("n", "new agent"),
+            ("n", "new"),
             ("/", "search"),
             ("tab", "pane"),
             ("?", "help"),
@@ -380,6 +394,10 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
         }
         _ => {}
     }
+    if app.showing_changes() {
+        (view.top, view.page) = changes::draw(frame, app, &mut view.changes, area);
+        return;
+    }
     let Some(item) = app.current() else { return };
     let width = area.width as usize;
 
@@ -523,6 +541,8 @@ fn help(frame: &mut Frame, area: Rect) {
     let rows = [
         ("↑ ↓  j k", "move, or scroll the conversation"),
         ("enter", "open the agent, or resume"),
+        ("d", "show what an agent changed"),
+        ("←→", "next, previous file of a diff"),
         ("l", "show an agent's logs"),
         ("x", "stop an agent, asks first"),
         ("n", "start a new agent"),

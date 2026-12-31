@@ -2,6 +2,7 @@
 
 use crate::agents::{self, Agent};
 use crate::app::{Action, App, Pause};
+use crate::changes::{self, Changes, Target};
 use crate::index::Index;
 use crate::ui::{self, View};
 use anyhow::{Context, Result, bail};
@@ -26,6 +27,7 @@ enum Update {
     /// A pass over the transcripts ended; says whether it changed anything.
     Indexed(Result<bool>),
     Stopped(Result<()>),
+    Changes(Target, Result<Changes>),
 }
 
 pub fn run(claude: PathBuf, open_index: impl Fn() -> Result<Index>) -> Result<()> {
@@ -57,7 +59,7 @@ pub fn run(claude: PathBuf, open_index: impl Fn() -> Result<Index>) -> Result<()
 
     let mut terminal = ratatui::init();
     let _ = execute!(io::stdout(), EnableBracketedPaste);
-    let mut context = Loop { app, view: View::default(), updates, send, paused, quit };
+    let mut context = Loop { app, view: View::default(), updates, send, paused, quit, changes: None };
     let result = context.run(&mut terminal);
     let _ = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
@@ -93,6 +95,8 @@ struct Loop {
     send: Sender<Update>,
     paused: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
+    /// The changes asked for last. The time is when they came, `None` while git is busy.
+    changes: Option<(Target, Option<Instant>)>,
 }
 
 impl Loop {
@@ -113,6 +117,10 @@ impl Loop {
                     Update::Stopped(Ok(())) => {
                         self.app.notice = Some("Stopped. Its conversation is kept.".into())
                     }
+                    Update::Changes(target, result) => {
+                        self.changes = Some((target.clone(), Some(Instant::now())));
+                        self.app.set_changes(target, result.map_err(|e| format!("{e:#}")));
+                    }
                     Update::Stopped(Err(e)) => self.app.notice = Some(format!("{e:#}")),
                 }
             }
@@ -124,6 +132,7 @@ impl Loop {
                 last_reload = Instant::now();
                 stale = false;
             }
+            self.read_changes();
             terminal.draw(|frame| ui::draw(frame, &mut self.app, &mut self.view))?;
 
             if !event::poll(Duration::from_millis(250))? {
@@ -160,6 +169,24 @@ impl Loop {
             }
         }
         Ok(())
+    }
+
+    /// Reads the changes on screen again every few seconds, one git at a time.
+    fn read_changes(&mut self) {
+        let Some(target) = self.app.wanted_changes() else { return };
+        let due = match &self.changes {
+            None => true,
+            Some((_, None)) => false,
+            Some((last, Some(at))) => *last != target || at.elapsed() > REFRESH,
+        };
+        if due {
+            self.changes = Some((target.clone(), None));
+            let send = self.send.clone();
+            thread::spawn(move || {
+                let result = changes::read(&target);
+                let _ = send.send(Update::Changes(target, result));
+            });
+        }
     }
 
     /// Lends the terminal to a command, and takes it back when the command ends.

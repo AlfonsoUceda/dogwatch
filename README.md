@@ -8,6 +8,7 @@ past session, searchable across all your projects.
 - **See who needs you.** Agents waiting for a permission or an answer come first, then the
   ones still working, then the finished ones.
 - **Jump in and out.** `enter` attaches to an agent. Detach, and you are back in dogwatch.
+- **See what they changed.** `d` shows the git branch and diff of an agent's folder.
 - **Find that old conversation.** Search the full text of your past sessions, step through
   the matches, and resume the one you were looking for.
 
@@ -34,12 +35,24 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `enter` | Attach to the agent, or resume the past session |
 | `/` | Search every conversation; `ctrl+n` and `ctrl+p` step through matches |
 | `n` | Start a background agent |
+| `d` | Show what an agent changed; `←` and `→` step through the files |
 | `l`, `x` | Show an agent's logs, or stop it (asks first) |
 | `tab` | Switch between the list and the conversation; in a search, keep to one project |
 | `?`, `q` | Help, quit. Agents keep running when you quit |
 
 An agent that is open in another terminal can be read but not opened, because Claude Code
 has no way to attach to it.
+
+## What an agent changed
+
+Press `d` on an agent to review its work: the commits on its branch since it left the main
+one, along with edits and new files that are not committed yet. The diff follows the agent
+as it works, and `tab` puts it next to the list to go from one agent to the next.
+
+![The diff of an agent that fixed a rounding mistake, with its branch and two changed files](docs/diff.png)
+
+If Claude Code moved the agent into a git worktree, dogwatch shows that one. Agents that
+share a folder also share its diff, and dogwatch says so. It only reads your repositories.
 
 ## Search
 
@@ -75,8 +88,9 @@ keep more history, raise `cleanupPeriodDays` in your Claude Code settings.
 | `src/agents.rs` | Reads live agents from `claude agents --json`, the documented interface |
 | `src/transcript.rs` | Parses `~/.claude/projects` transcripts. The format is internal to Claude Code, so only this file knows it |
 | `src/index.rs` | Keeps a SQLite full-text index, reading only what was appended |
+| `src/changes.rs` | Asks git what changed in an agent's folder |
 | `src/app.rs` | What the screen shows and what each key does |
-| `src/ui.rs`, `src/theme.rs` | Draw it |
+| `src/ui.rs`, `src/ui_changes.rs`, `src/theme.rs` | Draw it |
 | `src/tui.rs` | Event loop, and background refresh every two seconds |
 | `src/open.rs` | Chooses between attaching and resuming, so a conversation is never opened twice |
 

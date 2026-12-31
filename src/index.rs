@@ -231,6 +231,12 @@ impl Index {
             .optional()?)
     }
 
+    pub fn transcript(&self, session: i64) -> Result<PathBuf> {
+        let path: String =
+            self.db.query_row("SELECT path FROM sessions WHERE row = ?", [session], |r| r.get(0))?;
+        Ok(path.into())
+    }
+
     /// How many messages contain any of the words, per session row.
     pub fn hits(&self, query: &str) -> Result<HashMap<i64, usize>> {
         let Some(any) = any_term(query) else { return Ok(HashMap::new()) };

@@ -121,6 +121,56 @@ HISTORY = [
 ]
 
 
+# What the first agent changed: (path, before, after)
+REFUND = [
+    ("src/refund.rs", """\
+use crate::money::{round, Money};
+
+/// Gives a refund back in the same shares as the payment.
+pub fn refund(total: Money, shares: &[f64]) -> Money {
+    let parts = shares.iter().map(|share| round(total * share));
+    let sum = parts.sum();
+    round(sum)
+}
+""", """\
+use crate::money::{round, Money};
+
+/// Gives a refund back in the same shares as the payment.
+pub fn refund(total: Money, shares: &[f64]) -> Money {
+    // Rounding each part as well loses a cent on split payments.
+    let parts = shares.iter().map(|share| total * share);
+    round(parts.sum())
+}
+"""),
+    ("tests/refund.rs", None, """\
+#[test]
+fn three_payments_add_up() {
+    let shares = [1.0 / 3.0; 3];
+    assert_eq!(refund(cents(1000), &shares), cents(1000));
+}
+"""),
+]
+
+
+def make_changes(folder):
+    """Turns a project into a git repository where an agent is at work."""
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=demo", "-c", "user.email=demo@example.com", *args],
+                       cwd=folder, check=True, capture_output=True)
+
+    git("init", "-b", "main")
+    for step in (1, 2):
+        for change in REFUND:
+            if change[step] is not None:
+                path = folder / change[0]
+                path.parent.mkdir(exist_ok=True)
+                path.write_text(change[step])
+        if step == 1:
+            git("add", "-A")
+            git("commit", "-m", "Refunds")
+            git("switch", "-c", "fix/refund-rounding")
+
+
 def make_world(root):
     """Writes the transcripts and the stand-in, and returns the environment to run in."""
     now = time.time()
@@ -156,6 +206,7 @@ def make_world(root):
     for i, (title, project, branch, ago, messages) in enumerate(HISTORY):
         write(f"past-{i}", project, branch, now - ago, title, messages)
 
+    make_changes(home / "code" / "checkout-api")
     (root / "agents.json").write_text(json.dumps(agents))
     claude = root / "claude"
     claude.write_text(f'#!/bin/sh\n[ "$1" = agents ] && cat "{root}/agents.json"\n')
@@ -241,6 +292,9 @@ def record(terminal, still, moving, out):
         still.paint(terminal.screen).save(out / name, optimize=True)
 
     terminal.wait(3)
+    terminal.press("d", 1.5)
+    save("diff.png")
+    terminal.press("\x1b")
     hold(2.5)
     for pause in (2.2, 1.8):
         terminal.press("j")

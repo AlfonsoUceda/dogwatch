@@ -1,5 +1,6 @@
 mod agents;
 mod app;
+mod changes;
 mod index;
 mod open;
 mod theme;

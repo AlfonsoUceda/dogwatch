@@ -3,6 +3,9 @@
 //! anything unrecognised is skipped instead of failing.
 
 use serde_json::Value;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -90,6 +93,17 @@ pub fn parse_line(line: &str) -> Option<Entry> {
     Some(entry)
 }
 
+/// The folder a session was last working in, from the end of its transcript.
+pub fn last_cwd(path: &Path) -> Option<String> {
+    const TAIL: u64 = 512 << 10;
+    let mut file = File::open(path).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(TAIL);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut end = Vec::new();
+    file.take(TAIL).read_to_end(&mut end).ok()?;
+    String::from_utf8_lossy(&end).lines().rev().find_map(|line| parse_line(line)?.cwd)
+}
+
 /// Text Claude Code adds to the user's turn by itself, such as slash command output.
 fn is_injected(text: &str) -> bool {
     ["<command-", "<local-command-", "<system-reminder>", "<task-notification>"]
@@ -111,6 +125,11 @@ fn describe_tool(block: &Value) -> String {
 /// Drops terminal escape sequences and control characters, so stored text cannot
 /// drive the terminal it is displayed in.
 pub fn clean(raw: &str) -> String {
+    printable(raw).trim().to_string()
+}
+
+/// Like `clean`, but keeps the spaces around the text, which matter in code.
+pub fn printable(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
@@ -138,7 +157,7 @@ pub fn clean(raw: &str) -> String {
             c => out.push(c),
         }
     }
-    out.trim().to_string()
+    out
 }
 
 #[cfg(test)]
