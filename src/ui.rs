@@ -685,7 +685,7 @@ fn help(frame: &mut Frame, area: Rect) {
         ("n", "start a new agent"),
         ("/", "search every conversation"),
         ("a", "ask about your past sessions"),
-        ("u", "tokens used, by session and project"),
+        ("u", "tokens by session and project"),
         ("tab", "switch between the two panes"),
         ("pgup pgdn", "scroll the conversation"),
         ("q", "quit; agents keep running"),
