@@ -5,9 +5,10 @@ use crate::ask::{self, Answer, Step};
 use crate::changes::{Changes, Target};
 use crate::index::{Index, Message, Session};
 use crate::open;
+use crate::prompts;
 use crate::ui::folder;
 use crate::usage::Screen;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Local, TimeZone};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::{BTreeSet, HashMap};
@@ -63,6 +64,9 @@ pub enum Dialog {
         prompt: String,
         dirs: Vec<String>,
         dir: usize,
+        saved: Vec<String>,
+        /// What was typed before going through the saved prompts.
+        draft: String,
     },
 }
 
@@ -131,6 +135,8 @@ pub struct App {
     pub now: DateTime<Local>,
     pub home: String,
     pub launch_dir: String,
+    /// The file with the saved prompts.
+    pub prompts: Option<PathBuf>,
 
     pub agents: Vec<Agent>,
     pub agents_error: Option<String>,
@@ -178,6 +184,7 @@ impl App {
             now: Local::now(),
             home,
             launch_dir,
+            prompts: None,
             agents: Vec::new(),
             agents_error: None,
             indexing: true,
@@ -540,7 +547,13 @@ impl App {
             KeyCode::Char('n') => {
                 let mut dirs = vec![self.launch_dir.clone()];
                 dirs.extend(self.current().map(|i| i.cwd.clone()).filter(|d| *d != self.launch_dir));
-                self.dialog = Dialog::NewAgent { prompt: String::new(), dirs, dir: 0 };
+                let saved = self.prompts.as_deref().map_or(Ok(Vec::new()), prompts::read);
+                let saved = saved.unwrap_or_else(|e| {
+                    self.notice = Some(format!("{e:#}"));
+                    Vec::new()
+                });
+                let (prompt, draft) = (String::new(), String::new());
+                self.dialog = Dialog::NewAgent { prompt, dirs, dir: 0, saved, draft };
             }
             _ => {}
         }
@@ -669,7 +682,7 @@ impl App {
                     return Action::Stop(id);
                 }
             }
-            Dialog::NewAgent { prompt, dirs, dir } => match code {
+            Dialog::NewAgent { prompt, dirs, dir, saved, draft } => match code {
                 KeyCode::Esc => self.dialog = Dialog::None,
                 KeyCode::Tab => *dir = (*dir + 1) % dirs.len(),
                 KeyCode::Enter if !prompt.trim().is_empty() => {
@@ -678,6 +691,31 @@ impl App {
                     command.args(["--bg", "--", prompt.trim()]).current_dir(&dirs[*dir]);
                     self.dialog = Dialog::None;
                     return Action::Run { command, pause: Pause::OnFailure };
+                }
+                KeyCode::Down => match chosen(saved, prompt) {
+                    Some(i) => *prompt = saved[(i + 1).min(saved.len() - 1)].clone(),
+                    None if saved.is_empty() => {}
+                    None => *draft = std::mem::replace(prompt, saved[0].clone()),
+                },
+                KeyCode::Up => match chosen(saved, prompt) {
+                    Some(0) => *prompt = std::mem::take(draft),
+                    Some(i) => *prompt = saved[i - 1].clone(),
+                    None => {}
+                },
+                KeyCode::Char(key @ ('s' | 'd')) if ctrl => {
+                    let is_saved = chosen(saved, prompt).is_some();
+                    if prompt.trim().is_empty() || is_saved == (key == 's') {
+                        return Action::None;
+                    }
+                    let change = if is_saved { prompts::forget } else { prompts::save };
+                    let path = self.prompts.as_deref().context("no data directory for this user");
+                    match path.and_then(|path| change(path, prompt.trim())) {
+                        Ok(now) => *saved = now,
+                        Err(e) => self.notice = Some(format!("{e:#}")),
+                    }
+                    if is_saved && self.notice.is_none() {
+                        self.notice = Some("Forgotten. Press ctrl+s to save it again.".into());
+                    }
                 }
                 _ => {
                     edit(prompt, code, ctrl);
@@ -829,6 +867,11 @@ fn group(agent: &Agent) -> Group {
         Phase::Working => Group::Working,
         Phase::Idle => Group::Idle,
     }
+}
+
+/// Which saved prompt is in the field. Once it is edited, it is a new prompt.
+pub fn chosen(saved: &[String], prompt: &str) -> Option<usize> {
+    saved.iter().position(|s| s == prompt.trim())
 }
 
 /// Applies a key to a one-line text field. Returns whether the text changed.
