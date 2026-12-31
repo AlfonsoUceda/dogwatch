@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,6 +18,8 @@ const PREVIEW_LIMIT: i64 = 1500;
 
 pub struct Index {
     db: Connection,
+    /// Where the index is kept.
+    pub folder: PathBuf,
     projects: PathBuf,
 }
 
@@ -37,11 +40,23 @@ pub struct Message {
     pub text: String,
 }
 
+/// A session that `Index::find` returned.
+pub struct Found {
+    pub session: Session,
+    /// The best matching parts: message id, who wrote it, and the text around the match.
+    pub excerpts: Vec<(i64, Role, String)>,
+}
+
+/// Where the indexes are kept, and where the answering agent runs.
+pub fn default_folder() -> Option<PathBuf> {
+    Some(dirs::cache_dir()?.join("dogwatch"))
+}
+
 pub fn default_path(projects: &Path) -> Result<PathBuf> {
     let mut h = DefaultHasher::new();
     projects.hash(&mut h);
-    let dir = dirs::cache_dir().context("no cache directory for this user")?;
-    Ok(dir.join("dogwatch").join(format!("{:016x}.db", h.finish())))
+    let dir = default_folder().context("no cache directory for this user")?;
+    Ok(dir.join(format!("{:016x}.db", h.finish())))
 }
 
 impl Index {
@@ -80,7 +95,8 @@ impl Index {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
-        Ok(Index { db, projects: projects.to_path_buf() })
+        let folder = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        Ok(Index { db, folder, projects: projects.to_path_buf() })
     }
 
     /// Brings the index up to date, reading only what was appended since last time.
@@ -217,6 +233,62 @@ impl Index {
         let mut q = self.db.prepare_cached(&sql)?;
         let rows = q.query_map(params_from_iter(args), session_from_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Sessions that contain any of the words, best first: rare words count for more, and
+    /// newer sessions win a tie. Looser than `search`, for a caller that guesses words.
+    pub fn find(&self, query: &str, project: &str, active: Range<i64>, limit: usize) -> Result<Vec<Found>> {
+        let mut sessions = self.search("")?;
+        let total = sessions.len() as f64;
+        sessions.retain(|s| {
+            active.contains(&s.updated_at) && s.cwd.to_lowercase().contains(&project.to_lowercase())
+        });
+        let mut scores: HashMap<i64, f64> = HashMap::new();
+        let mut weighted = Vec::new();
+        for term in terms(query) {
+            let with_term = self.search(term)?;
+            let weight = (1.0 + total / with_term.len().max(1) as f64).ln();
+            weighted.push((weight, fts_prefix(term)));
+            for s in with_term {
+                *scores.entry(s.row).or_default() += weight;
+            }
+        }
+        if !weighted.is_empty() {
+            let score = |s: &Session| scores.get(&s.row).copied().unwrap_or(0.0);
+            sessions.retain(|s| score(s) > 0.0);
+            // The sort is stable, so sessions with the same score stay newest first.
+            sessions.sort_by(|a, b| score(b).total_cmp(&score(a)));
+        }
+        sessions.truncate(limit);
+        weighted.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        // The first message with each word, rarest word first. Ranking by relevance would
+        // read every match in the whole history again for each session.
+        let mut span = self.db.prepare_cached("SELECT min(id), max(id) FROM messages WHERE session = ?")?;
+        let mut first = self.db.prepare_cached(
+            "SELECT m.id, m.role, snippet(fts, 0, '', '', '…', 32)
+             FROM fts CROSS JOIN messages m ON m.id = fts.rowid
+             WHERE fts MATCH ? AND fts.rowid BETWEEN ? AND ? AND m.session = ?
+             ORDER BY fts.rowid LIMIT 1",
+        )?;
+        let mut out = Vec::new();
+        for session in sessions {
+            let (from, to): (i64, i64) = span.query_row([session.row], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let mut excerpts: Vec<(i64, Role, String)> = Vec::new();
+            for (_, term) in &weighted {
+                let found = first
+                    .query_row(params![term, from, to, session.row], |r| {
+                        Ok((r.get(0)?, Role::parse(&r.get::<_, String>(1)?), r.get(2)?))
+                    })
+                    .optional()?;
+                excerpts.extend(found.filter(|f| excerpts.iter().all(|e| e.0 != f.0)));
+                if excerpts.len() == 3 {
+                    break;
+                }
+            }
+            out.push(Found { session, excerpts });
+        }
+        Ok(out)
     }
 
     pub fn by_id(&self, id: &str) -> Result<Option<Session>> {

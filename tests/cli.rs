@@ -25,9 +25,13 @@ impl World {
         }
         let agents = serde_json::json!([
             {"id": "bg1", "sessionId": "live", "cwd": work, "kind": "background", "startedAt": 1,
-             "state": "blocked", "waitingFor": "permission prompt", "name": "db-upgrade", "pid": 1}]);
-        let script =
-            format!("#!/bin/sh\nif [ \"$1\" = agents ]; then echo '{agents}'; else echo \"$PWD|$*\"; fi\n");
+             "state": "blocked", "waitingFor": "permission prompt", "name": "db-upgrade", "pid": 1},
+            {"cwd": root.canonicalize().unwrap().join("cache/dogwatch"), "name": "own-asker",
+             "kind": "interactive", "startedAt": 2, "status": "busy", "pid": 2}]);
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = agents ]; then echo '{agents}'; elif [ \"$1\" = -p ]; then echo \"$*\" > \"$HOME/args\"; \
+             cat > \"$HOME/prompt\"; cat \"$HOME/reply\"; echo 'went wrong' >&2; else echo \"$PWD|$*\"; fi\n"
+        );
         let world = World { dir };
         fs::write(world.claude(), script).unwrap();
         fs::set_permissions(world.claude(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -61,6 +65,7 @@ fn lists_agents_and_searches_history() {
     let w = World::new();
     let agents = w.stdout(&["agents"]);
     assert!(agents.starts_with("needs input") && agents.contains("permission prompt"));
+    assert!(!agents.contains("own-asker"));
     let found = w.stdout(&["history", "flaky", "log"]);
     assert!(found.contains("past") && !found.contains("Upgrade"));
     assert!(w.stdout(&["show", "past"]).contains("[user] Fix the flaky login test"));
@@ -74,4 +79,34 @@ fn opens_live_sessions_by_attaching_and_past_ones_by_resuming_in_place() {
     assert!(w.stdout(&["open", "live"]).ends_with("|attach bg1\n"));
     assert!(w.stdout(&["open", "bg1"]).ends_with("|attach bg1\n"));
     assert!(!w.run(&["open", "nope"]).status.success());
+}
+
+#[test]
+fn answers_a_question_with_its_sources_and_read_only_tools() {
+    let w = World::new();
+    let reply = |lines: &[serde_json::Value]| {
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        fs::write(w.dir.path().join("reply"), text).unwrap();
+    };
+    let init = serde_json::json!({"type": "system", "subtype": "init",
+        "tools": ["mcp__dogwatch__search_history", "mcp__dogwatch__read_session"]});
+    let step = serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use",
+        "name": "mcp__dogwatch__search_history", "input": {"query": "login"}}]}});
+    let result = serde_json::json!({"type": "result", "is_error": false,
+        "result": "You fixed the test [session:past]."});
+    reply(&[init.clone(), step, result]);
+    let out = w.run(&["ask", "how", "did I fix it?"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text, "You fixed the test [1].\n\n[1] past  Fix the flaky login test\n");
+    assert!(String::from_utf8(out.stderr).unwrap().contains("Searching for login"));
+    let read = |name: &str| fs::read_to_string(w.dir.path().join(name)).unwrap();
+    assert!(read("prompt").ends_with("Question: how did I fix it?"));
+    let args = read("args");
+    assert!(args.contains("--tools  --strict-mcp-config") && !args.contains("how did I"), "{args}");
+
+    // No answer, or no tools to look with, is a failure.
+    for lines in [vec![init], vec![serde_json::json!({"type": "system", "subtype": "init", "tools": []})]] {
+        reply(&lines);
+        assert!(!w.run(&["ask", "x"]).status.success());
+    }
 }

@@ -164,7 +164,7 @@ fn live_screen_matches_the_design() {
                                  │  Press enter to open it and answer.
                                  │  Detach to come back here.
 ─────────────────────────────────┴──────────────────────────────────────────────
- enter open   l logs   x stop   n new agent   / search   tab pane   ? help
+ enter open   l logs   x stop   n new   / search   a ask   tab pane   ? help
 "#
     .trim_start_matches('\n');
     let text = s.text();
@@ -189,6 +189,48 @@ fn searches_highlights_and_steps_through_matches() {
     s.press(KeyCode::Char('/'));
     s.write("zzz");
     assert!(s.text().contains("Nothing found."));
+}
+
+#[test]
+fn asks_a_question_and_leads_to_its_sources() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.press(KeyCode::Char('a'));
+    assert!(s.text().contains("Ask about your past sessions"));
+    assert!(matches!(s.press(KeyCode::Enter), Action::None));
+    s.write("Why were totals off?");
+    let Action::Ask { question, earlier } = s.press(KeyCode::Enter) else { panic!("did not ask") };
+    assert_eq!((question.as_str(), earlier.len()), ("Why were totals off?", 0));
+    s.app.asking_step(&crate::ask::Step::Read("currency".into()));
+    assert!(s.text().contains("Reading Fix currency totals"));
+    let answer = "Rounding came before the discount [session:currency]. Refunds too [session:refund].";
+    s.app.finish_asking(Ok(answer.into())).unwrap();
+    let text = s.text();
+    assert!(text.contains(" 1 Fix currency totals") && text.contains("[1]. Refunds too [2]."), "{text}");
+    assert!(text.contains("  2 fix-refund-rounding") && !text.contains("session:"), "{text}");
+
+    s.write("When?");
+    let Action::Ask { earlier, .. } = s.press(KeyCode::Enter) else { panic!("did not ask") };
+    assert_eq!(earlier, [("Why were totals off?".to_string(), answer.to_string())]);
+    assert!(matches!(s.press(KeyCode::Esc), Action::StopAsking));
+    assert!(s.text().contains("Stopped."));
+    // A late answer to a stopped question changes nothing.
+    s.app.finish_asking(Ok("late".into())).unwrap();
+    assert!(!s.text().contains("late"));
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("NEEDS YOU"));
+    assert_eq!(s.app.current().unwrap().key, "refund");
+}
+
+#[test]
+fn a_source_stays_selected_after_asking() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.press(KeyCode::Char('a'));
+    s.write("x");
+    s.press(KeyCode::Enter);
+    s.app.finish_asking(Ok("A [session:billing] b [session:currency]".into())).unwrap();
+    s.press(KeyCode::Down);
+    s.press(KeyCode::Esc);
+    assert_eq!(s.app.current().unwrap().key, "currency");
 }
 
 #[test]
@@ -254,6 +296,15 @@ fn draws_at_every_size() {
         s.press(KeyCode::PageUp);
         s.press(KeyCode::Char('/'));
         s.write("round");
+        s.text();
+        s.press(KeyCode::Esc);
+        s.press(KeyCode::Char('a'));
+        s.text();
+        s.write(&"a long question ".repeat(20));
+        s.press(KeyCode::Enter);
+        s.text();
+        s.app.finish_asking(Ok("a long answer [session:billing]\n\n".repeat(20))).unwrap();
+        s.press(KeyCode::PageDown);
         s.text();
     }
 }

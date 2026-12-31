@@ -2,6 +2,7 @@
 
 use crate::agents::{self, Agent};
 use crate::app::{Action, App, Pause};
+use crate::ask::{self, Running, Step};
 use crate::index::Index;
 use crate::ui::{self, View};
 use anyhow::{Context, Result, bail};
@@ -26,6 +27,9 @@ enum Update {
     /// A pass over the transcripts ended; says whether it changed anything.
     Indexed(Result<bool>),
     Stopped(Result<()>),
+    /// News about a question, with its number.
+    AskStep(u64, Step),
+    Answered(u64, Result<String>),
 }
 
 pub fn run(claude: PathBuf, open_index: impl Fn() -> Result<Index>) -> Result<()> {
@@ -57,7 +61,8 @@ pub fn run(claude: PathBuf, open_index: impl Fn() -> Result<Index>) -> Result<()
 
     let mut terminal = ratatui::init();
     let _ = execute!(io::stdout(), EnableBracketedPaste);
-    let mut context = Loop { app, view: View::default(), updates, send, paused, quit };
+    let mut context =
+        Loop { app, view: View::default(), updates, send, paused, quit, question: 0, running: None };
     let result = context.run(&mut terminal);
     let _ = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
@@ -93,6 +98,9 @@ struct Loop {
     send: Sender<Update>,
     paused: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
+    /// Number of the latest question, to tell late news about a stopped one apart.
+    question: u64,
+    running: Option<Running>,
 }
 
 impl Loop {
@@ -113,6 +121,12 @@ impl Loop {
                     Update::Stopped(Ok(())) => {
                         self.app.notice = Some("Stopped. Its conversation is kept.".into())
                     }
+                    Update::AskStep(n, step) if n == self.question => self.app.asking_step(&step),
+                    Update::Answered(n, answer) if n == self.question => {
+                        self.running = None;
+                        self.app.finish_asking(answer.map_err(|e| format!("{e:#}")))?;
+                    }
+                    Update::AskStep(..) | Update::Answered(..) => {}
                     Update::Stopped(Err(e)) => self.app.notice = Some(format!("{e:#}")),
                 }
             }
@@ -149,6 +163,11 @@ impl Loop {
                             let _ = send.send(Update::Agents(agents::list(&claude)));
                         });
                     }
+                    Action::Ask { question, earlier } => self.ask(&question, &earlier)?,
+                    Action::StopAsking => {
+                        self.question += 1;
+                        self.running = None;
+                    }
                     Action::Run { command, pause } => {
                         self.hand_over(terminal, command, pause)?;
                         break;
@@ -160,6 +179,25 @@ impl Loop {
             }
         }
         Ok(())
+    }
+
+    fn ask(&mut self, question: &str, earlier: &[(String, String)]) -> Result<()> {
+        self.question += 1;
+        let number = self.question;
+        match ask::start(&self.app.claude, &self.app.index.folder, question, earlier) {
+            Ok((running, output)) => {
+                self.running = Some(running);
+                let send = self.send.clone();
+                thread::spawn(move || {
+                    let answer = output.answer(|step| {
+                        let _ = send.send(Update::AskStep(number, step));
+                    });
+                    let _ = send.send(Update::Answered(number, answer));
+                });
+                Ok(())
+            }
+            Err(e) => self.app.finish_asking(Err(format!("{e:#}"))),
+        }
     }
 
     /// Lends the terminal to a command, and takes it back when the command ends.

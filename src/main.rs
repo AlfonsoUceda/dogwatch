@@ -1,5 +1,7 @@
 mod agents;
 mod app;
+mod ask;
+mod history_tools;
 mod index;
 mod open;
 mod theme;
@@ -40,12 +42,20 @@ enum Cmd {
         #[arg(short, long, default_value_t = 20)]
         limit: usize,
     },
+    /// Ask a question about your past sessions, answered by Claude Code
+    Ask {
+        #[arg(required = true)]
+        question: Vec<String>,
+    },
     /// Print a past session, starting near the first match when words are given
     Show { session: String, query: Vec<String> },
     /// Attach to an agent, or resume a past session
     Open { id: String },
     /// Stop a background agent; its conversation is kept
     Stop { id: String },
+    /// Give the answering agent its tools; `ask` starts this by itself
+    #[command(hide = true)]
+    HistoryTools,
 }
 
 fn main() -> ExitCode {
@@ -97,6 +107,24 @@ fn run(cli: Cli) -> Result<()> {
                     s.branch
                 )?;
             }
+        }
+        Cmd::Ask { question } => {
+            let index = history()?;
+            let (_running, output) = ask::start(&cli.claude, &index.folder, &question.join(" "), &[])?;
+            // On the error stream, so that a pipe gets the answer only.
+            let raw = output.answer(|step| eprintln!("{}…", one_line(&step.describe(&index), 100)))?;
+            let answer = ask::number_sources(&raw, |id| matches!(index.by_id(id), Ok(Some(_))));
+            writeln!(out, "{}", answer.text)?;
+            for (i, id) in answer.sources.iter().enumerate() {
+                if let Some(s) = index.by_id(id)? {
+                    let gap = if i == 0 { "\n" } else { "" };
+                    writeln!(out, "{gap}[{}] {}  {}", i + 1, s.id, one_line(&s.title, 60))?;
+                }
+            }
+        }
+        Cmd::HistoryTools => {
+            drop(out);
+            history_tools::serve(io::stdin().lock(), io::stdout().lock(), open_index)?;
         }
         Cmd::Show { session, query } => {
             let index = history()?;

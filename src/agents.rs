@@ -88,7 +88,13 @@ pub fn list(claude: &Path) -> Result<Vec<Agent>> {
     if !out.status.success() {
         bail!("`claude agents` failed: {}", first_line(&out.stderr));
     }
-    parse(&out.stdout)
+    let mut agents = parse(&out.stdout)?;
+    // Claude Code also lists the agent that `ask.rs` runs, which is not one of the user's.
+    if let Some(own) = crate::index::default_folder() {
+        let own = own.canonicalize().unwrap_or(own);
+        agents.retain(|a| Path::new(&a.cwd) != own);
+    }
+    Ok(agents)
 }
 
 pub fn stop(claude: &Path, id: &str) -> Result<()> {
