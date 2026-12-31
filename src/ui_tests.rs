@@ -154,7 +154,7 @@ fn live_screen_matches_the_design() {
     let expected = r#"
  dogwatch   2 need you   2 working                              3 past sessions
 ─────────────────────────────────┬──────────────────────────────────────────────
- NEEDS YOU                       │ fix-refund-rounding               background
+ NEEDS YOU          p by project │ fix-refund-rounding               background
 ▌ ! fix-refund-rounding      12m │ ~/code/checkout-api · started 14:20
 ▌   permission · checkout-api    │
   ! upgrade-postgres-16      41m │ you    Refunds are a cent off on split
@@ -180,6 +180,58 @@ fn live_screen_matches_the_design() {
     .trim_start_matches('\n');
     let text = s.text();
     assert_eq!(text, expected, "\n{text}");
+}
+
+#[test]
+fn groups_agents_by_project() {
+    let mut s = Screen::new(80, 24, true, true);
+    let mut agents = s.app.agents.clone();
+    let mut set = |name: &str, cwd: &str, project: &str| {
+        let a = agents.iter_mut().find(|a| a.name.as_deref() == Some(name)).unwrap();
+        (a.cwd, a.project) = (cwd.into(), project.into());
+    };
+    set(
+        "search-index-rebuild",
+        "/home/me/code/checkout-api/.claude/worktrees/s",
+        "/home/me/code/checkout-api",
+    );
+    set("docs-rewrite", "/home/me/code/web", "/home/me/code/web");
+    set("import-csv-orders", "/home/me/old/web", "/home/me/old/web");
+    set("rename-env-vars", "/home/me/infra", "/home/me/infra");
+    s.app.set_agents(Ok(agents)).unwrap();
+    s.press(KeyCode::Down);
+    s.press(KeyCode::Char('p'));
+    let expected = r#"
+ checkout-api         p by state
+  ! fix-refund-rounding      12m
+    permission
+  ● search-index-rebuild      8m
+ infra
+▌ ! upgrade-postgres-16      41m
+▌   question
+  ✓ rename-env-vars           3h
+ code/web
+  ◇ docs-rewrite              1h
+ old/web
+  ✕ import-csv-orders         2h
+ HISTORY                / search
+    Add webhook retries      Wed
+"#
+    .trim_start_matches('\n');
+    let text = s.text();
+    let list: Vec<&str> = text.lines().skip(2).take(14).map(|l| l.split('│').next().unwrap()).collect();
+    let list: String = list.iter().map(|l| format!("{}\n", l.trim_end())).collect();
+    assert_eq!(list, expected, "\n{text}");
+
+    // Remembered by the next start, until it is switched back.
+    let start = |s: &Screen| {
+        let index = Index::open(&s._dir.path().join("i.db"), &s._dir.path().join("projects")).unwrap();
+        App::new("/no/such/claude".into(), index, "/home/me".into(), "/home/me".into()).by_project
+    };
+    assert!(start(&s));
+    s.press(KeyCode::Char('p'));
+    assert!(s.text().contains("NEEDS YOU") && !start(&s));
+    assert_eq!(s.app.current().unwrap().name, "upgrade-postgres-16");
 }
 
 #[test]
@@ -432,6 +484,8 @@ fn draws_at_every_size() {
             s.write(key);
             s.text();
         }
+        s.press(KeyCode::Char('p'));
+        s.text();
         s.press(KeyCode::Tab);
         s.text();
         s.press(KeyCode::PageUp);

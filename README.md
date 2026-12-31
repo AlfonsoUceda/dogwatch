@@ -42,6 +42,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `a` | Ask a question about your past sessions |
 | `u` | Show the tokens used, by session or by project |
 | `n` | Start a background agent |
+| `p` | Group the agents by project, or by state again |
 | `d` | Show what an agent changed; `←` and `→` step through the files |
 | `l`, `x` | Show an agent's logs, or stop it (asks first) |
 | `tab` | Switch between the list and the conversation; in a search, keep to one project |
@@ -49,6 +50,14 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 
 An agent that is open in another terminal can be read but not opened, because Claude Code
 has no way to attach to it.
+
+## Group by project
+
+Press `p` to list the agents under the project they work in, and `p` again to go back.
+A project is a git repository with all its worktrees, or a folder outside of one. Projects
+where an agent needs you come first. dogwatch remembers your choice.
+
+![Pressing p to group the agents by project, then a project moving up when one of its agents needs an answer](docs/projects.gif)
 
 ## What an agent changed
 

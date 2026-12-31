@@ -3,7 +3,8 @@
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -20,6 +21,10 @@ pub struct Agent {
     pub waiting_for: Option<String>,
     pub started_at: i64,
     pub pid: Option<u32>,
+    /// Main folder of the repository that `cwd` is in, or `cwd` itself outside of one.
+    /// Filled in by `list`, because Claude Code does not report it.
+    #[serde(skip)]
+    pub project: String,
 }
 
 /// Ordered by how much the session wants your attention.
@@ -94,7 +99,32 @@ pub fn list(claude: &Path) -> Result<Vec<Agent>> {
         let own = own.canonicalize().unwrap_or(own);
         agents.retain(|a| Path::new(&a.cwd) != own);
     }
+    for a in &mut agents {
+        a.project = project(Path::new(&a.cwd)).to_string_lossy().into_owned();
+    }
     Ok(agents)
+}
+
+/// The project a folder belongs to. All worktrees of a repository are one project. Reads the
+/// files that git keeps for this instead of running git, as it happens on every refresh.
+fn project(cwd: &Path) -> PathBuf {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    // The folder of a finished agent can be gone, and its repository still be there.
+    let Some(top) = cwd.ancestors().find(|dir| dir.join(".git").exists()) else { return real(cwd) };
+    main_checkout(top).unwrap_or_else(|| real(top))
+}
+
+/// For a linked worktree, the folder of the repository that it belongs to.
+fn main_checkout(top: &Path) -> Option<PathBuf> {
+    // `.git` is a folder in a main checkout, and a file in a worktree or a submodule.
+    let file = fs::read_to_string(top.join(".git")).ok()?;
+    let git_dir = top.join(file.strip_prefix("gitdir:")?.trim());
+    // Only worktrees have this file. A submodule is a project of its own.
+    let common = fs::read_to_string(git_dir.join("commondir")).ok()?;
+    let common = git_dir.join(common.trim()).canonicalize().ok()?;
+    let hidden = common.file_name()?.to_string_lossy().starts_with('.');
+    // A bare repository can have worktrees too, and no checkout around it.
+    if hidden { common.parent().map(Path::to_path_buf) } else { Some(common) }
 }
 
 pub fn stop(claude: &Path, id: &str) -> Result<()> {
@@ -134,6 +164,33 @@ mod tests {
     fn replied_to_session_counts_as_working() {
         let a = Agent { state: Some("done".into()), status: Some("busy".into()), ..Default::default() };
         assert_eq!(a.phase(), Phase::Working);
+    }
+
+    #[test]
+    fn worktrees_and_subfolders_belong_to_their_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let shop = root.join("shop");
+        fs::create_dir_all(shop.join("src/api")).unwrap();
+        fs::create_dir_all(root.join("notes")).unwrap();
+        let git = |args: &[&str]| {
+            let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            let out = Command::new("git").args(who).args(args).current_dir(&shop).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+        git(&["worktree", "add", "-q", ".claude/worktrees/a"]);
+        git(&["worktree", "add", "-q", "../elsewhere"]);
+        for dir in ["shop", "shop/src/api", "shop/.claude/worktrees/a", "elsewhere", "shop/deleted/b"] {
+            assert_eq!(project(&root.join(dir)), shop, "{dir}");
+        }
+        assert_eq!(project(&root.join("notes")), root.join("notes"));
+
+        let submodule = shop.join("vendor/lib");
+        fs::create_dir_all(&submodule).unwrap();
+        fs::write(submodule.join(".git"), "gitdir: ../../.git/modules/lib\n").unwrap();
+        assert_eq!(project(&submodule), submodule);
     }
 
     #[test]
