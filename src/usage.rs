@@ -2,7 +2,7 @@
 
 use crate::agents::Agent;
 use crate::index::{Index, Session};
-use crate::transcript::Tokens;
+use crate::transcript::{self, Tokens};
 use anyhow::Result;
 use chrono::{Days, NaiveDate};
 use ratatui::crossterm::event::KeyCode;
@@ -115,11 +115,15 @@ impl Screen {
         self.sessions.get(&session).map_or("", |s| &s.cwd)
     }
 
+    fn project_of(&self, session: i64) -> &str {
+        transcript::project(self.cwd(session))
+    }
+
     fn in_view(&self, today: NaiveDate) -> impl Iterator<Item = &Used> {
         let from = self.period.first_day(today);
         self.used.iter().filter(move |u| {
             from.is_none_or(|from| u.day >= from)
-                && self.project.as_ref().is_none_or(|p| p == self.cwd(u.session))
+                && self.project.as_ref().is_none_or(|p| p == self.project_of(u.session))
         })
     }
 
@@ -139,7 +143,7 @@ impl Screen {
         let mut rest: Vec<Entry> = if self.by_project && self.project.is_none() {
             let mut projects: HashMap<&str, (usize, i64)> = HashMap::new();
             for (session, tokens) in &by_session {
-                let p = projects.entry(self.cwd(*session)).or_default();
+                let p = projects.entry(self.project_of(*session)).or_default();
                 *p = (p.0 + 1, p.1 + tokens);
             }
             let entry = |(cwd, (sessions, tokens)): (&str, (usize, i64))| Entry {
@@ -179,7 +183,7 @@ impl Screen {
         for u in self.in_view(today).filter(|u| match key {
             Key::All => true,
             Key::Session(row) => u.session == *row,
-            Key::Project(cwd) => self.cwd(u.session) == cwd,
+            Key::Project(cwd) => self.project_of(u.session) == cwd,
         }) {
             let total = u.tokens.total();
             out.tokens += u.tokens;

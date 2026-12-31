@@ -9,7 +9,7 @@ past session, searchable across all your projects.
 
 - **See who needs you.** Agents waiting for a permission or an answer come first, then the
   ones still working, then the finished ones.
-- **Jump in and out.** `enter` attaches to an agent. Detach, and you are back in dogwatch.
+- **Jump in and out.** `enter` attaches to an agent, and `ctrl+z` brings you back to dogwatch.
 - **See what they changed.** `d` shows the git branch and diff of an agent's folder.
 - **See where your tokens go.** Usage by session and by project, with subagents, models and days.
 - **Find that old conversation.** Search the full text of your past sessions, step through
@@ -46,6 +46,9 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `l`, `x` | Show an agent's logs, or stop it (asks first) |
 | `tab` | Switch between the list and the conversation; in a search, keep to one project |
 | `?`, `q` | Help, quit. Agents keep running when you quit |
+
+Inside an agent, `←` works too, but it stops at Claude Code's own list of agents first. Press
+`esc` there to get back to dogwatch.
 
 An agent that is open in another terminal can be read but not opened, because Claude Code
 has no way to attach to it.

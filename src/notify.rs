@@ -1,7 +1,7 @@
 //! Tells you when an agent needs you or has finished, while you are looking elsewhere.
 
 use crate::agents::{Agent, Phase};
-use crate::transcript::clean;
+use crate::transcript::{clean, project};
 use clap::ValueEnum;
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -65,7 +65,7 @@ fn verb(phase: Phase) -> Option<&'static str> {
 }
 
 fn describe(agent: &Agent) -> String {
-    let folder = agent.cwd.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+    let folder = project(&agent.cwd).trim_end_matches('/').rsplit('/').next().unwrap_or_default();
     let who = match &agent.name {
         Some(name) => name.clone(),
         None => format!("An agent in {folder}"),

@@ -5,6 +5,7 @@ use crate::ask::{self, Answer, Step};
 use crate::changes::{Changes, Target};
 use crate::index::{Index, Message, Session};
 use crate::open;
+use crate::transcript::project;
 use crate::usage::Screen;
 use anyhow::Result;
 use chrono::{DateTime, Local, TimeZone};
@@ -131,6 +132,8 @@ pub struct App {
     pub items: Vec<Item>,
     pub past: usize,
     pub selected: usize,
+    /// Set by the first listing or key. Until then nobody chose the selected entry.
+    settled: bool,
     pub search: Option<Search>,
     /// Whether the screen shows the questions instead of a conversation.
     pub asking: bool,
@@ -174,6 +177,7 @@ impl App {
             items: Vec::new(),
             past: 0,
             selected: 0,
+            settled: false,
             search: None,
             asking: false,
             before_asking: None,
@@ -211,6 +215,12 @@ impl App {
             Ok(agents) => {
                 self.agents = agents;
                 self.agents_error = None;
+                // The history is on screen first. Start at the top all the same, where the
+                // agents that need you are, and not on the past session that was there.
+                if !std::mem::replace(&mut self.settled, true) {
+                    self.selected = 0;
+                    return self.reload_at(None);
+                }
             }
             // Keep the last known agents, and say that they may be out of date.
             Err(e) => self.agents_error = Some(format!("{e:#}")),
@@ -247,7 +257,7 @@ impl App {
         } else if let Some(search) = &self.search {
             let hits = self.index.hits(&query)?;
             for s in sessions {
-                if search.project.as_ref().is_some_and(|p| *p != s.cwd) {
+                if search.project.as_ref().is_some_and(|p| p != project(&s.cwd)) {
                     continue;
                 }
                 let agent = by_id.get(s.id.as_str()).copied();
@@ -441,6 +451,7 @@ impl App {
     /// `page` is how many lines of conversation fit on the screen, `top` the first one shown.
     pub fn key(&mut self, key: KeyEvent, page: usize, top: usize) -> Result<Action> {
         self.notice = None;
+        self.settled = true;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             return Ok(Action::Quit);
@@ -512,7 +523,9 @@ impl App {
             KeyCode::Char('x') => self.ask_to_stop(),
             KeyCode::Char('n') => {
                 let mut dirs = vec![self.launch_dir.clone()];
-                dirs.extend(self.current().map(|i| i.cwd.clone()).filter(|d| *d != self.launch_dir));
+                dirs.extend(
+                    self.current().map(|i| project(&i.cwd).to_string()).filter(|d| *d != self.launch_dir),
+                );
                 self.dialog = Dialog::NewAgent { prompt: String::new(), dirs, dir: 0 };
             }
             _ => {}
@@ -547,7 +560,7 @@ impl App {
     }
 
     fn search_key(&mut self, code: KeyCode, ctrl: bool) -> Result<Action> {
-        let project = self.current().map(|i| i.cwd.clone());
+        let of_selected = self.current().map(|i| project(&i.cwd).to_string());
         let Some(search) = &mut self.search else { return Ok(Action::None) };
         match code {
             KeyCode::Esc => {
@@ -556,7 +569,7 @@ impl App {
                 self.reload()?;
                 return Ok(Action::None);
             }
-            KeyCode::Tab => search.project = if search.project.is_some() { None } else { project },
+            KeyCode::Tab => search.project = if search.project.is_some() { None } else { of_selected },
             KeyCode::Char('n') if ctrl => return self.next_match(1).map(|()| Action::None),
             KeyCode::Char('p') if ctrl => return self.next_match(-1).map(|()| Action::None),
             KeyCode::Up => return self.select(self.selected.saturating_sub(1)).map(|()| Action::None),
