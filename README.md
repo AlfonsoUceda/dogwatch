@@ -9,8 +9,12 @@ past session, searchable across all your projects.
 
 - **See who needs you.** Agents waiting for a permission or an answer come first, then the
   ones still working, then the finished ones.
+- **Answer from the list.** `r` allows a command, picks an option or sends a reply, without
+  opening the agent.
 - **Jump in and out.** `enter` attaches to an agent, and `ctrl+z` brings you back to dogwatch.
 - **See what they changed.** `d` shows the git branch and diff of an agent's folder.
+- **Follow their pull requests.** Each agent shows whether its pull request is open, passing its
+  checks or merged.
 - **See where your tokens go.** Usage by session and by project, with subagents, models and days.
 - **Find that old conversation.** Search the full text of your past sessions, step through
   the matches, and resume the one you were looking for.
@@ -38,12 +42,14 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | Key | Does |
 | - | - |
 | `enter` | Attach to the agent, or resume the past session |
+| `r` | Answer an agent that needs you, without opening it |
 | `/` | Search every conversation; `ctrl+n` and `ctrl+p` step through matches |
 | `a` | Ask a question about your past sessions |
 | `u` | Show the tokens used, by session or by project |
 | `n` | Start a background agent, from a new prompt, a saved one or a skill |
 | `p` | Group the agents by project, or by state again |
 | `d` | Show what an agent changed; `←` and `→` step through the files |
+| `o` | Open the agent's pull request in the browser |
 | `l`, `x` | Show an agent's logs, or stop it (asks first) |
 | `tab` | Switch between the list and the conversation; in a search, keep to one project |
 | `?`, `q` | Help, quit. Agents keep running when you quit |
@@ -56,6 +62,27 @@ Inside an agent, `←` works too, but it stops at Claude Code's own list of agen
 
 An agent that is open in another terminal can be read but not opened, because Claude Code
 has no way to attach to it.
+
+## Answer without opening the agent
+
+Press `r` on an agent that needs you:
+
+- **It wants to run or change something.** dogwatch shows all of it. `y` allows it once, and
+  `n` says no, with a reason if you type one.
+- **It asks a question with choices.** Press a number, or type your own answer.
+- **It asks anything else.** Type your reply and press `enter`.
+
+![Allowing a push, choosing an option, refusing a command with a reason and replying to a question, all from the list](docs/replies.gif)
+
+You can still open the agent and answer there. The first answer counts.
+
+Permissions and questions with choices can be answered from the list when dogwatch started the
+agent, with `n`. It passes that agent a [hook](https://code.claude.com/docs/en/hooks#permissionrequest)
+and leaves your own Claude Code settings alone. Open other agents to answer those, and also
+to approve a plan, allow network access from the sandbox, or stop being asked about a command.
+
+To deliver a typed reply, dogwatch stops the waiting agent and resumes it with your text. A
+command that the agent left running in the background, such as a dev server, ends with that.
 
 ## Group by project
 
@@ -101,6 +128,19 @@ as it works, and `tab` puts it next to the list to go from one agent to the next
 
 If Claude Code moved the agent into a git worktree, dogwatch shows that one. Agents that
 share a folder also share its diff, and dogwatch says so. It only reads your repositories.
+
+## Pull requests
+
+An agent with a pull request shows it below its name: open, draft, merged or closed, and whether
+the checks are running, failed or passed. Select the agent to see the title too, and
+press `o` to open it in your browser.
+
+dogwatch looks this up with the [GitHub command line tool](https://cli.github.com), so install
+`gh` and sign in with `gh auth login`. Without it, everything else works the same. The pull
+request is the last one that Claude Code linked to the session, or else the one of the branch
+that the agent's folder is on. Changes on GitHub take up to a minute to show.
+
+![An agent opening a pull request, its checks passing, and the one of another agent being merged](docs/pulls.gif)
 
 ## Search
 
@@ -178,9 +218,13 @@ dogwatch stop <id>
 ## Your data
 
 dogwatch reads the transcripts that Claude Code keeps in `~/.claude/projects`, and makes no
-network requests of its own. Its search index is a cache in your user cache directory
+network requests of its own. If `gh` is installed and signed in, it is run to read the pull requests
+of your agents from GitHub. Its search index is a cache in your user cache directory
 (`dogwatch/`), readable only by you. It holds conversation text, which can include secrets
 that appeared in a session. Deleting it is safe.
+
+While an agent waits for you, what it wants to do is in a file in that folder too. The file is
+deleted once you answer.
 
 Asking a question is the exception: Claude Code then sends the question, and the parts of your
 history that it reads, to Claude. dogwatch does not save the question or the answer.
@@ -204,6 +248,7 @@ Unlike the index, the archive can be the only copy of an old session.
 | `src/history_tools.rs` | The two read-only MCP tools that the answering agent gets |
 | `src/archive.rs` | Keeps the optional copies of transcripts, and puts one back to resume it |
 | `src/changes.rs` | Asks git what changed in an agent's folder |
+| `src/pulls.rs` | Asks `gh` about the pull request of each agent |
 | `src/prompts.rs` | Keeps the saved prompts |
 | `src/skills.rs` | Asks Claude Code which skills an agent can start with |
 | `src/usage.rs`, `src/usage_ui.rs` | Add up and draw the usage screen |
@@ -211,6 +256,7 @@ Unlike the index, the archive can be the only copy of an old session.
 | `src/ui.rs`, `src/ui_changes.rs`, `src/ui_skills.rs`, `src/theme.rs` | Draw it |
 | `src/tui.rs` | Event loop, and background refresh every two seconds |
 | `src/notify.rs` | Notices when an agent needs you or ends, and picks how to alert you |
+| `src/reply.rs`, `src/ui_reply.rs` | Answer an agent: the hook, the dialog and the delivery |
 | `src/open.rs` | Chooses between attaching and resuming, so a conversation is never opened twice |
 
 The sessions in the recordings are made up, and the waits are cut short.

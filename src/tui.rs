@@ -7,6 +7,8 @@ use crate::changes::{self, Changes, Target};
 use crate::index::Index;
 use crate::notify::{self, Channel, Route, Watch};
 use crate::prompts;
+use crate::pulls::{self, Pull, Wanted, Watcher};
+use crate::reply::Answer;
 use crate::skills::{self, Skill};
 use crate::ui::{self, View};
 use anyhow::{Context, Result, bail};
@@ -18,15 +20,17 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
+use std::collections::HashMap;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const GH: &str = "gh";
 const REFRESH: Duration = Duration::from_secs(2);
 
 enum Update {
@@ -36,6 +40,7 @@ enum Update {
     Indexed(Result<bool>),
     ArchiveFailed(anyhow::Error),
     Stopped(Result<()>),
+    Replied(Answer, Result<()>),
     /// The desktop could not show an alert.
     AlertFailed,
     /// News about a question, with its number.
@@ -43,6 +48,8 @@ enum Update {
     Answered(u64, Result<String>),
     Changes(Target, Result<Changes>),
     Skills(String, Result<Vec<Skill>>),
+    Pulls(HashMap<String, Pull>),
+    BrowserFailed(anyhow::Error),
 }
 
 pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Index>) -> Result<()> {
@@ -72,6 +79,8 @@ pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Ind
     let (send, updates) = mpsc::channel();
     watch_agents(claude.clone(), send.clone(), paused.clone());
     watch_history(writer, send.clone(), paused.clone());
+    let wanted_pulls = Arc::new(Mutex::new(Vec::new()));
+    watch_pulls(wanted_pulls.clone(), send.clone(), paused.clone());
 
     let mut terminal = ratatui::init();
     let _ = execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange);
@@ -90,6 +99,7 @@ pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Ind
         running: None,
         changes: None,
         skills: None,
+        wanted_pulls,
     };
     let result = context.run(&mut terminal);
     let _ = execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
@@ -129,6 +139,29 @@ fn watch_history(mut index: Index, send: Sender<Update>, paused: Arc<AtomicBool>
     });
 }
 
+/// Asks GitHub about one agent at a time, on a thread of its own because the network is slow.
+fn watch_pulls(wanted: Arc<Mutex<Vec<Wanted>>>, send: Sender<Update>, paused: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        let mut watcher = Watcher::new(GH.into());
+        loop {
+            let agents = wanted.lock().map(|w| w.clone()).unwrap_or_default();
+            watcher.forget_all_but(&agents);
+            for agent in &agents {
+                if paused.load(Ordering::Relaxed) {
+                    break;
+                }
+                match watcher.check(agent) {
+                    Ok(false) => {}
+                    Ok(true) if send.send(Update::Pulls(watcher.pulls())).is_ok() => {}
+                    // Without `gh` there is nothing to look for.
+                    _ => return,
+                }
+            }
+            thread::sleep(REFRESH);
+        }
+    });
+}
+
 struct Loop {
     app: App,
     view: View,
@@ -149,6 +182,8 @@ struct Loop {
     changes: Option<(Target, Option<Instant>)>,
     /// The folder whose skills were asked for last.
     skills: Option<String>,
+    /// The agents on screen, for the thread that looks for their pull requests.
+    wanted_pulls: Arc<Mutex<Vec<Wanted>>>,
 }
 
 impl Loop {
@@ -172,6 +207,7 @@ impl Loop {
                     Update::Stopped(Ok(())) => {
                         self.app.notice = Some("Stopped. Its conversation is kept.".into())
                     }
+                    Update::Replied(answer, result) => self.app.replied(answer, result),
                     Update::AlertFailed => Route::Bell.write(&mut io::stdout(), "")?,
                     Update::AskStep(n, step) if n == self.question => self.app.asking_step(&step),
                     Update::Answered(n, answer) if n == self.question => {
@@ -186,6 +222,8 @@ impl Loop {
                     Update::Skills(folder, result) => {
                         self.app.set_skills(folder, result.map_err(|e| format!("{e:#}")));
                     }
+                    Update::BrowserFailed(e) => self.app.notice = Some(format!("{e:#}")),
+                    Update::Pulls(pulls) => self.app.pulls = pulls,
                     Update::Stopped(Err(e)) => self.app.notice = Some(format!("{e:#}")),
                 }
             }
@@ -229,7 +267,24 @@ impl Loop {
                             let _ = send.send(list_agents(&claude));
                         });
                     }
+                    Action::Reply(answer) => {
+                        self.app.notice = Some("Sending…".into());
+                        let (send, claude) = (self.send.clone(), self.app.claude.clone());
+                        thread::spawn(move || {
+                            let result = answer.send(&claude);
+                            let _ = send.send(Update::Replied(answer, result));
+                            let _ = send.send(list_agents(&claude));
+                        });
+                    }
                     Action::Ask { question, earlier } => self.ask(&question, &earlier)?,
+                    Action::Browse(url) => {
+                        let send = self.send.clone();
+                        thread::spawn(move || {
+                            if let Err(e) = pulls::open(Path::new(GH), &url) {
+                                let _ = send.send(Update::BrowserFailed(e));
+                            }
+                        });
+                    }
                     Action::StopAsking => {
                         self.question += 1;
                         self.running = None;
@@ -258,7 +313,11 @@ impl Loop {
         {
             self.alert(text)?;
         }
-        self.app.set_agents(listed)
+        self.app.set_agents(listed)?;
+        if let Ok(mut wanted) = self.wanted_pulls.lock() {
+            *wanted = self.app.wanted_pulls()?;
+        }
+        Ok(())
     }
 
     fn alert(&self, text: String) -> Result<()> {

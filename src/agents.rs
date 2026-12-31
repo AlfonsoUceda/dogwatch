@@ -33,6 +33,9 @@ pub struct Agent {
     /// Filled in by `list`, because Claude Code does not report it.
     #[serde(skip)]
     pub project: String,
+    /// What it asks, when it can be answered from here. Filled in by `list` too.
+    #[serde(skip)]
+    pub request: Option<crate::reply::Request>,
 }
 
 /// Ordered by how much the session wants your attention.
@@ -97,6 +100,7 @@ pub fn parse(json: &[u8]) -> Result<Vec<Agent>> {
 }
 
 pub fn list(claude: &Path) -> Result<Vec<Agent>> {
+    let began = std::time::SystemTime::now();
     let out = run(Command::new(claude).args(["agents", "--json", "--all"]), LIST_TIMEOUT)
         .with_context(|| format!("could not run {}", claude.display()))?;
     if !out.status.success() {
@@ -111,6 +115,7 @@ pub fn list(claude: &Path) -> Result<Vec<Agent>> {
     for a in &mut agents {
         a.project = project(Path::new(&a.cwd)).to_string_lossy().into_owned();
     }
+    crate::reply::attach_requests(&mut agents, began);
     Ok(agents)
 }
 
@@ -190,7 +195,7 @@ fn read(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
     receive
 }
 
-fn first_line(bytes: &[u8]) -> String {
+pub fn first_line(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let line = text.lines().find(|l| !l.trim().is_empty());
     line.unwrap_or("no error message").trim().to_string()
