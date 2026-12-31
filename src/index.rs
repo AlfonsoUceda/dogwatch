@@ -166,12 +166,6 @@ impl Index {
         }
     }
 
-    fn transcript(&self, session: i64) -> Result<PathBuf> {
-        let path: String =
-            self.db.query_row("SELECT path FROM sessions WHERE row = ?", [session], |r| r.get(0))?;
-        Ok(path.into())
-    }
-
     fn update(&mut self, path: &Path) -> Result<bool> {
         let mut file = File::open(path)?;
         let size = file.metadata()?.len() as i64;
@@ -367,6 +361,12 @@ impl Index {
                 session_from_row,
             )
             .optional()?)
+    }
+
+    pub fn transcript(&self, session: i64) -> Result<PathBuf> {
+        let path: String =
+            self.db.query_row("SELECT path FROM sessions WHERE row = ?", [session], |r| r.get(0))?;
+        Ok(path.into())
     }
 
     /// How many messages contain any of the words, per session row.

@@ -3,6 +3,7 @@
 use crate::agents::{self, Agent};
 use crate::app::{Action, App, Pause};
 use crate::ask::{self, Running, Step};
+use crate::changes::{self, Changes, Target};
 use crate::index::Index;
 use crate::notify::{self, Channel, Route, Watch};
 use crate::ui::{self, View};
@@ -38,6 +39,7 @@ enum Update {
     /// News about a question, with its number.
     AskStep(u64, Step),
     Answered(u64, Result<String>),
+    Changes(Target, Result<Changes>),
 }
 
 pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Index>) -> Result<()> {
@@ -82,6 +84,7 @@ pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Ind
         focused: false,
         question: 0,
         running: None,
+        changes: None,
     };
     let result = context.run(&mut terminal);
     let _ = execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
@@ -137,6 +140,8 @@ struct Loop {
     /// Number of the latest question, to tell late news about a stopped one apart.
     question: u64,
     running: Option<Running>,
+    /// The changes asked for last. The time is when they came, `None` while git is busy.
+    changes: Option<(Target, Option<Instant>)>,
 }
 
 impl Loop {
@@ -167,6 +172,10 @@ impl Loop {
                         self.app.finish_asking(answer.map_err(|e| format!("{e:#}")))?;
                     }
                     Update::AskStep(..) | Update::Answered(..) => {}
+                    Update::Changes(target, result) => {
+                        self.changes = Some((target.clone(), Some(Instant::now())));
+                        self.app.set_changes(target, result.map_err(|e| format!("{e:#}")));
+                    }
                     Update::Stopped(Err(e)) => self.app.notice = Some(format!("{e:#}")),
                 }
             }
@@ -178,6 +187,7 @@ impl Loop {
                 last_reload = Instant::now();
                 stale = false;
             }
+            self.read_changes();
             terminal.draw(|frame| ui::draw(frame, &mut self.app, &mut self.view))?;
 
             if !event::poll(Duration::from_millis(250))? {
@@ -269,6 +279,24 @@ impl Loop {
                 Ok(())
             }
             Err(e) => self.app.finish_asking(Err(format!("{e:#}"))),
+        }
+    }
+
+    /// Reads the changes on screen again every few seconds, one git at a time.
+    fn read_changes(&mut self) {
+        let Some(target) = self.app.wanted_changes() else { return };
+        let due = match &self.changes {
+            None => true,
+            Some((_, None)) => false,
+            Some((last, Some(at))) => *last != target || at.elapsed() > REFRESH,
+        };
+        if due {
+            self.changes = Some((target.clone(), None));
+            let send = self.send.clone();
+            thread::spawn(move || {
+                let result = changes::read(&target);
+                let _ = send.send(Update::Changes(target, result));
+            });
         }
     }
 

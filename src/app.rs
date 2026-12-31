@@ -2,6 +2,7 @@
 
 use crate::agents::{self, Agent, Phase};
 use crate::ask::{self, Answer, Step};
+use crate::changes::{Changes, Target};
 use crate::index::{Index, Message, Session};
 use crate::open;
 use anyhow::Result;
@@ -145,6 +146,15 @@ pub struct App {
     pub scroll: Option<usize>,
     /// Set to make the view scroll to the current match.
     pub jump: bool,
+
+    /// Whether the right pane shows what an agent changed instead of what it said.
+    pub diff: bool,
+    /// The changes read last, and whose they are.
+    changes: Option<(Target, Result<Changes, String>)>,
+    pub changes_version: u64,
+    pub changes_top: usize,
+    /// Set to make the view go to the next or the previous file.
+    pub file_step: Option<isize>,
 }
 
 impl App {
@@ -172,6 +182,11 @@ impl App {
             preview_version: 0,
             scroll: None,
             jump: false,
+            diff: false,
+            changes: None,
+            changes_version: 0,
+            changes_top: 0,
+            file_step: None,
         }
     }
 
@@ -317,6 +332,59 @@ impl App {
         Ok(())
     }
 
+    pub fn showing_changes(&self) -> bool {
+        self.diff
+            && !self.asking
+            && self.search.is_none()
+            && self.current().is_some_and(|i| i.agent.is_some())
+    }
+
+    /// Whose changes the screen needs, for the event loop to read them.
+    pub fn wanted_changes(&self) -> Option<Target> {
+        let item = self.current().filter(|_| self.showing_changes())?;
+        let transcript = item.session.as_ref().and_then(|s| self.index.transcript(s.row).ok());
+        let cwd = item.agent.as_ref()?.cwd.clone();
+        Some(Target { key: item.key.clone(), cwd, transcript })
+    }
+
+    pub fn set_changes(&mut self, target: Target, result: Result<Changes, String>) {
+        let same = self.changes.as_ref().is_some_and(|(t, _)| t.key == target.key);
+        if !same {
+            self.changes_top = 0;
+        }
+        let new = Some((target, result));
+        if self.changes != new {
+            self.changes = new;
+            self.changes_version += 1;
+        }
+    }
+
+    /// The changes of the selected agent, once they have been read.
+    pub fn changes(&self) -> Option<&Result<Changes, String>> {
+        let key = &self.current()?.key;
+        self.changes.as_ref().filter(|(target, _)| target.key == *key).map(|(_, result)| result)
+    }
+
+    /// How many other agents may have edited the folder that is being compared.
+    pub fn neighbours(&self) -> usize {
+        let (Some(item), Some(Ok(changes))) = (self.current(), self.changes()) else { return 0 };
+        // An agent that moved into a worktree has it for itself.
+        if !std::path::Path::new(&item.cwd).starts_with(&changes.folder) {
+            return 0;
+        }
+        self.agents.iter().filter(|a| a.key() != item.key && a.cwd == item.cwd).count()
+    }
+
+    fn toggle_changes(&mut self) {
+        if self.current().is_some_and(|i| i.agent.is_none()) {
+            self.say("Only agents have changes to show, not past sessions.".into());
+            return;
+        }
+        self.diff = !self.diff;
+        self.reading = self.diff;
+        self.changes_top = 0;
+    }
+
     fn select(&mut self, to: usize) -> Result<()> {
         let to = to.min(self.items.len().saturating_sub(1));
         if to != self.selected {
@@ -407,12 +475,18 @@ impl App {
                 self.reload()?;
             }
             KeyCode::Tab => self.reading = !self.reading,
-            KeyCode::Esc => self.reading = false,
+            KeyCode::Esc => (self.reading, self.diff) = (false, false),
+            KeyCode::Char('d') => self.toggle_changes(),
+            KeyCode::Right if self.showing_changes() => self.file_step = Some(1),
+            KeyCode::Left if self.showing_changes() => self.file_step = Some(-1),
             KeyCode::Up | KeyCode::Char('k') if self.reading => {
                 return Ok(self.scroll_to(top.saturating_sub(1)));
             }
             KeyCode::Down | KeyCode::Char('j') if self.reading => return Ok(self.scroll_to(top + 1)),
             KeyCode::Home | KeyCode::Char('g') if self.reading => return Ok(self.scroll_to(0)),
+            KeyCode::End | KeyCode::Char('G') if self.reading && self.showing_changes() => {
+                self.changes_top = usize::MAX;
+            }
             KeyCode::End | KeyCode::Char('G') if self.reading => self.scroll = None,
             KeyCode::Up | KeyCode::Char('k') => self.select(self.selected.saturating_sub(1))?,
             KeyCode::Down | KeyCode::Char('j') => self.select(self.selected + 1)?,
@@ -546,7 +620,11 @@ impl App {
     }
 
     fn scroll_to(&mut self, line: usize) -> Action {
-        self.scroll = Some(line);
+        if self.showing_changes() {
+            self.changes_top = line;
+        } else {
+            self.scroll = Some(line);
+        }
         Action::None
     }
 

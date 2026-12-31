@@ -3,6 +3,7 @@
 use super::*;
 use crate::agents::Agent;
 use crate::app::Action;
+use crate::changes::{Changes, DiffLine, FileChange, Kind};
 use crate::index::Index;
 use chrono::{DateTime, Duration, Local, TimeZone};
 use ratatui::Terminal;
@@ -164,7 +165,7 @@ fn live_screen_matches_the_design() {
                                  │  Press enter to open it and answer.
                                  │  Detach to come back here.
 ─────────────────────────────────┴──────────────────────────────────────────────
- enter open   l logs   x stop   n new   / search   a ask   tab pane   ? help
+ enter open   d diff   x stop   n new   / search   a ask   ? help
 "#
     .trim_start_matches('\n');
     let text = s.text();
@@ -282,6 +283,101 @@ fn explains_empty_and_failing_states() {
     s.press(KeyCode::Enter);
 }
 
+fn sample_changes() -> Changes {
+    let refund = FileChange {
+        path: "src/refund.rs".into(),
+        added: 1,
+        removed: 1,
+        lines: vec![
+            DiffLine::Part("fn refund".into()),
+            DiffLine::Same(8, "    let parts = split(total);".into()),
+            DiffLine::Removed("    parts.map(round).sum()".into()),
+            DiffLine::Added(9, "    round(parts.sum())".into()),
+        ],
+        ..Default::default()
+    };
+    let lines = (1..=40).map(|n| DiffLine::Added(n, format!("line {n}"))).collect();
+    let test =
+        FileChange { path: "tests/refund.rs".into(), kind: Kind::Added, added: 40, lines, ..refund.clone() };
+    Changes {
+        folder: "/home/me/code/checkout-api".into(),
+        branch: "fix/refund".into(),
+        base: Some("main".into()),
+        commits: 1,
+        uncommitted: 1,
+        files: vec![refund, FileChange { removed: 0, ..test }],
+        cut: false,
+    }
+}
+
+#[test]
+fn shows_what_an_agent_changed() {
+    let mut s = Screen::new(80, 24, true, true);
+    assert_eq!(s.app.wanted_changes(), None);
+    s.press(KeyCode::Char('d'));
+    assert!(s.text().contains("Reading the changes…"));
+    let target = s.app.wanted_changes().unwrap();
+    assert!(target.transcript.as_ref().unwrap().ends_with("refund.jsonl"));
+    s.app.set_changes(target, Ok(sample_changes()));
+    let expected = r#"
+ fix-refund-rounding                                            2 files  +41 -1
+ fix/refund · 1 commit since main · 1 file not committed · ~/code/checkout-api
+
+ M src/refund.rs                                                          +1 -1
+ A tests/refund.rs                                                       +40 -0
+
+ M src/refund.rs                                                          +1 -1
+     8       let parts = split(total);
+       -     parts.map(round).sum()
+     9 +     round(parts.sum())
+
+ A tests/refund.rs                                                       +40 -0
+     1 + line 1
+"#
+    .trim_start_matches('\n');
+    let text = s.text();
+    let body: String = text.lines().skip(2).take(13).map(|l| format!("{l}\n")).collect();
+    assert_eq!(body, expected, "\n{text}");
+
+    // The name of the file stays in view while its lines scroll by.
+    s.press(KeyCode::Right);
+    s.press(KeyCode::Right);
+    s.press(KeyCode::Down);
+    let text = s.text();
+    assert!(text.lines().nth(4).unwrap().contains("tests/refund.rs"), "{text}");
+    assert!(text.lines().nth(5).unwrap().ends_with("+ line 1"), "{text}");
+    s.press(KeyCode::Char('G'));
+    assert!(s.text().contains("line 40"));
+
+    // Next to the list, moving on shows the next agent, and never this diff under its name.
+    s.press(KeyCode::Tab);
+    s.press(KeyCode::Down);
+    let text = s.text();
+    assert!(text.contains("NEEDS YOU") && text.contains("Reading the changes…"), "{text}");
+    let target = s.app.wanted_changes().unwrap();
+    s.app.set_changes(target, Err("Its folder is not in a git repository.".into()));
+    assert!(s.text().contains("not in a git"));
+    s.press(KeyCode::Esc);
+    assert_eq!(s.app.wanted_changes(), None);
+
+    s.press(KeyCode::Char('G'));
+    s.press(KeyCode::Char('d'));
+    assert!(s.text().contains("Only agents have changes to show"));
+}
+
+#[test]
+fn warns_when_agents_share_a_folder() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.app.agents[1].cwd = "/home/me/code/checkout-api".into();
+    s.press(KeyCode::Char('d'));
+    let target = s.app.wanted_changes().unwrap();
+    s.app.set_changes(target.clone(), Ok(sample_changes()));
+    assert!(s.text().contains("1 other agent started in this folder"));
+    let folder = "/home/me/code/checkout-api/.claude/worktrees/x".into();
+    s.app.set_changes(target, Ok(Changes { folder, ..sample_changes() }));
+    assert!(!s.text().contains("other agent"));
+}
+
 #[test]
 fn draws_at_every_size() {
     for (w, h) in [(1, 1), (29, 8), (30, 8), (63, 10), (64, 10), (100, 30), (200, 60)] {
@@ -294,6 +390,14 @@ fn draws_at_every_size() {
         s.press(KeyCode::Tab);
         s.text();
         s.press(KeyCode::PageUp);
+        s.press(KeyCode::Char('d'));
+        if let Some(target) = s.app.wanted_changes() {
+            s.app.set_changes(target, Ok(sample_changes()));
+        }
+        for key in [KeyCode::Right, KeyCode::Tab, KeyCode::Left, KeyCode::PageDown] {
+            s.press(key);
+            s.text();
+        }
         s.press(KeyCode::Char('/'));
         s.write("round");
         s.text();
@@ -316,4 +420,15 @@ fn says_when_a_session_is_only_in_the_archive() {
     fs::remove_file(s._dir.path().join("projects/p/refund.jsonl")).unwrap();
     s.app.reload().unwrap();
     assert!(s.text().contains("from your archive"));
+}
+
+#[test]
+fn asking_replaces_an_open_diff() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.press(KeyCode::Char('d'));
+    s.press(KeyCode::Tab);
+    assert!(s.app.showing_changes());
+    s.press(KeyCode::Char('a'));
+    assert!(!s.app.showing_changes() && s.app.wanted_changes().is_none());
+    s.text();
 }
