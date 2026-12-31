@@ -1,6 +1,7 @@
 mod agents;
 mod app;
 mod index;
+mod notify;
 mod open;
 mod theme;
 mod transcript;
@@ -24,6 +25,9 @@ struct Cli {
     /// Claude Code executable to use
     #[arg(long, env = "DOGWATCH_CLAUDE", default_value = "claude", global = true)]
     claude: PathBuf,
+    /// How the interface alerts you when a background agent needs you, finishes or fails
+    #[arg(long, env = "DOGWATCH_NOTIFY", value_enum, default_value = "auto")]
+    notify: notify::Channel,
     #[command(subcommand)]
     command: Option<Cmd>,
 }
@@ -63,7 +67,7 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let Some(command) = cli.command else { return tui::run(cli.claude, open_index) };
+    let Some(command) = cli.command else { return tui::run(cli.claude, cli.notify, open_index) };
     let mut out = io::stdout().lock();
     match command {
         Cmd::Agents => {

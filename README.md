@@ -29,6 +29,23 @@ dogwatch open <id>           # attach to an agent, or resume a past session
 dogwatch stop <id>
 ```
 
+## Alerts
+
+While dogwatch is open and you are in another window, it alerts you when a background
+agent needs you, finishes or fails. It uses the terminal's own notifications in Ghostty,
+kitty and WezTerm, and `osascript` (macOS) or `notify-send` (Linux) elsewhere. Where none
+of these can work, such as most SSH sessions, it rings the terminal bell.
+
+Choose one yourself with `--notify` or `DOGWATCH_NOTIFY`: `terminal`, `desktop`, `bell` or
+`off`. On macOS, allow notifications for your terminal, or for Script Editor when
+`osascript` is used, in System Settings. In tmux, `set -g focus-events on` stops alerts
+while you are looking at dogwatch.
+
+There are no alerts while you are attached to an agent, or for sessions that are open in
+another terminal.
+
+## Opening agents
+
 An agent that is open in another terminal can be read but not opened, because Claude Code
 has no way to attach to it.
 
@@ -46,6 +63,7 @@ bundled SQLite, and the `claude` command. Use `--claude <path>` or `DOGWATCH_CLA
 | `src/app.rs` | What the screen shows and what each key does |
 | `src/ui.rs`, `src/theme.rs` | Draw it |
 | `src/tui.rs` | Event loop, and background refresh every two seconds |
+| `src/notify.rs` | Notices when an agent needs you or ends, and picks how to alert you |
 | `src/open.rs` | Chooses between attaching and resuming, so a conversation is never opened twice |
 
 The index is a cache in your user cache directory (`dogwatch/`), readable only by you. It

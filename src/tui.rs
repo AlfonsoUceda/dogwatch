@@ -3,15 +3,19 @@
 use crate::agents::{self, Agent};
 use crate::app::{Action, App, Pause};
 use crate::index::Index;
+use crate::notify::{self, Channel, Route, Watch};
 use crate::ui::{self, View};
 use anyhow::{Context, Result, bail};
 use chrono::Local;
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, Event,
+    KeyEventKind,
+};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,13 +26,16 @@ use std::time::{Duration, Instant};
 const REFRESH: Duration = Duration::from_secs(2);
 
 enum Update {
-    Agents(Result<Vec<Agent>>),
+    /// With the time the listing began, because listings can arrive out of order.
+    Agents(Instant, Result<Vec<Agent>>),
     /// A pass over the transcripts ended; says whether it changed anything.
     Indexed(Result<bool>),
     Stopped(Result<()>),
+    /// The desktop could not show an alert.
+    AlertFailed,
 }
 
-pub fn run(claude: PathBuf, open_index: impl Fn() -> Result<Index>) -> Result<()> {
+pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Index>) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("the interface needs a terminal; see `dogwatch --help` for commands that do not");
     }
@@ -56,10 +63,21 @@ pub fn run(claude: PathBuf, open_index: impl Fn() -> Result<Index>) -> Result<()
     watch_history(writer, send.clone(), paused.clone());
 
     let mut terminal = ratatui::init();
-    let _ = execute!(io::stdout(), EnableBracketedPaste);
-    let mut context = Loop { app, view: View::default(), updates, send, paused, quit };
+    let _ = execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange);
+    let mut context = Loop {
+        app,
+        view: View::default(),
+        updates,
+        send,
+        paused,
+        quit,
+        listed_at: None,
+        watch: Watch::default(),
+        route: Route::choose(alerts),
+        focused: false,
+    };
     let result = context.run(&mut terminal);
-    let _ = execute!(io::stdout(), DisableBracketedPaste);
+    let _ = execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
     ratatui::restore();
     result
 }
@@ -67,12 +85,17 @@ pub fn run(claude: PathBuf, open_index: impl Fn() -> Result<Index>) -> Result<()
 fn watch_agents(claude: PathBuf, send: Sender<Update>, paused: Arc<AtomicBool>) {
     thread::spawn(move || {
         loop {
-            if !paused.load(Ordering::Relaxed) && send.send(Update::Agents(agents::list(&claude))).is_err() {
+            if !paused.load(Ordering::Relaxed) && send.send(list_agents(&claude)).is_err() {
                 return;
             }
             thread::sleep(REFRESH);
         }
     });
+}
+
+fn list_agents(claude: &Path) -> Update {
+    let began = Instant::now();
+    Update::Agents(began, agents::list(claude))
 }
 
 fn watch_history(mut index: Index, send: Sender<Update>, paused: Arc<AtomicBool>) {
@@ -93,6 +116,12 @@ struct Loop {
     send: Sender<Update>,
     paused: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
+    /// When the listing on screen began.
+    listed_at: Option<Instant>,
+    watch: Watch,
+    route: Route,
+    /// Stays false in terminals that do not report focus, so they always get alerts.
+    focused: bool,
 }
 
 impl Loop {
@@ -102,7 +131,7 @@ impl Loop {
         while !self.quit.load(Ordering::Relaxed) {
             while let Ok(update) = self.updates.try_recv() {
                 match update {
-                    Update::Agents(listed) => self.app.set_agents(listed)?,
+                    Update::Agents(began, listed) => self.set_agents(began, listed, !self.focused)?,
                     Update::Indexed(result) => {
                         stale |= self.app.indexing || matches!(result, Ok(true));
                         self.app.indexing = false;
@@ -113,6 +142,7 @@ impl Loop {
                     Update::Stopped(Ok(())) => {
                         self.app.notice = Some("Stopped. Its conversation is kept.".into())
                     }
+                    Update::AlertFailed => Route::Bell.write(&mut io::stdout(), "")?,
                     Update::Stopped(Err(e)) => self.app.notice = Some(format!("{e:#}")),
                 }
             }
@@ -131,9 +161,14 @@ impl Loop {
             }
             // Take all waiting input before drawing again, so held keys do not lag behind.
             loop {
-                let action = match event::read()? {
+                let event = event::read()?;
+                let action = match event {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
                         self.app.key(key, self.view.page, self.view.top)?
+                    }
+                    Event::FocusGained | Event::FocusLost => {
+                        self.focused = event == Event::FocusGained;
+                        Action::None
                     }
                     Event::Paste(text) => self.app.paste(&text).map(|()| Action::None)?,
                     _ => Action::None,
@@ -146,7 +181,7 @@ impl Loop {
                         let (send, claude) = (self.send.clone(), self.app.claude.clone());
                         thread::spawn(move || {
                             let _ = send.send(Update::Stopped(agents::stop(&claude, &id)));
-                            let _ = send.send(Update::Agents(agents::list(&claude)));
+                            let _ = send.send(list_agents(&claude));
                         });
                     }
                     Action::Run { command, pause } => {
@@ -162,6 +197,33 @@ impl Loop {
         Ok(())
     }
 
+    fn set_agents(&mut self, began: Instant, listed: Result<Vec<Agent>>, alert: bool) -> Result<()> {
+        if self.listed_at.is_some_and(|last| began < last) {
+            return Ok(());
+        }
+        self.listed_at = Some(began);
+        if let Ok(agents) = &listed
+            && let Some(text) = self.watch.update(agents)
+            && alert
+        {
+            self.alert(text)?;
+        }
+        self.app.set_agents(listed)
+    }
+
+    fn alert(&self, text: String) -> Result<()> {
+        if self.route == Route::Desktop {
+            let send = self.send.clone();
+            thread::spawn(move || {
+                if !notify::send_to_desktop(&text) {
+                    let _ = send.send(Update::AlertFailed);
+                }
+            });
+            return Ok(());
+        }
+        Ok(self.route.write(&mut io::stdout(), &text)?)
+    }
+
     /// Lends the terminal to a command, and takes it back when the command ends.
     fn hand_over(
         &mut self,
@@ -170,7 +232,7 @@ impl Loop {
         pause: Pause,
     ) -> Result<()> {
         self.paused.store(true, Ordering::Relaxed);
-        let _ = execute!(io::stdout(), DisableBracketedPaste);
+        let _ = execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
         ratatui::restore();
         let status = command.status();
         let failed = !matches!(&status, Ok(s) if s.success());
@@ -183,10 +245,13 @@ impl Loop {
             io::stdin().read_line(&mut String::new())?;
         }
         enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+        execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste, EnableFocusChange)?;
+        self.focused = false;
         terminal.clear()?;
         self.paused.store(false, Ordering::Relaxed);
+        // You are back at the list, which shows what changed, so no alert.
+        let began = Instant::now();
         let listed = agents::list(&self.app.claude);
-        self.app.set_agents(listed)
+        self.set_agents(began, listed, false)
     }
 }
