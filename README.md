@@ -46,6 +46,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `n` | Start a background agent, from a new prompt or a saved one |
 | `p` | Group the agents by project, or by state again |
 | `d` | Show what an agent changed; `←` and `→` step through the files |
+| `o` | Open the agent's pull request in the browser |
 | `l`, `x` | Show an agent's logs, or stop it (asks first) |
 | `tab` | Switch between the list and the conversation; in a search, keep to one project |
 | `?`, `q` | Help, quit. Agents keep running when you quit |
@@ -87,7 +88,8 @@ share a folder also share its diff, and dogwatch says so. It only reads your rep
 ## Pull requests
 
 An agent with a pull request shows it below its name: open, draft, merged or closed, and whether
-the checks are running, failed or passed. Select the agent to see the title too.
+the checks are running, failed or passed. Select the agent to see the title too, and
+press `o` to open it in your browser.
 
 dogwatch looks this up with the [GitHub command line tool](https://cli.github.com), so install
 `gh` and sign in with `gh auth login`. Without it, everything else works the same. The pull

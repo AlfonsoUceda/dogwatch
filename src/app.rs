@@ -119,9 +119,17 @@ pub enum Action {
     None,
     Quit,
     Stop(String),
-    Ask { question: String, earlier: Vec<(String, String)> },
+    Ask {
+        question: String,
+        earlier: Vec<(String, String)>,
+    },
     StopAsking,
-    Run { command: Command, pause: Pause },
+    /// Show an address in the browser.
+    Browse(String),
+    Run {
+        command: Command,
+        pause: Pause,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -556,6 +564,7 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => self.select(0)?,
             KeyCode::End | KeyCode::Char('G') => self.select(usize::MAX)?,
             KeyCode::Char('l') => return Ok(self.logs()),
+            KeyCode::Char('o') => return Ok(self.browse()),
             KeyCode::Char('x') => self.ask_to_stop(),
             KeyCode::Char('n') => {
                 let mut dirs = vec![self.launch_dir.clone()];
@@ -777,6 +786,17 @@ impl App {
                 Action::Run { command, pause: Pause::Always }
             }
             None => self.say("Only background agents have logs.".into()),
+        }
+    }
+
+    fn browse(&mut self) -> Action {
+        match self.current().and_then(|i| self.pulls.get(&i.key)) {
+            Some(pull) => {
+                let (number, url) = (pull.number, pull.url.clone());
+                self.say(format!("Opening #{number} in the browser…"));
+                Action::Browse(url)
+            }
+            None => self.say("It has no pull request to open.".into()),
         }
     }
 

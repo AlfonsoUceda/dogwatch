@@ -237,7 +237,15 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
                 ("u", "usage"),
             ];
             // At 80 columns not every key fits. The help lists these too.
-            if area.width >= 98 {
+            let mut roomy = 98;
+            if app.current().is_some_and(|i| app.pulls.contains_key(&i.key)) {
+                if area.width < 88 {
+                    keys.retain(|(key, _)| *key != "u");
+                }
+                keys.insert(2, ("o", "browser"));
+                roomy = 108;
+            }
+            if area.width >= roomy {
                 keys.extend([("l", "logs"), ("tab", "pane")]);
             }
             keys.push(("?", "help"));
@@ -754,8 +762,8 @@ fn help(frame: &mut Frame, area: Rect) {
         ("↑ ↓  j k", "move, or scroll the conversation"),
         ("enter", "open the agent, or resume"),
         ("p", "group agents by project or state"),
-        ("d", "show what an agent changed"),
-        ("←→", "next, previous file of a diff"),
+        ("d", "what an agent changed; ←→ by file"),
+        ("o", "open its pull request in a browser"),
         ("l", "show an agent's logs"),
         ("x", "stop an agent, asks first"),
         ("n", "new agent, or a saved prompt"),

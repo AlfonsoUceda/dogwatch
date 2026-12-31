@@ -7,7 +7,7 @@ use crate::changes::{self, Changes, Target};
 use crate::index::Index;
 use crate::notify::{self, Channel, Route, Watch};
 use crate::prompts;
-use crate::pulls::{Pull, Wanted, Watcher};
+use crate::pulls::{self, Pull, Wanted, Watcher};
 use crate::ui::{self, View};
 use anyhow::{Context, Result, bail};
 use chrono::Local;
@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const GH: &str = "gh";
 const REFRESH: Duration = Duration::from_secs(2);
 
 enum Update {
@@ -44,6 +45,7 @@ enum Update {
     Answered(u64, Result<String>),
     Changes(Target, Result<Changes>),
     Pulls(HashMap<String, Pull>),
+    BrowserFailed(anyhow::Error),
 }
 
 pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Index>) -> Result<()> {
@@ -135,7 +137,7 @@ fn watch_history(mut index: Index, send: Sender<Update>, paused: Arc<AtomicBool>
 /// Asks GitHub about one agent at a time, on a thread of its own because the network is slow.
 fn watch_pulls(wanted: Arc<Mutex<Vec<Wanted>>>, send: Sender<Update>, paused: Arc<AtomicBool>) {
     thread::spawn(move || {
-        let mut watcher = Watcher::new("gh".into());
+        let mut watcher = Watcher::new(GH.into());
         loop {
             let agents = wanted.lock().map(|w| w.clone()).unwrap_or_default();
             watcher.forget_all_but(&agents);
@@ -209,6 +211,7 @@ impl Loop {
                         self.changes = Some((target.clone(), Some(Instant::now())));
                         self.app.set_changes(target, result.map_err(|e| format!("{e:#}")));
                     }
+                    Update::BrowserFailed(e) => self.app.notice = Some(format!("{e:#}")),
                     Update::Pulls(pulls) => self.app.pulls = pulls,
                     Update::Stopped(Err(e)) => self.app.notice = Some(format!("{e:#}")),
                 }
@@ -253,6 +256,14 @@ impl Loop {
                         });
                     }
                     Action::Ask { question, earlier } => self.ask(&question, &earlier)?,
+                    Action::Browse(url) => {
+                        let send = self.send.clone();
+                        thread::spawn(move || {
+                            if let Err(e) = pulls::open(Path::new(GH), &url) {
+                                let _ = send.send(Update::BrowserFailed(e));
+                            }
+                        });
+                    }
                     Action::StopAsking => {
                         self.question += 1;
                         self.running = None;

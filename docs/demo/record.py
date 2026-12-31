@@ -302,7 +302,8 @@ esac
         """`check` is how the only check ended, or None while it runs."""
         run = {"name": "test", "status": "COMPLETED" if check else "IN_PROGRESS", "conclusion": check or ""}
         new = self.root / "pull.new"
-        new.write_text(json.dumps({"number": number, "title": title, "state": state, "isDraft": False,
+        new.write_text(json.dumps({"number": number, "url": f"https://github.com/example/pull/{number}",
+                                   "title": title, "state": state, "isDraft": False,
                                    "closedAt": None, "statusCheckRollup": [run]}))
         new.rename(self.pulls / str(number))
 
@@ -541,6 +542,7 @@ def pulls(clip):
     clip.happen(3.5, "its checks pass, and the ones of flaky-login-test fail", 25)
     world.update_pull(129, index, state="MERGED", check="SUCCESS")
     clip.happen(3.5, "search-index-rebuild is merged", 25)
+    clip.press("o", 3, "open the pull request in your browser")
 
 
 def prompts(clip):

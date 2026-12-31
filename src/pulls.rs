@@ -4,14 +4,15 @@
 use crate::agents::Agent;
 use crate::changes::{self, Target};
 use crate::transcript;
+use anyhow::{Result, bail};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const FIELDS: &str = "number,title,state,isDraft,closedAt,statusCheckRollup";
+const FIELDS: &str = "number,url,title,state,isDraft,closedAt,statusCheckRollup";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -32,6 +33,7 @@ pub enum Checks {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pull {
     pub number: u64,
+    pub url: String,
     pub title: String,
     pub stage: Stage,
     pub checks: Checks,
@@ -152,6 +154,19 @@ impl Watcher {
     }
 }
 
+/// Shows a pull request in the browser that the user's `gh` is set up for.
+pub fn open(gh: &Path, url: &str) -> Result<()> {
+    let opened = Command::new(gh)
+        .args(["pr", "view", url, "--web"])
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::null())
+        .output();
+    match opened {
+        Ok(out) if out.status.success() => Ok(()),
+        _ => bail!("Can't open the browser. It is at {url}"),
+    }
+}
+
 #[derive(Debug)]
 enum Failure {
     Missing,
@@ -161,7 +176,7 @@ enum Failure {
 /// The pull request at an address, or the one of the branch checked out in a folder. Comes
 /// with the time it was merged or closed, in Unix milliseconds.
 fn ask(
-    gh: &PathBuf,
+    gh: &Path,
     folder: Option<PathBuf>,
     url: Option<&str>,
 ) -> Result<Option<(Pull, Option<i64>)>, Failure> {
@@ -192,6 +207,7 @@ fn ask(
 #[serde(rename_all = "camelCase")]
 struct Answer {
     number: u64,
+    url: String,
     title: String,
     state: String,
     #[serde(default)]
@@ -225,6 +241,7 @@ fn parse(json: &[u8]) -> Option<(Pull, Option<i64>)> {
     let closed = answer.closed_at.and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok());
     let pull = Pull {
         number: answer.number,
+        url: transcript::clean(&answer.url),
         title: transcript::clean(&answer.title).replace('\n', " "),
         stage,
         checks: checks(answer.status_check_rollup.unwrap_or_default()),

@@ -6,7 +6,7 @@ use std::path::Path;
 
 fn with_checks(checks: &str) -> String {
     format!(
-        r#"{{"number":7,"title":"Round \u001b[31monce","state":"OPEN","isDraft":false,"closedAt":null,
+        r#"{{"number":7,"url":"https://github.com/acme/shop/pull/7","title":"Round \u001b[31monce","state":"OPEN","isDraft":false,"closedAt":null,
             "statusCheckRollup":[{checks}]}}"#
     )
 }
@@ -187,6 +187,18 @@ fn prefers_the_pull_request_that_the_transcript_names() {
     assert_eq!(watcher.check(&wanted), Ok(true));
     let calls = desk.calls();
     assert!(calls.len() == 1 && calls[0].ends_with(&format!("pr view {url} --json {FIELDS}")), "{calls:?}");
+}
+
+#[test]
+fn opens_the_browser() {
+    let desk = Desk::new();
+    let url = "https://github.com/acme/shop/pull/7";
+    let error = open(&desk.path("gh"), url).unwrap_err().to_string();
+    assert!(error.contains(url), "{error}");
+    desk.calls();
+    desk.answers("");
+    open(&desk.path("gh"), url).unwrap();
+    assert!(desk.calls()[0].ends_with(&format!(" pr view {url} --web")));
 }
 
 #[test]
