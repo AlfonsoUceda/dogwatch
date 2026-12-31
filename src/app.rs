@@ -7,7 +7,8 @@ use crate::index::{Index, Message, Session};
 use crate::open;
 use crate::prompts;
 use crate::pulls::{Pull, Wanted};
-use crate::transcript::without_worktree;
+use crate::reply::{self, Next, Reply};
+use crate::transcript::{Role, without_worktree};
 use crate::ui::folder;
 use crate::usage::Screen;
 use anyhow::{Context, Result};
@@ -70,6 +71,7 @@ pub enum Dialog {
         /// What was typed before going through the saved prompts.
         draft: String,
     },
+    Reply(Box<Reply>),
 }
 
 #[derive(Default)]
@@ -120,6 +122,7 @@ pub enum Action {
     None,
     Quit,
     Stop(String),
+    Reply(reply::Answer),
     Ask {
         question: String,
         earlier: Vec<(String, String)>,
@@ -168,6 +171,8 @@ pub struct App {
     /// Set while the usage screen is shown.
     pub usage: Option<Screen>,
     pub dialog: Dialog,
+    /// An answer that could not be delivered, and the session it was for.
+    pub unsent: Option<(String, String)>,
     pub reading: bool,
     pub notice: Option<String>,
 
@@ -214,6 +219,7 @@ impl App {
             ask: Ask::default(),
             usage: None,
             dialog: Dialog::None,
+            unsent: None,
             reading: false,
             notice: None,
             preview: Preview::default(),
@@ -495,6 +501,10 @@ impl App {
         let text = crate::transcript::printable(lines.trim_matches('\n')).replace('\n', " ");
         if let Dialog::NewAgent { prompt, .. } = &mut self.dialog {
             prompt.push_str(&text);
+        } else if let Dialog::Reply(reply) = &mut self.dialog {
+            if reply.typing() {
+                reply.text.push_str(&text);
+            }
         } else if let (Dialog::None, true) = (&self.dialog, self.asking) {
             self.ask.input.push_str(&text);
         } else if let (Dialog::None, Some(search)) = (&self.dialog, &mut self.search) {
@@ -579,6 +589,7 @@ impl App {
             KeyCode::Char('l') => return Ok(self.logs()),
             KeyCode::Char('o') => return Ok(self.browse()),
             KeyCode::Char('x') => self.ask_to_stop(),
+            KeyCode::Char('r') => self.reply(),
             KeyCode::Char('n') => {
                 let mut dirs = vec![self.launch_dir.clone()];
                 dirs.extend(
@@ -727,7 +738,11 @@ impl App {
                 KeyCode::Enter if !prompt.trim().is_empty() => {
                     let mut command = Command::new(&self.claude);
                     // After `--`, a prompt that starts with a dash is not read as an option.
-                    command.args(["--bg", "--", prompt.trim()]).current_dir(&dirs[*dir]);
+                    command.arg("--bg").current_dir(&dirs[*dir]);
+                    if let Some(settings) = reply::settings() {
+                        command.args(["--settings", &settings]);
+                    }
+                    command.args(["--", prompt.trim()]);
                     self.dialog = Dialog::None;
                     return Action::Run { command, pause: Pause::OnFailure };
                 }
@@ -758,6 +773,14 @@ impl App {
                 }
                 _ => {
                     edit(prompt, code, ctrl);
+                }
+            },
+            Dialog::Reply(reply) => match reply.key(code, ctrl) {
+                Next::Stay => {}
+                Next::Close => self.dialog = Dialog::None,
+                Next::Send(answer) => {
+                    self.dialog = Dialog::None;
+                    return Action::Reply(answer);
                 }
             },
             Dialog::Help | Dialog::None => self.dialog = Dialog::None,
@@ -828,6 +851,45 @@ impl App {
                 self.say("It is open in another terminal. Stop it there.".into());
             }
         }
+    }
+
+    /// Whether the selected agent waits for something that can be answered from here.
+    pub fn can_reply(&self) -> bool {
+        self.current().and_then(|i| i.agent.as_ref()).is_some_and(reply::can_answer)
+    }
+
+    fn reply(&mut self) {
+        let Some(item) = self.current() else { return };
+        let Some(agent) = &item.agent else {
+            self.say("It is a past session. Press enter to resume it.".into());
+            return;
+        };
+        let said = self.preview.messages.iter().rev().find(|m| m.role == Role::Assistant);
+        let said = said.map_or("", |m| m.text.as_str());
+        match Reply::new(&item.name.replace('\n', " "), agent, said) {
+            Ok(mut reply) => {
+                if let Some((_, text)) = self.unsent.take_if(|(session, _)| session == reply.session()) {
+                    reply.text = text;
+                }
+                self.dialog = Dialog::Reply(Box::new(reply));
+            }
+            Err(e) => {
+                self.say(e.to_string());
+            }
+        }
+    }
+
+    pub fn replied(&mut self, answer: reply::Answer, result: Result<()>) {
+        let text = match result {
+            Ok(()) => "Answered.".into(),
+            Err(e) => {
+                if !answer.typed.is_empty() {
+                    self.unsent = Some((answer.session, answer.typed));
+                }
+                format!("Not sent: {e:#}")
+            }
+        };
+        self.say(text);
     }
 
     fn say(&mut self, text: String) -> Action {
@@ -925,7 +987,7 @@ pub fn chosen(saved: &[String], prompt: &str) -> Option<usize> {
 }
 
 /// Applies a key to a one-line text field. Returns whether the text changed.
-fn edit(text: &mut String, code: KeyCode, ctrl: bool) -> bool {
+pub fn edit(text: &mut String, code: KeyCode, ctrl: bool) -> bool {
     let before = text.len();
     match code {
         KeyCode::Backspace => {
