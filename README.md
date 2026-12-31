@@ -57,6 +57,8 @@ Press `p` to list the agents under the project they work in, and `p` again to go
 A project is a git repository with all its worktrees, or a folder outside of one. Projects
 where an agent needs you come first. dogwatch remembers your choice.
 
+![Pressing p to group the agents by project, then a project moving up when one of its agents needs an answer](docs/projects.gif)
+
 ## What an agent changed
 
 Press `d` on an agent to review its work: the commits on its branch since it left the main
