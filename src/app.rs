@@ -1,6 +1,7 @@
 //! What the screen shows and how keys change it. Nothing here touches the terminal.
 
 use crate::agents::{self, Agent, Phase};
+use crate::ask::{self, Answer, Step};
 use crate::index::{Index, Message, Session};
 use crate::open;
 use anyhow::Result;
@@ -64,11 +65,46 @@ pub struct Preview {
     pub current: usize,
 }
 
+/// One question and what came of it.
+pub struct Exchange {
+    pub question: String,
+    pub steps: Vec<String>,
+    /// The answer as Claude wrote it, which a follow-up question sends back.
+    pub raw: String,
+    /// `None` while Claude is still looking.
+    pub answer: Option<Result<Answer, String>>,
+}
+
+/// The conversation about the history. It stays when the screen is left.
+#[derive(Default)]
+pub struct Ask {
+    pub input: String,
+    pub talk: Vec<Exchange>,
+    /// First visible line; `None` shows the latest question and what follows.
+    pub scroll: Option<usize>,
+}
+
+impl Ask {
+    pub fn running(&self) -> bool {
+        self.talk.last().is_some_and(|e| e.answer.is_none())
+    }
+
+    /// Sessions behind the latest answer.
+    fn sources(&self) -> &[String] {
+        match self.talk.last().map(|e| &e.answer) {
+            Some(Some(Ok(answer))) => &answer.sources,
+            _ => &[],
+        }
+    }
+}
+
 /// Work for the event loop, which owns the terminal.
 pub enum Action {
     None,
     Quit,
     Stop(String),
+    Ask { question: String, earlier: Vec<(String, String)> },
+    StopAsking,
     Run { command: Command, pause: Pause },
 }
 
@@ -92,6 +128,10 @@ pub struct App {
     pub past: usize,
     pub selected: usize,
     pub search: Option<Search>,
+    /// Whether the screen shows the questions instead of a conversation.
+    pub asking: bool,
+    before_asking: Option<String>,
+    pub ask: Ask,
     pub dialog: Dialog,
     pub reading: bool,
     pub notice: Option<String>,
@@ -120,6 +160,9 @@ impl App {
             past: 0,
             selected: 0,
             search: None,
+            asking: false,
+            before_asking: None,
+            ask: Ask::default(),
             dialog: Dialog::None,
             reading: false,
             notice: None,
@@ -157,6 +200,10 @@ impl App {
     /// Rebuilds the list from the agents and the index, keeping the selection.
     pub fn reload(&mut self) -> Result<()> {
         let key = self.current().map(|i| i.key.clone());
+        self.reload_at(key)
+    }
+
+    fn reload_at(&mut self, key: Option<String>) -> Result<()> {
         let query = self.query().to_string();
         let sessions = self.index.search(&query)?;
         let mut by_id: HashMap<&str, &Agent> = HashMap::new();
@@ -167,24 +214,21 @@ impl App {
         }
 
         let mut items = Vec::new();
-        if let Some(search) = &self.search {
+        if self.asking {
+            for id in self.ask.sources() {
+                if let Some(s) = self.index.by_id(id)? {
+                    items.push(self.session_item(s, by_id.get(id.as_str()).copied(), 0));
+                }
+            }
+        } else if let Some(search) = &self.search {
             let hits = self.index.hits(&query)?;
             for s in sessions {
                 if search.project.as_ref().is_some_and(|p| *p != s.cwd) {
                     continue;
                 }
-                let agent = by_id.get(s.id.as_str()).map(|a| (*a).clone());
-                let live = agent.as_ref().is_some_and(Agent::is_running);
-                items.push(Item {
-                    key: s.id.clone(),
-                    group: agent.as_ref().map_or(Group::History, group),
-                    name: agent.as_ref().and_then(|a| a.name.clone()).unwrap_or_else(|| s.title.clone()),
-                    cwd: s.cwd.clone(),
-                    time: if live { "now".into() } else { self.date(s.updated_at) },
-                    hits: hits.get(&s.row).copied().unwrap_or(0),
-                    agent,
-                    session: Some(s),
-                });
+                let agent = by_id.get(s.id.as_str()).copied();
+                let hits = hits.get(&s.row).copied().unwrap_or(0);
+                items.push(self.session_item(s, agent, hits));
             }
         } else {
             let mut seen: HashMap<String, Session> = HashMap::new();
@@ -227,6 +271,21 @@ impl App {
         let same = key.as_ref().and_then(|k| self.items.iter().position(|i| i.key == *k));
         self.selected = same.unwrap_or(self.selected.min(self.items.len().saturating_sub(1)));
         self.load_preview(same.is_some())
+    }
+
+    /// A session found by searching or asking, which can also be a live agent.
+    fn session_item(&self, s: Session, agent: Option<&Agent>, hits: usize) -> Item {
+        let live = agent.is_some_and(Agent::is_running);
+        Item {
+            key: s.id.clone(),
+            group: agent.map_or(Group::History, group),
+            name: agent.and_then(|a| a.name.clone()).unwrap_or_else(|| s.title.clone()),
+            cwd: s.cwd.clone(),
+            time: if live { "now".into() } else { self.date(s.updated_at) },
+            hits,
+            agent: agent.cloned(),
+            session: Some(s),
+        }
     }
 
     fn load_preview(&mut self, same: bool) -> Result<()> {
@@ -291,6 +350,8 @@ impl App {
         let text = crate::transcript::clean(text).replace('\n', " ");
         if let Dialog::NewAgent { prompt, .. } = &mut self.dialog {
             prompt.push_str(&text);
+        } else if let (Dialog::None, true) = (&self.dialog, self.asking) {
+            self.ask.input.push_str(&text);
         } else if let (Dialog::None, Some(search)) = (&self.dialog, &mut self.search) {
             search.query.push_str(&text);
             self.search_again()?;
@@ -307,6 +368,10 @@ impl App {
         }
         if !matches!(self.dialog, Dialog::None) {
             return Ok(self.dialog_key(key.code, ctrl));
+        }
+
+        if self.asking {
+            return self.ask_key(key.code, ctrl, page, top);
         }
 
         // The same everywhere.
@@ -330,6 +395,13 @@ impl App {
                 self.search = Some(Search { query: String::new(), project: None });
                 self.reading = false;
                 self.search_again()?;
+            }
+            KeyCode::Char('a') => {
+                self.asking = true;
+                self.reading = false;
+                // Without sources to show, the selection in the list stays as it is.
+                self.before_asking = self.current().map(|i| i.key.clone());
+                self.reload()?;
             }
             KeyCode::Tab => self.reading = !self.reading,
             KeyCode::Esc => self.reading = false,
@@ -380,6 +452,68 @@ impl App {
         Ok(Action::None)
     }
 
+    fn ask_key(&mut self, code: KeyCode, ctrl: bool, page: usize, top: usize) -> Result<Action> {
+        let running = self.ask.running();
+        match code {
+            KeyCode::Esc if running => {
+                self.finish_asking(Err("Stopped.".into()))?;
+                return Ok(Action::StopAsking);
+            }
+            KeyCode::Esc => {
+                // A source that was looked at stays selected, as after a search.
+                let key = self.current().map(|i| i.key.clone()).or(self.before_asking.take());
+                self.asking = false;
+                self.scroll = None;
+                self.reload_at(key)?;
+            }
+            KeyCode::PageUp => self.ask.scroll = Some(top.saturating_sub(page.max(2) - 1)),
+            KeyCode::PageDown => self.ask.scroll = Some(top + page.max(2) - 1),
+            KeyCode::Up => self.select(self.selected.saturating_sub(1))?,
+            KeyCode::Down => self.select(self.selected + 1)?,
+            KeyCode::Char('n') if ctrl && !running => {
+                self.ask = Ask::default();
+                self.reload()?;
+            }
+            KeyCode::Enter if running => return Ok(self.say("Still looking. Press esc to stop.".into())),
+            KeyCode::Enter if self.ask.input.trim().is_empty() => return Ok(self.open()),
+            KeyCode::Enter => {
+                let question = std::mem::take(&mut self.ask.input).trim().to_string();
+                let answered = self.ask.talk.iter().filter(|e| matches!(e.answer, Some(Ok(_))));
+                let earlier = answered.map(|e| (e.question.clone(), e.raw.clone())).collect();
+                self.ask.talk.push(Exchange {
+                    question: question.clone(),
+                    steps: Vec::new(),
+                    raw: String::new(),
+                    answer: None,
+                });
+                self.ask.scroll = None;
+                self.reload()?;
+                return Ok(Action::Ask { question, earlier });
+            }
+            _ => {
+                edit(&mut self.ask.input, code, ctrl);
+            }
+        }
+        Ok(Action::None)
+    }
+
+    pub fn asking_step(&mut self, step: &Step) {
+        let step = step.describe(&self.index);
+        if let Some(e) = self.ask.talk.last_mut().filter(|e| e.answer.is_none()) {
+            e.steps.push(step);
+        }
+    }
+
+    pub fn finish_asking(&mut self, result: Result<String, String>) -> Result<()> {
+        let Some(e) = self.ask.talk.last_mut().filter(|e| e.answer.is_none()) else { return Ok(()) };
+        e.answer = Some(result.map(|raw| {
+            let answer = ask::number_sources(&raw, |id| matches!(self.index.by_id(id), Ok(Some(_))));
+            e.raw = raw;
+            answer
+        }));
+        if self.asking { self.reload() } else { Ok(()) }
+    }
+
     fn dialog_key(&mut self, code: KeyCode, ctrl: bool) -> Action {
         match &mut self.dialog {
             Dialog::Stop { id, .. } => {
@@ -415,7 +549,7 @@ impl App {
 
     fn open(&mut self) -> Action {
         let Some(item) = self.current().cloned() else { return Action::None };
-        // Ask again right before opening: the list on screen can be seconds old.
+        // List again right before opening: the list on screen can be seconds old.
         let command = agents::list(&self.claude).and_then(|agents| {
             let live = agents.iter().find(|a| a.key() == item.key);
             match (&item.session, live) {

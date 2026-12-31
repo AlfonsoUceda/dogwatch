@@ -12,6 +12,8 @@ past session, searchable across all your projects.
 - **Jump in and out.** `enter` attaches to an agent. Detach, and you are back in dogwatch.
 - **Find that old conversation.** Search the full text of your past sessions, step through
   the matches, and resume the one you were looking for.
+- **Ask your history.** "How did I fix that login bug?" gets an answer, with the sessions it
+  comes from.
 
 dogwatch is an early version. So far its agent commands have only been tested with a
 stand-in for Claude Code, so please
@@ -35,6 +37,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | - | - |
 | `enter` | Attach to the agent, or resume the past session |
 | `/` | Search every conversation; `ctrl+n` and `ctrl+p` step through matches |
+| `a` | Ask a question about your past sessions |
 | `n` | Start a background agent |
 | `l`, `x` | Show an agent's logs, or stop it (asks first) |
 | `tab` | Switch between the list and the conversation; in a search, keep to one project |
@@ -65,12 +68,23 @@ while you are looking at dogwatch.
 There are no alerts while you are attached to an agent, or for sessions that are open in
 another terminal.
 
+## Ask your history
+
+Press `a` and ask something like "why did we drop Redis?". Claude Code searches your past
+sessions, reads the parts it needs, and answers with numbered sources. With the question
+field empty, `enter` resumes the selected source. Follow-up questions remember the earlier
+ones.
+
+It runs on your own Claude Code sign-in and counts towards your usage. It can only search and
+read this history: it has no access to your files, your shell or your other MCP servers.
+
 ## From scripts
 
 ```
 dogwatch agents              # agents, the ones that need you first
 dogwatch history login test  # past sessions containing all of these words
 dogwatch show <session> [words]
+dogwatch ask "how did I fix that login bug?"
 dogwatch open <id>           # attach to an agent, or resume a past session
 dogwatch stop <id>
 ```
@@ -82,6 +96,9 @@ network requests of its own. Its search index is a cache in your user cache dire
 (`dogwatch/`), readable only by you. It holds conversation text, which can include secrets
 that appeared in a session. Deleting it is safe.
 
+Asking a question is the exception: Claude Code then sends the question, and the parts of your
+history that it reads, to Claude. dogwatch does not save the question or the answer.
+
 Claude Code deletes transcripts after 30 days by default, and they leave the index too. To
 keep more history, raise `cleanupPeriodDays` in your Claude Code settings.
 
@@ -92,6 +109,8 @@ keep more history, raise `cleanupPeriodDays` in your Claude Code settings.
 | `src/agents.rs` | Reads live agents from `claude agents --json`, the documented interface |
 | `src/transcript.rs` | Parses `~/.claude/projects` transcripts. The format is internal to Claude Code, so only this file knows it |
 | `src/index.rs` | Keeps a SQLite full-text index, reading only what was appended |
+| `src/ask.rs` | Runs `claude -p` to answer a question, and numbers its sources |
+| `src/history_tools.rs` | The two read-only MCP tools that the answering agent gets |
 | `src/app.rs` | What the screen shows and what each key does |
 | `src/ui.rs`, `src/theme.rs` | Draw it |
 | `src/tui.rs` | Event loop, and background refresh every two seconds |

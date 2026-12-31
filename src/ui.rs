@@ -57,7 +57,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, view: &mut View) {
 
     if w < NARROW {
         let conversation = Rect::new(1, body.y, w - 2, body.height);
-        if app.reading || !matches!(app.dialog, Dialog::None | Dialog::Stop { .. }) {
+        if app.reading || app.asking || !matches!(app.dialog, Dialog::None | Dialog::Stop { .. }) {
             right(frame, app, view, conversation);
         } else {
             list(frame, app, view, body);
@@ -130,10 +130,11 @@ fn header(frame: &mut Frame, app: &App, area: Rect) {
         left.push(Span::styled(format!("   {waiting} {verb} you"), style));
     }
     let working = app.count(Phase::Working);
-    if working > 0 && app.search.is_none() {
+    if working > 0 && app.search.is_none() && !app.asking {
         left.push(Span::styled(format!("   {working} working"), Style::new().fg(theme().working)));
     }
     let right = match &app.search {
+        _ if app.asking => "ask your history".into(),
         Some(s) => match &s.project {
             Some(p) => format!("history · {}", folder(p)),
             None => "history · all projects".into(),
@@ -164,6 +165,18 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         }
         (Dialog::NewAgent { .. }, _) => hints(&[("enter", "start"), ("esc", "cancel")]),
         (Dialog::Help, _) => hints(&[("any key", "close")]),
+        _ if app.asking && app.ask.running() => hints(&[("esc", "stop looking")]),
+        _ if app.asking => {
+            let mut keys = vec![("enter", "ask")];
+            if app.ask.input.trim().is_empty() && !app.items.is_empty() {
+                keys = vec![("enter", "resume"), ("↑↓", "sources")];
+            }
+            if !app.ask.talk.is_empty() {
+                keys.extend([("pgup/dn", "scroll"), ("ctrl+n", "new topic")]);
+            }
+            keys.push(("esc", "back"));
+            hints(&keys)
+        }
         (_, Some(s)) => hints(&[
             ("enter", "resume"),
             ("ctrl+n/p", "next, previous match"),
@@ -177,8 +190,9 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             ("enter", "open"),
             ("l", "logs"),
             ("x", "stop"),
-            ("n", "new agent"),
+            ("n", "new"),
             ("/", "search"),
+            ("a", "ask"),
             ("tab", "pane"),
             ("?", "help"),
         ]),
@@ -240,7 +254,10 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         Line::from(spans)
     };
 
-    if let Some(search) = &app.search {
+    if app.asking {
+        let title = if app.items.is_empty() { "" } else { " SOURCES" };
+        rows.push(Line::styled(title, bold(dim())));
+    } else if let Some(search) = &app.search {
         let field = vec![
             Span::styled(" / ", bold(Style::new().fg(t.working))),
             Span::styled(tail(&search.query, width - 5), bold(plain())),
@@ -264,7 +281,7 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     let mut group = None;
     for (i, item) in app.items.iter().enumerate() {
         let start = rows.len();
-        if app.search.is_none() && group != Some(item.group) {
+        if app.search.is_none() && !app.asking && group != Some(item.group) {
             group = Some(item.group);
             let (title, style) = match item.group {
                 Group::NeedsYou => ("NEEDS YOU", Style::new().fg(t.attention)),
@@ -282,7 +299,8 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
 
         let selected = i == app.selected;
         let faint = if selected { Style::new().fg(t.selected_dim) } else { dim() };
-        let (symbol, symbol_style) = mark(item);
+        let number = (i + 1).to_string();
+        let (symbol, symbol_style) = if app.asking { (number.as_str(), dim()) } else { mark(item) };
         let bar_color = match (app.reading, item.group) {
             (true, _) => t.dim,
             (_, Group::NeedsYou) => t.attention,
@@ -291,7 +309,8 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         let bar = if selected { Span::styled("▌", Style::new().fg(bar_color)) } else { Span::raw(" ") };
         let name = if selected { bold(plain()) } else { plain() };
         let inner = width.saturating_sub(5);
-        let mut first = vec![bar.clone(), Span::raw(" "), Span::styled(symbol, symbol_style), Span::raw(" ")];
+        let mut first =
+            vec![bar.clone(), Span::raw(" "), Span::styled(symbol.to_string(), symbol_style), Span::raw(" ")];
         first.extend(
             ends(
                 highlight(&item.name.replace('\n', " "), app.query(), name),
@@ -303,7 +322,7 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         first.push(Span::raw(" "));
         let mut lines = vec![Line::from(first)];
 
-        let detail = if app.search.is_some() {
+        let detail = if app.search.is_some() || app.asking {
             let hits = match item.hits {
                 0 => String::new(),
                 1 => "1 hit".into(),
@@ -330,13 +349,14 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
             // Keep the group title in view along with the first entry of the group.
             chosen = start..rows.len();
         }
-        if app.search.is_some() {
+        if app.search.is_some() || app.asking {
             rows.push(Line::default());
         }
     }
 
     if app.items.is_empty() {
         let text: &[&str] = match &app.search {
+            _ if app.asking => &["The sessions behind an answer", "show up here."],
             Some(_) if app.indexing => &["Still reading your history…"],
             Some(_) => &["Nothing found.", "Try fewer words, or the start", "of a word."],
             None if app.indexing => &["Reading your history…"],
@@ -379,6 +399,9 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
             return new_agent(frame, prompt, &app.short_path(&dirs[*dir]), area);
         }
         _ => {}
+    }
+    if app.asking {
+        return questions(frame, app, view, area);
     }
     let Some(item) = app.current() else { return };
     let width = area.width as usize;
@@ -498,6 +521,95 @@ fn conversation(app: &App, item: &Item, width: usize) -> (Vec<Line<'static>>, Op
     (lines, match_line)
 }
 
+/// The questions and answers, with the field for the next question below them.
+fn questions(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
+    let t = theme();
+    let width = area.width as usize;
+    let ask = &app.ask;
+
+    // The block at the end is the cursor.
+    let input = format!("{}█", ask.input);
+    let typed = textwrap::wrap(&input, width.saturating_sub(4).max(10));
+    let rows = typed.len().min(3).min(area.height as usize / 2);
+    let field: Vec<Line> = typed[typed.len() - rows..]
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let sign = if i == 0 { " ? " } else { "   " };
+            Line::from(vec![
+                Span::styled(sign, bold(Style::new().fg(t.working))),
+                Span::raw(text.to_string()),
+            ])
+        })
+        .collect();
+    let bottom = Rect { y: area.y + area.height - rows as u16, height: rows as u16, ..area };
+    frame.render_widget(Paragraph::new(field).style(plain().bg(t.field)), bottom);
+
+    let mut lines: Vec<Line> = Vec::new();
+    let mut latest = 0;
+    let mut say = |speaker: &str, color, text: &str, style: Style| {
+        let mut speaker = speaker;
+        for paragraph in text.split('\n') {
+            for part in textwrap::wrap(paragraph, width.saturating_sub(SPEAKER).max(10)) {
+                let who = Span::styled(format!("{speaker:<SPEAKER$}"), bold(Style::new().fg(color)));
+                lines.push(Line::from(fit(vec![who, Span::styled(part.to_string(), style)], width)));
+                speaker = "";
+            }
+        }
+        lines.len()
+    };
+    for e in &ask.talk {
+        latest = say("", t.dim, "", dim()) - 1;
+        say("you", t.working, &e.question, plain());
+        say("", t.dim, "", dim());
+        match &e.answer {
+            None => {
+                for step in e.steps.iter().rev().take(5).rev() {
+                    say("", t.dim, &fit_text(step, width.saturating_sub(SPEAKER)), dim());
+                }
+                say("claude", t.done, if e.steps.is_empty() { "Starting…" } else { "Looking…" }, dim());
+            }
+            Some(Ok(answer)) => {
+                say("claude", t.done, &answer.text, plain());
+            }
+            Some(Err(why)) => {
+                say("claude", t.failed, why, Style::new().fg(t.failed));
+            }
+        }
+    }
+    if ask.talk.is_empty() {
+        for (text, style) in [
+            ("Ask about your past sessions", bold(plain())),
+            ("", dim()),
+            ("How did I fix that login bug?", plain()),
+            ("What did I work on last week?", plain()),
+            ("Why did we drop Redis?", plain()),
+            ("", dim()),
+            (
+                "Claude Code searches your history and reads the parts it needs, on your own sign-in and usage.",
+                dim(),
+            ),
+        ] {
+            lines
+                .extend(textwrap::wrap(text, width).into_iter().map(|l| Line::styled(l.into_owned(), style)));
+        }
+    } else {
+        // Every question starts with an empty line, which the first one does not need.
+        lines.remove(0);
+        latest = latest.saturating_sub(1);
+    }
+    let room = Rect { height: area.height.saturating_sub(rows as u16 + 1), ..area };
+    view.page = room.height as usize;
+    let last = lines.len().saturating_sub(view.page);
+    view.top = ask.scroll.unwrap_or(latest).min(last);
+    let shown: Vec<Line> = lines.into_iter().skip(view.top).take(view.page).collect();
+    frame.render_widget(Paragraph::new(shown), room);
+}
+
+fn fit_text(text: &str, width: usize) -> String {
+    fit(vec![Span::raw(text.to_string())], width).iter().map(|s| s.content.as_ref()).collect()
+}
+
 fn new_agent(frame: &mut Frame, prompt: &str, dir: &str, area: Rect) {
     let width = area.width as usize;
     let mut lines = vec![
@@ -527,6 +639,7 @@ fn help(frame: &mut Frame, area: Rect) {
         ("x", "stop an agent, asks first"),
         ("n", "start a new agent"),
         ("/", "search every conversation"),
+        ("a", "ask about your past sessions"),
         ("tab", "switch between the two panes"),
         ("pgup pgdn", "scroll the conversation"),
         ("q", "quit; agents keep running"),
