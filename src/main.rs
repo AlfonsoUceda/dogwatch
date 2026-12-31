@@ -8,6 +8,7 @@ mod index;
 mod notify;
 mod open;
 mod prompts;
+mod pulls;
 mod reply;
 mod theme;
 mod transcript;

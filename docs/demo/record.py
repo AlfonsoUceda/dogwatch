@@ -240,8 +240,16 @@ agents) cat "{root}/agents.json" ;;
 esac
 ''')
         claude.chmod(0o755)
+        # A stand-in for GitHub's tool too, which knows the pull requests in `pulls`.
+        self.pulls, tools = root / "pulls", root / "bin"
+        self.pulls.mkdir()
+        tools.mkdir()
+        gh = tools / "gh"
+        gh.write_text(f'#!/bin/sh\ncat "{self.pulls}/${{3##*/}}" 2>/dev/null && exit\n'
+                      'echo "no pull requests found" >&2\nexit 1\n')
+        gh.chmod(0o755)
         self.env = {
-            "PATH": os.environ["PATH"], "HOME": str(self.home), "XDG_CACHE_HOME": str(root / "cache"),
+            "PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(self.home), "XDG_CACHE_HOME": str(root / "cache"),
             "CLAUDE_CONFIG_DIR": str(self.home / ".claude"), "DOGWATCH_CLAUDE": str(claude),
             "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8"}
 
@@ -290,6 +298,22 @@ esac
     def agent_says(self, name, *messages):
         agent = self.agents[name]
         self.say(agent["sessionId"], messages, agent["cwd"], "main", time.time())
+
+    def update_pull(self, number, title, state="OPEN", check=None):
+        """`check` is how the only check ended, or None while it runs."""
+        run = {"name": "test", "status": "COMPLETED" if check else "IN_PROGRESS", "conclusion": check or ""}
+        new = self.root / "pull.new"
+        new.write_text(json.dumps({"number": number, "url": f"https://github.com/example/pull/{number}",
+                                   "title": title, "state": state, "isDraft": False,
+                                   "closedAt": None, "statusCheckRollup": [run]}))
+        new.rename(self.pulls / str(number))
+
+    def link_pull(self, name, number, title, **fields):
+        """What Claude Code notes down when an agent opens a pull request."""
+        self.update_pull(number, title, **fields)
+        agent = self.agents[name]
+        url = f"https://github.com/example/{Path(agent['cwd']).name}/pull/{number}"
+        self.append(agent["sessionId"], [{"type": "pr-link", "prNumber": number, "prUrl": url}])
 
     def update_agent(self, name, **fields):
         self.agents[name].update(fields)
@@ -418,10 +442,10 @@ class Clip:
             self.terminal.press(letter, 0.35)
             self.hold(0.12)
 
-    def happen(self, hold, note):
+    def happen(self, hold, note, wait=2.6):
         """Films what dogwatch shows after something changed. Leaves out the wait for its refresh."""
         self.key, self.note = "", note
-        self.terminal.wait(2.6)
+        self.terminal.wait(wait)
         self.hold(hold)
 
     def save(self, path):
@@ -510,6 +534,32 @@ def projects(clip):
     world.update_agent("flaky-login-test", state="blocked", status="waiting", waitingFor="permission prompt")
     clip.happen(2.5, "it needs you, so its project moves up")
     clip.press("p", 1.5, "back to grouping by state")
+
+
+def pulls(clip):
+    world = clip.world
+    index, login, refund = "Rebuild the search index", "Wait for the login form", "Round refunds once"
+    world.link_pull("rename-env-vars", 88, "Prefix the variables", state="MERGED", check="SUCCESS")
+    world.link_pull("search-index-rebuild", 129, index)
+    world.link_pull("flaky-login-test", 131, login)
+    clip.terminal.wait(5)
+    clip.note = "each agent shows its pull request"
+    clip.hold(3)
+    clip.press(DOWN, 0.4, "select one to see its title")
+    clip.press(DOWN, 2)
+    clip.press(UP, 0.4)
+    clip.press(UP, 1, "this agent has no pull request yet")
+    world.update_agent("fix-refund-rounding", state="working", status="busy", waitingFor=None)
+    world.agent_says("fix-refund-rounding", ("Bash", "gh pr create --fill"))
+    world.link_pull("fix-refund-rounding", 214, refund)
+    clip.happen(3, "it opens one, and the checks start", 5)
+    # Pull requests with running checks are looked up every 20 seconds.
+    world.update_pull(214, refund, check="SUCCESS")
+    world.update_pull(131, login, check="FAILURE")
+    clip.happen(3.5, "its checks pass, and the ones of flaky-login-test fail", 25)
+    world.update_pull(129, index, state="MERGED", check="SUCCESS")
+    clip.happen(3.5, "search-index-rebuild is merged", 25)
+    clip.press("o", 3, "open the pull request in your browser")
 
 
 def prompts(clip):
@@ -650,7 +700,7 @@ def main():
     parser.add_argument("--fonts", type=Path, default=Path("/usr/share/fonts/truetype/jetbrains-mono"))
     args = parser.parse_args()
     scenes = {"demo": tour, "diff": diff, "projects": projects, "prompts": prompts,
-              "replies": replies, "search": search, "usage": usage}
+              "pulls": pulls, "replies": replies, "search": search, "usage": usage}
     with ProcessPoolExecutor() as pool:
         films = [pool.submit(film, name, scene, args.binary.resolve(), Painter(args.fonts, 22), args.out)
                  for name, scene in scenes.items()]

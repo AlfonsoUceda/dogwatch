@@ -3,6 +3,7 @@
 use crate::agents::Phase;
 use crate::app::{App, Dialog, Group, Item, chosen};
 use crate::index::terms;
+use crate::pulls::{Checks, Pull, Stage};
 use crate::theme::theme;
 use crate::transcript::{Role, without_worktree};
 use crate::usage_ui;
@@ -239,16 +240,19 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
                 ("a", "ask"),
                 ("u", "usage"),
             ];
+            if app.current().is_some_and(|i| app.pulls.contains_key(&i.key)) {
+                keys.insert(3, ("o", "browser"));
+            }
             if !app.can_reply() {
                 keys.remove(1);
-            } else if area.width < 110 {
-                keys.retain(|(key, _)| *key != "u");
             }
+            keys.extend([("l", "logs"), ("tab", "pane"), ("?", "help")]);
             // At 80 columns not every key fits. The help lists these too.
-            if area.width >= 98 {
-                keys.extend([("l", "logs"), ("tab", "pane")]);
+            for spare in ["tab", "l", "u", "a", "n"] {
+                if hints(&keys).iter().map(Span::width).sum::<usize>() > area.width as usize {
+                    keys.retain(|(key, _)| *key != spare);
+                }
             }
-            keys.push(("?", "help"));
             hints(&keys)
         }
     };
@@ -295,6 +299,17 @@ fn waiting(item: &Item) -> (String, String) {
 
 pub fn folder(path: &str) -> String {
     path.trim_end_matches('/').rsplit('/').next().unwrap_or(path).to_string()
+}
+
+fn pull_style(pull: &Pull) -> Style {
+    let t = theme();
+    Style::new().fg(match (pull.stage, pull.checks) {
+        (Stage::Merged, _) => t.merged,
+        (Stage::Closed, _) | (_, Checks::None) => t.dim,
+        (_, Checks::Running) => t.working,
+        (_, Checks::Failed) => t.failed,
+        (_, Checks::Passed) => t.done,
+    })
 }
 
 fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
@@ -401,11 +416,18 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
             None
         };
         if let Some((left, right)) = detail {
-            let mut second = vec![bar, Span::raw("   ")];
+            let mut second = vec![bar.clone(), Span::raw("   ")];
             let left = vec![Span::styled(left, faint)];
             second.extend(ends(left, vec![Span::styled(right, faint)], inner).spans);
             second.push(Span::raw(" "));
             lines.push(Line::from(second));
+        }
+        let live = app.search.is_none() && !app.asking;
+        if let Some(pull) = app.pulls.get(&item.key).filter(|_| live) {
+            let mut row = vec![bar, Span::raw("   ")];
+            row.extend(ends(vec![Span::styled(pull.label(), pull_style(pull))], vec![], inner).spans);
+            row.push(Span::raw(" "));
+            lines.push(Line::from(row));
         }
         if selected {
             lines = lines.into_iter().map(|l| l.style(Style::new().bg(t.selected))).collect();
@@ -506,7 +528,19 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
         (view.lines, view.match_line) = conversation(app, item, width);
         view.laid_out = Some((app.preview_version, width));
     }
-    let area = Rect { y: area.y + 3, height: area.height.saturating_sub(3), ..area };
+    let mut above = 3;
+    if let Some(pull) = app.pulls.get(&item.key) {
+        // The title comes first: the list already has the status when there is little room.
+        let row = vec![
+            Span::styled(format!("#{} ", pull.number), pull_style(pull)),
+            Span::styled(pull.title.clone(), plain()),
+            Span::styled(format!(" · {}", pull.status()), pull_style(pull)),
+        ];
+        let row = fit(row, width);
+        frame.render_widget(Line::from(row), Rect { y: area.y + 2, height: 1, ..area });
+        above = 4;
+    }
+    let area = Rect { y: area.y + above, height: area.height.saturating_sub(above), ..area };
     view.page = area.height as usize;
     let last = view.lines.len().saturating_sub(view.page);
     if std::mem::take(&mut app.jump)
@@ -737,8 +771,8 @@ fn help(frame: &mut Frame, area: Rect) {
         ("enter", "open the agent, or resume"),
         ("ctrl+z", "in an agent: back to dogwatch"),
         ("p", "group agents by project or state"),
-        ("d", "show what an agent changed"),
-        ("←→", "next, previous file of a diff"),
+        ("d", "what an agent changed; ←→ by file"),
+        ("o", "open its pull request in a browser"),
         ("r", "answer an agent that needs you"),
         ("l", "show an agent's logs"),
         ("x", "stop an agent, asks first"),

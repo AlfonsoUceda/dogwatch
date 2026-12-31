@@ -667,6 +667,49 @@ fn asking_replaces_an_open_diff() {
 }
 
 #[test]
+fn shows_the_pull_request_of_an_agent() {
+    use crate::pulls::{Checks, Pull, Stage};
+    let mut s = Screen::new(80, 24, true, true);
+    let pull = |stage, checks| Pull {
+        number: 214,
+        url: "https://x/pull/214".into(),
+        title: "Round refunds once".into(),
+        stage,
+        checks,
+    };
+    s.app.pulls.insert("refund".into(), pull(Stage::Open, Checks::Running));
+    s.app.pulls.insert("a6".into(), pull(Stage::Merged, Checks::Passed));
+    let text = s.text();
+    for expected in [
+        "▌   permission · checkout-api    │ #214 Round refunds once · open · checks run…\n▌   #214 open · checks running   │\n",
+        "  ✓ rename-env-vars           3h │",
+        "    #214 merged                  │",
+    ] {
+        assert!(text.contains(expected), "\n{text}");
+    }
+    assert!(text.contains("d diff   o browser   x stop") && text.contains("? help"), "\n{text}");
+    assert!(matches!(s.press(KeyCode::Char('o')), Action::Browse(url) if url == "https://x/pull/214"));
+    s.press(KeyCode::Down);
+    assert!(matches!(s.press(KeyCode::Char('o')), Action::None));
+    assert!(s.text().contains("It has no pull request to open."));
+    // The whole help still fits.
+    s.press(KeyCode::Char('?'));
+    assert!(s.text().contains("- stopped"));
+    s.press(KeyCode::Esc);
+    // With an answer to give as well, the keys that matter most stay.
+    let mut agents = s.app.agents.clone();
+    agents[0].waiting_for = None;
+    s.app.set_agents(Ok(agents)).unwrap();
+    s.press(KeyCode::Home);
+    let text = s.text();
+    let keys = " enter open   r answer   d diff   o browser   x stop   / search   ? help";
+    assert_eq!(text.lines().last().unwrap(), keys, "\n{text}");
+    // Search results stay about the search.
+    s.press(KeyCode::Char('/'));
+    assert!(!s.text().lines().any(|l| l.split('│').next().unwrap().contains("#214")));
+}
+
+#[test]
 fn answers_a_permission_from_the_list() {
     let mut s = Screen::new(80, 24, true, true);
     s.press(KeyCode::Char('r'));

@@ -124,6 +124,18 @@ fn locate(target: &Target) -> Result<PathBuf> {
     }
 }
 
+/// The checkout an agent works in, when that is on a branch other than the main one.
+pub fn own_branch(target: &Target) -> Option<PathBuf> {
+    let top = locate(target).ok()?;
+    let branch = text(&top, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    let main = text(&top, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
+    let is_main = match main.as_deref().and_then(|name| name.strip_prefix("origin/")) {
+        Some(main) => branch == main,
+        None => ["main", "master"].contains(&branch.as_str()),
+    };
+    (!is_main).then_some(top)
+}
+
 struct Checkout {
     top: PathBuf,
     repository: PathBuf,

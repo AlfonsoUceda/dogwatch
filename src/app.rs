@@ -6,6 +6,7 @@ use crate::changes::{Changes, Target};
 use crate::index::{Index, Message, Session};
 use crate::open;
 use crate::prompts;
+use crate::pulls::{Pull, Wanted};
 use crate::reply::{self, Next, Reply};
 use crate::transcript::{Role, without_worktree};
 use crate::ui::folder;
@@ -122,9 +123,17 @@ pub enum Action {
     Quit,
     Stop(String),
     Reply(reply::Answer),
-    Ask { question: String, earlier: Vec<(String, String)> },
+    Ask {
+        question: String,
+        earlier: Vec<(String, String)>,
+    },
     StopAsking,
-    Run { command: Command, pause: Pause },
+    /// Show an address in the browser.
+    Browse(String),
+    Run {
+        command: Command,
+        pause: Pause,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -144,6 +153,8 @@ pub struct App {
 
     pub agents: Vec<Agent>,
     pub agents_error: Option<String>,
+    /// The pull requests of the agents that have one, by the key of the agent.
+    pub pulls: HashMap<String, Pull>,
     pub indexing: bool,
     pub items: Vec<Item>,
     pub past: usize,
@@ -195,6 +206,7 @@ impl App {
             prompts: None,
             agents: Vec::new(),
             agents_error: None,
+            pulls: HashMap::new(),
             indexing: true,
             items: Vec::new(),
             past: 0,
@@ -396,6 +408,15 @@ impl App {
         Some(Target { key: item.key.clone(), cwd, transcript })
     }
 
+    /// The agents whose pull requests to look for.
+    pub fn wanted_pulls(&self) -> Result<Vec<Wanted>> {
+        let wanted = self.agents.iter().map(|a| {
+            let session = a.session_id.as_ref().map_or(Ok(None), |id| self.index.by_id(id))?;
+            Ok(Wanted::new(a, session.and_then(|s| self.index.transcript(s.row).ok())))
+        });
+        wanted.collect()
+    }
+
     pub fn set_changes(&mut self, target: Target, result: Result<Changes, String>) {
         let same = self.changes.as_ref().is_some_and(|(t, _)| t.key == target.key);
         if !same {
@@ -566,6 +587,7 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => self.select(0)?,
             KeyCode::End | KeyCode::Char('G') => self.select(usize::MAX)?,
             KeyCode::Char('l') => return Ok(self.logs()),
+            KeyCode::Char('o') => return Ok(self.browse()),
             KeyCode::Char('x') => self.ask_to_stop(),
             KeyCode::Char('r') => self.reply(),
             KeyCode::Char('n') => {
@@ -804,6 +826,17 @@ impl App {
                 Action::Run { command, pause: Pause::Always }
             }
             None => self.say("Only background agents have logs.".into()),
+        }
+    }
+
+    fn browse(&mut self) -> Action {
+        match self.current().and_then(|i| self.pulls.get(&i.key)) {
+            Some(pull) => {
+                let (number, url) = (pull.number, pull.url.clone());
+                self.say(format!("Opening #{number} in the browser…"));
+                Action::Browse(url)
+            }
+            None => self.say("It has no pull request to open.".into()),
         }
     }
 

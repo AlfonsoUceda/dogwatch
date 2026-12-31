@@ -13,6 +13,8 @@ past session, searchable across all your projects.
   opening the agent.
 - **Jump in and out.** `enter` attaches to an agent, and `ctrl+z` brings you back to dogwatch.
 - **See what they changed.** `d` shows the git branch and diff of an agent's folder.
+- **Follow their pull requests.** Each agent shows whether its pull request is open, passing its
+  checks or merged.
 - **See where your tokens go.** Usage by session and by project, with subagents, models and days.
 - **Find that old conversation.** Search the full text of your past sessions, step through
   the matches, and resume the one you were looking for.
@@ -47,6 +49,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `n` | Start a background agent, from a new prompt or a saved one |
 | `p` | Group the agents by project, or by state again |
 | `d` | Show what an agent changed; `←` and `→` step through the files |
+| `o` | Open the agent's pull request in the browser |
 | `l`, `x` | Show an agent's logs, or stop it (asks first) |
 | `tab` | Switch between the list and the conversation; in a search, keep to one project |
 | `?`, `q` | Help, quit. Agents keep running when you quit |
@@ -111,6 +114,19 @@ as it works, and `tab` puts it next to the list to go from one agent to the next
 
 If Claude Code moved the agent into a git worktree, dogwatch shows that one. Agents that
 share a folder also share its diff, and dogwatch says so. It only reads your repositories.
+
+## Pull requests
+
+An agent with a pull request shows it below its name: open, draft, merged or closed, and whether
+the checks are running, failed or passed. Select the agent to see the title too, and
+press `o` to open it in your browser.
+
+dogwatch looks this up with the [GitHub command line tool](https://cli.github.com), so install
+`gh` and sign in with `gh auth login`. Without it, everything else works the same. The pull
+request is the last one that Claude Code linked to the session, or else the one of the branch
+that the agent's folder is on. Changes on GitHub take up to a minute to show.
+
+![An agent opening a pull request, its checks passing, and the one of another agent being merged](docs/pulls.gif)
 
 ## Search
 
@@ -188,7 +204,8 @@ dogwatch stop <id>
 ## Your data
 
 dogwatch reads the transcripts that Claude Code keeps in `~/.claude/projects`, and makes no
-network requests of its own. Its search index is a cache in your user cache directory
+network requests of its own. If `gh` is installed and signed in, it is run to read the pull requests
+of your agents from GitHub. Its search index is a cache in your user cache directory
 (`dogwatch/`), readable only by you. It holds conversation text, which can include secrets
 that appeared in a session. Deleting it is safe.
 
@@ -217,6 +234,7 @@ Unlike the index, the archive can be the only copy of an old session.
 | `src/history_tools.rs` | The two read-only MCP tools that the answering agent gets |
 | `src/archive.rs` | Keeps the optional copies of transcripts, and puts one back to resume it |
 | `src/changes.rs` | Asks git what changed in an agent's folder |
+| `src/pulls.rs` | Asks `gh` about the pull request of each agent |
 | `src/prompts.rs` | Keeps the saved prompts |
 | `src/usage.rs`, `src/usage_ui.rs` | Add up and draw the usage screen |
 | `src/app.rs` | What the screen shows and what each key does |
