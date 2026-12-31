@@ -23,10 +23,14 @@ impl World {
                 "timestamp": "2026-12-31T10:00:00Z", "message": {"content": text}});
             fs::write(root.join(format!("config/projects/p/{id}.jsonl")), format!("{line}\n")).unwrap();
         }
+        // macOS has its own cache folder, and does not look at XDG_CACHE_HOME.
+        let own =
+            root.join(if cfg!(target_os = "macos") { "Library/Caches" } else { "cache" }).join("dogwatch");
+        fs::create_dir_all(&own).unwrap();
         let agents = serde_json::json!([
             {"id": "bg1", "sessionId": "live", "cwd": work, "kind": "background", "startedAt": 1,
              "state": "blocked", "waitingFor": "permission prompt", "name": "db-upgrade", "pid": 1},
-            {"cwd": root.canonicalize().unwrap().join("cache/dogwatch"), "name": "own-asker",
+            {"cwd": own.canonicalize().unwrap(), "name": "own-asker",
              "kind": "interactive", "startedAt": 2, "status": "busy", "pid": 2}]);
         let script = format!(
             "#!/bin/sh\nif [ \"$1\" = agents ]; then echo '{agents}'; elif [ \"$1\" = -p ]; then echo \"$*\" > \"$HOME/args\"; \
