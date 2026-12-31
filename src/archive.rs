@@ -117,7 +117,7 @@ impl Archive {
 
 /// Writes a file next to its destination and then moves it there, so that a crash or a
 /// full disk never leaves half a transcript.
-fn replace(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> Result<()> {
+pub fn replace(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> Result<()> {
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
     let done = create_private(&temporary).and_then(|mut file| {
         file.set_len(0)?;
@@ -144,7 +144,7 @@ pub fn create_private(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-fn create_private_dir(path: &Path) -> Result<()> {
+pub fn create_private_dir(path: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
