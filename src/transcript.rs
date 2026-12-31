@@ -39,6 +39,39 @@ pub struct Entry {
     /// Unix milliseconds.
     pub at: Option<i64>,
     pub messages: Vec<(Role, String)>,
+    pub usage: Option<Usage>,
+}
+
+/// What one answer from the model used. Claude Code writes an answer as several lines that
+/// repeat its id and usage, and copies them when a session is forked, so count each id once.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Usage {
+    pub id: String,
+    pub model: String,
+    pub tokens: Tokens,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tokens {
+    pub input: i64,
+    pub output: i64,
+    pub cache_write: i64,
+    pub cache_read: i64,
+}
+
+impl Tokens {
+    pub fn total(&self) -> i64 {
+        self.input + self.output + self.cache_write + self.cache_read
+    }
+}
+
+impl std::ops::AddAssign for Tokens {
+    fn add_assign(&mut self, o: Tokens) {
+        self.input += o.input;
+        self.output += o.output;
+        self.cache_write += o.cache_write;
+        self.cache_read += o.cache_read;
+    }
 }
 
 pub fn parse_line(line: &str) -> Option<Entry> {
@@ -54,19 +87,17 @@ pub fn parse_line(line: &str) -> Option<Entry> {
         "user" | "assistant" => {}
         _ => return None,
     }
+    let at = v["timestamp"]
+        .as_str()
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.timestamp_millis());
+    let usage = usage(&v["message"]);
     if v["isSidechain"] == true {
-        return None;
+        // The words of a subagent are left out, but its tokens count.
+        return usage.map(|u| Entry { at, usage: Some(u), ..Default::default() });
     }
 
-    let mut entry = Entry {
-        cwd: text("cwd"),
-        branch: text("gitBranch"),
-        at: v["timestamp"]
-            .as_str()
-            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-            .map(|t| t.timestamp_millis()),
-        ..Default::default()
-    };
+    let mut entry = Entry { cwd: text("cwd"), branch: text("gitBranch"), at, usage, ..Default::default() };
     let hidden = v["isMeta"] == true || v["isCompactSummary"] == true;
     if hidden || v["message"]["model"] == "<synthetic>" {
         return Some(entry);
@@ -102,6 +133,19 @@ pub fn last_cwd(path: &Path) -> Option<String> {
     let mut end = Vec::new();
     file.take(TAIL).read_to_end(&mut end).ok()?;
     String::from_utf8_lossy(&end).lines().rev().find_map(|line| parse_line(line)?.cwd)
+}
+
+fn usage(message: &Value) -> Option<Usage> {
+    let count = |key: &str| message["usage"][key].as_i64().unwrap_or(0).max(0);
+    let tokens = Tokens {
+        input: count("input_tokens"),
+        output: count("output_tokens"),
+        cache_write: count("cache_creation_input_tokens"),
+        cache_read: count("cache_read_input_tokens"),
+    };
+    let model = clean(message["model"].as_str().unwrap_or(""));
+    (tokens.total() > 0).then_some(())?;
+    Some(Usage { id: message["id"].as_str()?.to_string(), model, tokens })
 }
 
 /// Text Claude Code adds to the user's turn by itself, such as slash command output.
@@ -205,6 +249,20 @@ mod tests {
         ] {
             assert!(parse_line(line).unwrap().messages.is_empty(), "{line}");
         }
+    }
+
+    #[test]
+    fn reads_tokens_of_the_session_and_its_subagents() {
+        // Shape taken from a transcript written by Claude Code 2.1.358.
+        let line = r#"{"isSidechain":false,"type":"assistant","message":{"id":"msg_1","model":"claude-opus-5-6",
+            "content":[{"type":"text","text":"hello"}],"usage":{"input_tokens":10,"cache_creation_input_tokens":200,
+            "cache_read_input_tokens":3000,"output_tokens":77,"output_tokens_details":{"thinking_tokens":0}}}}"#;
+        let tokens = Tokens { input: 10, output: 77, cache_write: 200, cache_read: 3000 };
+        let entry = parse_line(line).unwrap();
+        assert_eq!(entry.usage, Some(Usage { id: "msg_1".into(), model: "claude-opus-5-6".into(), tokens }));
+        let sub = parse_line(&line.replace("false", "true")).unwrap();
+        assert!(sub.messages.is_empty());
+        assert_eq!(sub.usage.unwrap().tokens.total(), 3287);
     }
 
     #[test]

@@ -59,6 +59,7 @@ impl Screen {
                     };
                     let line = serde_json::json!({"type": kind, "cwd": cwd, "gitBranch": "main",
                         "timestamp": at, "message": {"content": content}});
+                    let line = if *who == "assistant" { with_usage(line, id, text) } else { line };
                     format!("{line}\n")
                 })
                 .collect();
@@ -118,6 +119,15 @@ impl Screen {
     }
 }
 
+fn with_usage(mut line: serde_json::Value, session: &str, text: &str) -> serde_json::Value {
+    line["message"]["id"] = format!("{session} {text}").into();
+    line["message"]["model"] = "claude-opus-5-6".into();
+    let size = if session == "refund" { 1000 } else { 250 };
+    line["message"]["usage"] = serde_json::json!({"input_tokens": size, "output_tokens": 2 * size,
+        "cache_creation_input_tokens": 7 * size, "cache_read_input_tokens": 90 * size});
+    line
+}
+
 fn sample_agents() -> String {
     let at = |minutes: i64| (now() - Duration::minutes(minutes)).timestamp_millis();
     serde_json::json!([
@@ -165,7 +175,7 @@ fn live_screen_matches_the_design() {
                                  │  Press enter to open it and answer.
                                  │  Detach to come back here.
 ─────────────────────────────────┴──────────────────────────────────────────────
- enter open   d diff   x stop   n new   / search   a ask   ? help
+ enter open   d diff   x stop   n new   / search   a ask   u usage   ? help
 "#
     .trim_start_matches('\n');
     let text = s.text();
@@ -379,6 +389,37 @@ fn warns_when_agents_share_a_folder() {
 }
 
 #[test]
+fn usage_by_session_and_project() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.press(KeyCode::Char('u'));
+    let text = s.text();
+    // Two answers of 100K in one session, and two of 25K in the other.
+    assert!(text.contains("last 30 days · 250K tokens"), "{text}");
+    assert!(text.contains("cache reads      225K") && text.contains("Opus 5.6         250K"), "{text}");
+    assert!(text.contains("tokens per day · most: 200K today"), "{text}");
+    s.press(KeyCode::Down);
+    let text = s.text();
+    // A session goes by the name of its live agent.
+    assert!(text.contains("▌ fix-refund-rounding       200K") && text.contains("80% of the list"), "{text}");
+
+    s.press(KeyCode::Char('t'));
+    s.press(KeyCode::Char('t'));
+    assert!(s.text().contains("today · 200K tokens"));
+    s.press(KeyCode::Left);
+    s.press(KeyCode::Left);
+    s.press(KeyCode::Tab);
+    s.press(KeyCode::Down);
+    let text = s.text();
+    assert!(text.contains("PROJECTS") && text.contains("~/code/checkout-api · 2 sessions\n"), "{text}");
+    assert!(matches!(s.press(KeyCode::Enter), Action::None));
+    assert!(s.text().contains("usage · checkout-api"));
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("▌ checkout-api"));
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("NEEDS YOU"));
+}
+
+#[test]
 fn draws_at_every_size() {
     for (w, h) in [(1, 1), (29, 8), (30, 8), (63, 10), (64, 10), (100, 30), (200, 60)] {
         let mut s = Screen::new(w, h, true, true);
@@ -387,6 +428,10 @@ fn draws_at_every_size() {
             s.text();
         }
         s.press(KeyCode::Esc);
+        for key in ["u", "t", "t", "t", "j", "?", "q", "u"] {
+            s.write(key);
+            s.text();
+        }
         s.press(KeyCode::Tab);
         s.text();
         s.press(KeyCode::PageUp);
@@ -430,5 +475,7 @@ fn asking_replaces_an_open_diff() {
     assert!(s.app.showing_changes());
     s.press(KeyCode::Char('a'));
     assert!(!s.app.showing_changes() && s.app.wanted_changes().is_none());
-    s.text();
+    s.press(KeyCode::Esc);
+    s.press(KeyCode::Char('u'));
+    assert!(!s.app.showing_changes() && s.text().contains("tokens per day"));
 }

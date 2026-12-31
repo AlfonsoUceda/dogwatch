@@ -11,6 +11,7 @@ past session, searchable across all your projects.
   ones still working, then the finished ones.
 - **Jump in and out.** `enter` attaches to an agent. Detach, and you are back in dogwatch.
 - **See what they changed.** `d` shows the git branch and diff of an agent's folder.
+- **See where your tokens go.** Usage by session and by project, with subagents, models and days.
 - **Find that old conversation.** Search the full text of your past sessions, step through
   the matches, and resume the one you were looking for.
 - **Ask your history.** "How did I fix that login bug?" gets an answer, with the sessions it
@@ -39,6 +40,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `enter` | Attach to the agent, or resume the past session |
 | `/` | Search every conversation; `ctrl+n` and `ctrl+p` step through matches |
 | `a` | Ask a question about your past sessions |
+| `u` | Show the tokens used, by session or by project |
 | `n` | Start a background agent |
 | `d` | Show what an agent changed; `←` and `→` step through the files |
 | `l`, `x` | Show an agent's logs, or stop it (asks first) |
@@ -105,7 +107,20 @@ puts its transcript back in `~/.claude/projects`.
 
 Copies are made while dogwatch is open, and whenever you search from a script, so use it at
 least once within those 30 days. The archive cannot bring back what was deleted before you
-turned it on, and it leaves out the separate transcripts of subagents.
+turned it on. It leaves out the separate transcripts of subagents, so their tokens can go
+missing from the usage of old sessions.
+
+## Usage
+
+Press `u` to see which sessions used the most tokens. `tab` switches to projects, `enter` on a
+project shows its sessions, and `t` changes the period.
+
+![Tokens used by each project, and by kind, model and day for the selected one](docs/usage.png)
+
+The numbers come from the transcripts, so they cover the sessions that Claude Code or your
+archive still keeps. The work of subagents counts towards the session that started them. Most tokens are
+usually cache reads, the conversation so far being read again on each turn, which cost much less than the
+others. dogwatch shows tokens, not money or how much of your plan is left.
 
 ## From scripts
 
@@ -148,6 +163,7 @@ Unlike the index, the archive can be the only copy of an old session.
 | `src/history_tools.rs` | The two read-only MCP tools that the answering agent gets |
 | `src/archive.rs` | Keeps the optional copies of transcripts, and puts one back to resume it |
 | `src/changes.rs` | Asks git what changed in an agent's folder |
+| `src/usage.rs`, `src/usage_ui.rs` | Add up and draw the usage screen |
 | `src/app.rs` | What the screen shows and what each key does |
 | `src/ui.rs`, `src/ui_changes.rs`, `src/theme.rs` | Draw it |
 | `src/tui.rs` | Event loop, and background refresh every two seconds |

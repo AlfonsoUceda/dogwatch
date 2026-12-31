@@ -171,6 +171,36 @@ def make_changes(folder):
             git("switch", "-c", "fix/refund-rounding")
 
 
+# Tokens for the usage screen: session -> (millions in all, days it ran, model, part by subagents)
+USAGE = {
+    "agent-0": (4.2, 1, "opus", 0), "agent-1": (2.6, 1, "opus", 0.3), "agent-2": (9.8, 2, "sonnet", 0.55),
+    "agent-3": (3.1, 1, "sonnet", 0), "agent-4": (1.4, 1, "opus", 0), "agent-5": (0.6, 1, "haiku", 0),
+    "agent-6": (1.9, 1, "sonnet", 0), "past-0": (7.4, 3, "opus", 0.2), "past-1": (3.7, 1, "sonnet", 0),
+    "past-2": (12.6, 4, "opus", 0.35), "past-3": (18.3, 6, "opus", 0.4), "past-4": (0.9, 1, "haiku", 0),
+    "past-5": (6.5, 3, "sonnet", 0), "past-6": (2.2, 2, "sonnet", 0), "past-7": (5.1, 4, "opus", 0.1),
+}
+MODELS = {"opus": "claude-opus-5-6", "sonnet": "claude-sonnet-5-6", "haiku": "claude-haiku-5-5"}
+
+
+def answers(session, last):
+    """Made-up answers without text that add up to the session's tokens, as (subagent, line)."""
+    millions, days, model, delegated = USAGE[session]
+    weights = [2 + (day * 7 + len(session) + int(millions * 10)) % 5 for day in range(days)]
+    for day, weight in enumerate(weights):
+        for subagent, part in ((False, 1 - delegated), (True, delegated)):
+            tokens = millions * 1e6 * part * weight / sum(weights)
+            if not tokens:
+                continue
+            used = {"cache_read_input_tokens": 0.87, "cache_creation_input_tokens": 0.09,
+                    "input_tokens": 0.01, "output_tokens": 0.03}
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last - day * DAY))
+            yield subagent, {
+                "type": "assistant", "isSidechain": subagent, "timestamp": stamp, "message": {
+                    "id": f"{session}-{day}-{subagent}", "content": [],
+                    "model": MODELS["haiku" if subagent else model],
+                    "usage": {name: int(tokens * share) for name, share in used.items()}}}
+
+
 def make_world(root):
     """Writes the transcripts and the stand-in, and returns the environment to run in."""
     now = time.time()
@@ -192,7 +222,13 @@ def make_world(root):
                 kind = "assistant"
             lines.append({"type": kind, "cwd": str(cwd), "gitBranch": branch, "timestamp": stamp,
                           "message": {"role": kind, "content": content}})
+        used = list(answers(session, at))
+        lines += [line for subagent, line in used if not subagent]
         (projects / f"{session}.jsonl").write_text("".join(json.dumps(l) + "\n" for l in lines))
+        subagents = projects / session / "subagents"
+        subagents.mkdir(parents=True)
+        delegated = [line for subagent, line in used if subagent]
+        (subagents / "agent-1.jsonl").write_text("".join(json.dumps(l) + "\n" for l in delegated))
         return str(cwd)
 
     agents = []
@@ -312,6 +348,9 @@ def record(terminal, still, moving, out):
     hold(2.5)
     terminal.press("\x1b", 0.6)
     hold(1.2)
+    terminal.press("u\t")
+    terminal.press("j")
+    save("usage.png")
 
     # One palette for all frames, so that colours do not flicker.
     strip = Image.new("RGB", (frames[0][0].width, frames[0][0].height * 3))

@@ -5,6 +5,7 @@ use crate::ask::{self, Answer, Step};
 use crate::changes::{Changes, Target};
 use crate::index::{Index, Message, Session};
 use crate::open;
+use crate::usage::Screen;
 use anyhow::Result;
 use chrono::{DateTime, Local, TimeZone};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -135,6 +136,8 @@ pub struct App {
     pub asking: bool,
     before_asking: Option<String>,
     pub ask: Ask,
+    /// Set while the usage screen is shown.
+    pub usage: Option<Screen>,
     pub dialog: Dialog,
     pub reading: bool,
     pub notice: Option<String>,
@@ -175,6 +178,7 @@ impl App {
             asking: false,
             before_asking: None,
             ask: Ask::default(),
+            usage: None,
             dialog: Dialog::None,
             reading: false,
             notice: None,
@@ -216,6 +220,9 @@ impl App {
 
     /// Rebuilds the list from the agents and the index, keeping the selection.
     pub fn reload(&mut self) -> Result<()> {
+        if let Some(usage) = &mut self.usage {
+            usage.load(&self.index, &self.agents)?;
+        }
         let key = self.current().map(|i| i.key.clone());
         self.reload_at(key)
     }
@@ -335,6 +342,7 @@ impl App {
     pub fn showing_changes(&self) -> bool {
         self.diff
             && !self.asking
+            && self.usage.is_none()
             && self.search.is_none()
             && self.current().is_some_and(|i| i.agent.is_some())
     }
@@ -444,6 +452,9 @@ impl App {
         if self.asking {
             return self.ask_key(key.code, ctrl, page, top);
         }
+        if self.usage.is_some() {
+            return self.usage_key(key.code);
+        }
 
         // The same everywhere.
         match key.code {
@@ -474,6 +485,11 @@ impl App {
                 self.before_asking = self.current().map(|i| i.key.clone());
                 self.reload()?;
             }
+            KeyCode::Char('u') => {
+                let mut usage = Screen::default();
+                usage.load(&self.index, &self.agents)?;
+                self.usage = Some(usage);
+            }
             KeyCode::Tab => self.reading = !self.reading,
             KeyCode::Esc => (self.reading, self.diff) = (false, false),
             KeyCode::Char('d') => self.toggle_changes(),
@@ -500,6 +516,32 @@ impl App {
                 self.dialog = Dialog::NewAgent { prompt: String::new(), dirs, dir: 0 };
             }
             _ => {}
+        }
+        Ok(Action::None)
+    }
+
+    fn usage_key(&mut self, code: KeyCode) -> Result<Action> {
+        let today = self.now.date_naive();
+        let Some(usage) = &mut self.usage else { return Ok(Action::None) };
+        match code {
+            KeyCode::Char('q') => return Ok(Action::Quit),
+            KeyCode::Char('?') => self.dialog = Dialog::Help,
+            KeyCode::Esc | KeyCode::Char('u') => {
+                if code == KeyCode::Char('u') || !usage.back() {
+                    self.usage = None;
+                }
+            }
+            KeyCode::Enter => {
+                let Some(id) = usage.enter(today) else { return Ok(Action::None) };
+                match self.items.iter().position(|i| i.session.as_ref().is_some_and(|s| s.id == id)) {
+                    Some(i) => {
+                        self.select(i)?;
+                        return Ok(self.open());
+                    }
+                    None => return Ok(self.say("It has no conversation to open.".into())),
+                }
+            }
+            _ => usage.key(code, today),
         }
         Ok(Action::None)
     }
