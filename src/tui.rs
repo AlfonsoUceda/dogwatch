@@ -25,6 +25,7 @@ enum Update {
     Agents(Result<Vec<Agent>>),
     /// A pass over the transcripts ended; says whether it changed anything.
     Indexed(Result<bool>),
+    ArchiveFailed(anyhow::Error),
     Stopped(Result<()>),
 }
 
@@ -78,8 +79,13 @@ fn watch_agents(claude: PathBuf, send: Sender<Update>, paused: Arc<AtomicBool>) 
 fn watch_history(mut index: Index, send: Sender<Update>, paused: Arc<AtomicBool>) {
     thread::spawn(move || {
         loop {
-            if !paused.load(Ordering::Relaxed) && send.send(Update::Indexed(index.refresh())).is_err() {
-                return;
+            if !paused.load(Ordering::Relaxed) {
+                if send.send(Update::Indexed(index.refresh())).is_err() {
+                    return;
+                }
+                if let Err(e) = index.save_transcripts() {
+                    let _ = send.send(Update::ArchiveFailed(e));
+                }
             }
             thread::sleep(REFRESH);
         }
@@ -109,6 +115,9 @@ impl Loop {
                         if let Err(e) = result {
                             self.app.notice = Some(format!("Can't read the history: {e:#}"));
                         }
+                    }
+                    Update::ArchiveFailed(e) => {
+                        self.app.notice = Some(format!("Can't save to the archive: {e:#}"));
                     }
                     Update::Stopped(Ok(())) => {
                         self.app.notice = Some("Stopped. Its conversation is kept.".into())

@@ -45,6 +45,7 @@ impl World {
             .env("CLAUDE_CONFIG_DIR", self.dir.path().join("config"))
             .env("HOME", self.dir.path())
             .env("XDG_CACHE_HOME", self.dir.path().join("cache"))
+            .env("XDG_DATA_HOME", self.dir.path().join("data"))
             .output()
             .unwrap()
     }
@@ -74,4 +75,22 @@ fn opens_live_sessions_by_attaching_and_past_ones_by_resuming_in_place() {
     assert!(w.stdout(&["open", "live"]).ends_with("|attach bg1\n"));
     assert!(w.stdout(&["open", "bg1"]).ends_with("|attach bg1\n"));
     assert!(!w.run(&["open", "nope"]).status.success());
+}
+
+#[test]
+fn archived_sessions_can_be_found_and_resumed_after_they_are_deleted() {
+    let w = World::new();
+    assert!(w.stdout(&["archive"]).starts_with("The archive is off. It holds 0 sessions"));
+    let transcript = w.dir.path().join("config/projects/p/past.jsonl");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(29 * 86400);
+    fs::OpenOptions::new().append(true).open(&transcript).unwrap().set_modified(old).unwrap();
+    assert!(w.stdout(&["archive", "on"]).starts_with("The archive is on. It holds 1 session ("));
+
+    let original = fs::read(&transcript).unwrap();
+    fs::remove_file(&transcript).unwrap();
+    assert!(w.stdout(&["history", "flaky"]).contains("past"));
+    assert!(w.stdout(&["show", "past"]).contains("[user] Fix the flaky login test"));
+    assert!(!transcript.exists());
+    assert!(w.stdout(&["open", "past"]).ends_with("|--resume past\n"));
+    assert_eq!(fs::read(&transcript).unwrap(), original);
 }

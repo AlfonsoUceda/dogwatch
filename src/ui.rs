@@ -386,6 +386,8 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     let corner = if !app.preview.matches.is_empty() {
         let text = format!("match {} of {}", app.preview.current + 1, app.preview.matches.len());
         Span::styled(text, Style::new().fg(theme().attention))
+    } else if app.preview.archived {
+        Span::styled("from your archive", dim())
     } else {
         Span::styled(item.agent.as_ref().map(|a| a.kind.clone()).unwrap_or_default(), dim())
     };

@@ -1,5 +1,6 @@
 mod agents;
 mod app;
+mod archive;
 mod index;
 mod open;
 mod theme;
@@ -8,8 +9,9 @@ mod tui;
 mod ui;
 
 use agents::Agent;
-use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use anyhow::{Context, Result};
+use archive::Archive;
+use clap::{Parser, Subcommand, ValueEnum};
 use index::Index;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -42,10 +44,18 @@ enum Cmd {
     },
     /// Print a past session, starting near the first match when words are given
     Show { session: String, query: Vec<String> },
+    /// Keep sessions after Claude Code deletes them; without on or off, say what is kept
+    Archive { switch: Option<Switch> },
     /// Attach to an agent, or resume a past session
     Open { id: String },
     /// Stop a background agent; its conversation is kept
     Stop { id: String },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 fn main() -> ExitCode {
@@ -106,15 +116,37 @@ fn run(cli: Cli) -> Result<()> {
                 writeln!(out, "[{}] {}\n", m.role.as_str(), m.text)?;
             }
         }
+        Cmd::Archive { switch } => {
+            let archive = open_archive()?;
+            match switch {
+                Some(Switch::On) => {
+                    archive.turn_on()?;
+                    open_index()?.save_transcripts()?;
+                }
+                Some(Switch::Off) => archive.turn_off()?,
+                None => {}
+            }
+            let (sessions, bytes) = archive.size()?;
+            let state = if archive.is_on() { "on" } else { "off" };
+            let plural = if sessions == 1 { "" } else { "s" };
+            let size = bytes as f64 / 1e6;
+            writeln!(out, "The archive is {state}. It holds {sessions} session{plural} ({size:.1} MB).")?;
+            if archive.root.exists() {
+                writeln!(out, "{}", archive.root.display())?;
+            }
+        }
         Cmd::Open { id } => {
             let agents = agents::list(&cli.claude)?;
             let is = |a: &&Agent| a.id.as_deref() == Some(&id);
             let cmd = match agents.iter().find(is) {
                 Some(agent) => open::attach(&cli.claude, agent)?,
-                None => match history()?.by_id(&id)? {
-                    Some(s) => open::session(&cli.claude, &s, &agents)?,
-                    None => bail!("no agent or session {id}"),
-                },
+                None => {
+                    let index = history()?;
+                    let s = index.by_id(&id)?.with_context(|| format!("no agent or session {id}"))?;
+                    let cmd = open::session(&cli.claude, &s, &agents)?;
+                    index.restore(s.row)?;
+                    cmd
+                }
             };
             drop(out);
             hand_over(cmd)?;
@@ -130,16 +162,29 @@ fn run(cli: Cli) -> Result<()> {
 fn history() -> Result<Index> {
     let mut index = open_index()?;
     index.refresh()?;
+    // A full disk should not get in the way of reading the history.
+    if let Err(e) = index.save_transcripts() {
+        eprintln!("dogwatch: could not save to the archive: {e:#}");
+    }
     Ok(index)
 }
 
-fn open_index() -> Result<Index> {
+fn projects() -> Result<PathBuf> {
     let config = match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => dirs::home_dir().context("no home directory")?.join(".claude"),
     };
-    let projects = config.join("projects");
-    Index::open(&index::default_path(&projects)?, &projects)
+    Ok(config.join("projects"))
+}
+
+fn open_archive() -> Result<Archive> {
+    let projects = projects()?;
+    Ok(Archive::new(archive::default_root(&projects)?, &projects))
+}
+
+fn open_index() -> Result<Index> {
+    let projects = projects()?;
+    Ok(Index::open(&index::default_path(&projects)?, &projects)?.with_archive(open_archive()?))
 }
 
 /// Replaces this process, so that Claude Code gets the terminal and its signals directly.
