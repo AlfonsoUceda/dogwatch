@@ -1,13 +1,14 @@
 //! SQLite index over the transcripts. It is a cache: it can be deleted at any time, and
-//! a session leaves it when Claude Code removes the transcript.
+//! a session leaves it when neither Claude Code nor the archive has the transcript.
 
+use crate::archive::{self, Archive};
 use crate::transcript::{self, Role};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -21,6 +22,7 @@ pub struct Index {
     /// Where the index is kept.
     pub folder: PathBuf,
     projects: PathBuf,
+    archive: Option<Archive>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,7 +66,7 @@ impl Index {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        create_private(path)?;
+        archive::create_private(path).with_context(|| format!("could not create {}", path.display()))?;
         let mut db = Connection::open(path)
             .with_context(|| format!("could not open the index at {}", path.display()))?;
         db.busy_timeout(Duration::from_secs(10))?;
@@ -96,23 +98,34 @@ impl Index {
         }
         tx.commit()?;
         let folder = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        Ok(Index { db, folder, projects: projects.to_path_buf() })
+        Ok(Index { db, folder, projects: projects.to_path_buf(), archive: None })
+    }
+
+    pub fn with_archive(self, archive: Archive) -> Index {
+        Index { archive: Some(archive), ..self }
     }
 
     /// Brings the index up to date, reading only what was appended since last time.
     /// Returns whether anything changed.
     pub fn refresh(&mut self) -> Result<bool> {
-        let files = transcripts(&self.projects)?;
+        // Subagent transcripts sit deeper and are left out.
+        let files = files(&self.projects, "jsonl")?;
+        let archived = self.archive.as_ref().map_or(Ok(Vec::new()), Archive::list)?;
+        let mut present: HashSet<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         let mut changed = false;
         for path in &files {
             // One unreadable transcript should not hide all the others.
             changed |= self.update(path).unwrap_or(false);
         }
+        for path in &archived {
+            if present.insert(path.to_string_lossy().into_owned()) {
+                changed |= self.update_archived(path).unwrap_or(false);
+            }
+        }
         let known: Vec<(i64, String)> = {
             let mut q = self.db.prepare("SELECT row, path FROM sessions")?;
             q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
         };
-        let present: HashSet<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         for (row, path) in known {
             if !present.contains(&path) {
                 let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -125,23 +138,77 @@ impl Index {
         Ok(changed)
     }
 
+    /// Saves transcripts to the archive, if it is on. One that cannot be saved does not
+    /// stop the others, and the first problem is returned.
+    pub fn save_transcripts(&self) -> Result<()> {
+        let Some(archive) = self.archive.as_ref().filter(|a| a.is_on()) else { return Ok(()) };
+        let mut result = Ok(());
+        for path in files(&self.projects, "jsonl")? {
+            let saved = archive.save(&path);
+            // Claude Code may delete one while they are being saved.
+            if saved.is_err() && result.is_ok() && path.exists() {
+                result = saved;
+            }
+        }
+        result
+    }
+
+    /// Whether only the archive still has this session.
+    pub fn is_archived(&self, session: i64) -> Result<bool> {
+        Ok(!self.transcript(session)?.exists())
+    }
+
+    /// Makes sure that Claude Code has the transcript of a session that it is to resume.
+    pub fn restore(&self, session: i64) -> Result<()> {
+        match &self.archive {
+            Some(archive) => archive.restore(&self.transcript(session)?),
+            None => Ok(()),
+        }
+    }
+
+    fn transcript(&self, session: i64) -> Result<PathBuf> {
+        let path: String =
+            self.db.query_row("SELECT path FROM sessions WHERE row = ?", [session], |r| r.get(0))?;
+        Ok(path.into())
+    }
+
     fn update(&mut self, path: &Path) -> Result<bool> {
-        let key = path.to_string_lossy().into_owned();
         let mut file = File::open(path)?;
         let size = file.metadata()?.len() as i64;
-        let stored = |db: &Connection| {
-            db.query_row("SELECT row, offset FROM sessions WHERE path = ?", [&key], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-            })
-            .optional()
-        };
-        if stored(&self.db)?.is_some_and(|(_, offset)| offset == size) {
+        if stored(&self.db, path)?.is_some_and(|(_, offset)| offset == size) {
             return Ok(false);
         }
+        self.read(path, size, |offset| {
+            file.seek(SeekFrom::Start(offset))?;
+            Ok(file)
+        })
+    }
+
+    /// An archived transcript no longer changes, so it is only read into a new index.
+    fn update_archived(&mut self, path: &Path) -> Result<bool> {
+        if stored(&self.db, path)?.is_some() {
+            return Ok(false);
+        }
+        let Some(archive) = &self.archive else { return Ok(false) };
+        let mut copy = archive.read(path)?;
+        self.read(path, i64::MAX, |offset| {
+            io::copy(&mut copy.by_ref().take(offset), &mut io::sink())?;
+            Ok(copy)
+        })
+    }
+
+    /// Adds what a transcript holds after the part that is already in the index.
+    fn read<R: Read>(
+        &mut self,
+        path: &Path,
+        size: i64,
+        from: impl FnOnce(u64) -> io::Result<R>,
+    ) -> Result<bool> {
+        let key = path.to_string_lossy();
 
         // Read the offset again under the write lock: another dogwatch may be indexing.
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (row, mut offset) = match stored(&tx)? {
+        let (row, mut offset) = match stored(&tx, path)? {
             Some(found) => found,
             None => {
                 let id = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -161,8 +228,7 @@ impl Index {
 
         let folder = path.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
         let start = offset;
-        file.seek(SeekFrom::Start(offset as u64))?;
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::new(from(offset as u64)?);
         let mut line = Vec::new();
         loop {
             line.clear();
@@ -347,6 +413,14 @@ impl Index {
     }
 }
 
+/// The row of a transcript, and how much of it was read.
+fn stored(db: &Connection, path: &Path) -> rusqlite::Result<Option<(i64, i64)>> {
+    db.query_row("SELECT row, offset FROM sessions WHERE path = ?", [path.to_string_lossy()], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })
+    .optional()
+}
+
 fn session_from_row(r: &rusqlite::Row) -> rusqlite::Result<Session> {
     Ok(Session {
         row: r.get(0)?,
@@ -374,37 +448,26 @@ fn fts_prefix(term: &str) -> String {
 }
 
 /// How Claude Code names the folder that holds a directory's transcripts.
-fn folder_name(cwd: &str) -> String {
+pub fn folder_name(cwd: &str) -> String {
     cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
-/// `<projects>/<folder>/<session>.jsonl`. Subagent transcripts sit deeper and are left out.
-fn transcripts(projects: &Path) -> Result<Vec<PathBuf>> {
+/// `<root>/<folder>/<file>.<extension>`, the layout of the transcripts and of the archive.
+pub fn files(root: &Path, extension: &str) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    let dirs = match fs::read_dir(projects) {
+    let dirs = match fs::read_dir(root) {
         Ok(d) => d,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-        Err(e) => return Err(e).with_context(|| format!("could not read {}", projects.display())),
+        Err(e) => return Err(e).with_context(|| format!("could not read {}", root.display())),
     };
     for dir in dirs.flatten().map(|d| d.path()).filter(|p| p.is_dir()) {
         // Skipping a folder would drop its sessions from the index, so report it instead.
         let files = fs::read_dir(&dir).with_context(|| format!("could not read {}", dir.display()))?;
-        out.extend(files.flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "jsonl")));
+        out.extend(
+            files.flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == extension)),
+        );
     }
     Ok(out)
-}
-
-/// Transcripts can hold secrets, so the copy in the index is readable by its owner only.
-fn create_private(path: &Path) -> Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path).with_context(|| format!("could not create {}", path.display()))?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -510,6 +573,87 @@ mod tests {
         append(&dir.join("s1.jsonl"), &(moved.clone() + &line("user", "b", 2) + &moved));
         index.refresh().unwrap();
         assert_eq!(index.by_id("s1").unwrap().unwrap().cwd, "/work/shop");
+    }
+
+    /// Makes a transcript look unused for a while, so that the archive takes it.
+    fn quiet(path: &Path, days: u64) {
+        let at = std::time::SystemTime::now() - Duration::from_secs(days * 86400);
+        fs::OpenOptions::new().append(true).open(path).unwrap().set_modified(at).unwrap();
+    }
+
+    #[test]
+    fn archive_keeps_restores_and_reindexes_deleted_sessions() {
+        let (tmp, index, dir) = setup();
+        let projects = tmp.path().join("projects");
+        let archive = Archive::new(tmp.path().join("archive"), &projects);
+        let mut index = index.with_archive(archive.clone());
+        let file = dir.join("s1.jsonl");
+        append(&file, &line("user", "first words", 1));
+        quiet(&file, 3);
+        index.refresh().unwrap();
+        index.save_transcripts().unwrap();
+        assert!(!archive.root.exists(), "nothing is saved until it is turned on");
+
+        archive.turn_on().unwrap();
+        index.save_transcripts().unwrap();
+        append(&file, &line("assistant", "later words", 2));
+        index.save_transcripts().unwrap();
+        quiet(&file, 2);
+        index.refresh().unwrap();
+        index.save_transcripts().unwrap();
+        let original = fs::read(&file).unwrap();
+        let busy = dir.join("s2.jsonl");
+        append(&busy, &line("user", "still busy", 1));
+        index.refresh().unwrap();
+        index.save_transcripts().unwrap();
+        assert_eq!(archive.size().unwrap().0, 1);
+
+        // Claude Code removes the folder too once it is empty.
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(index.refresh().unwrap());
+        assert!(!index.refresh().unwrap());
+        assert_eq!(index.search("").unwrap().len(), 1);
+        let row = index.search("later").unwrap()[0].row;
+        assert!(index.is_archived(row).unwrap());
+
+        // Saved sessions stay when the archive is off, and when the index is rebuilt.
+        archive.turn_off().unwrap();
+        let mut rebuilt =
+            Index::open(&tmp.path().join("new.db"), &projects).unwrap().with_archive(archive.clone());
+        assert!(rebuilt.refresh().unwrap());
+        assert!(!rebuilt.refresh().unwrap());
+        let found = rebuilt.search("first later").unwrap();
+        assert_eq!((found.len(), found[0].cwd.as_str()), (1, "/work/shop"));
+
+        // A restored session goes on in the same file, and nothing is indexed twice.
+        index.restore(row).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert!(!index.is_archived(row).unwrap());
+        append(&file, &line("user", "resumed", 3));
+        index.restore(row).unwrap();
+        index.refresh().unwrap();
+        assert_eq!(index.messages(row, None).unwrap().len(), 3);
+
+        // Deleting the copy forgets the session.
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir_all(&archive.root).unwrap();
+        index.refresh().unwrap();
+        assert!(index.search("").unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (tmp, index, dir) = setup();
+        let archive = Archive::new(tmp.path().join("data/archive"), &tmp.path().join("projects"));
+        let index = index.with_archive(archive.clone());
+        append(&dir.join("s1.jsonl"), &line("user", "secret", 1));
+        quiet(&dir.join("s1.jsonl"), 1);
+        archive.turn_on().unwrap();
+        index.save_transcripts().unwrap();
+        let mode = |p: &str| fs::metadata(archive.root.join(p)).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(""), mode("-work-shop"), mode("-work-shop/s1.jsonl.gz")), (0o700, 0o700, 0o600));
     }
 
     #[cfg(unix)]

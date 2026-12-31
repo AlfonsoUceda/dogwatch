@@ -308,3 +308,12 @@ fn draws_at_every_size() {
         s.text();
     }
 }
+
+#[test]
+fn says_when_a_session_is_only_in_the_archive() {
+    let mut s = Screen::new(80, 24, false, true);
+    assert!(!s.text().contains("from your archive"));
+    fs::remove_file(s._dir.path().join("projects/p/refund.jsonl")).unwrap();
+    s.app.reload().unwrap();
+    assert!(s.text().contains("from your archive"));
+}

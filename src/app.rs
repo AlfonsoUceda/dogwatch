@@ -63,6 +63,8 @@ pub struct Preview {
     pub matches: Vec<i64>,
     /// Position in `matches` of the one being looked at.
     pub current: usize,
+    /// Claude Code deleted this session, and the archive has it.
+    pub archived: bool,
 }
 
 /// One question and what came of it.
@@ -309,7 +311,8 @@ impl App {
             Some(row) => self.index.messages(row, matches.get(current).copied())?,
             None => Vec::new(),
         };
-        self.preview = Preview { messages, matches, current };
+        let archived = row.map_or(Ok(false), |row| self.index.is_archived(row))?;
+        self.preview = Preview { messages, matches, current, archived };
         self.preview_version += 1;
         Ok(())
     }
@@ -554,7 +557,11 @@ impl App {
             let live = agents.iter().find(|a| a.key() == item.key);
             match (&item.session, live) {
                 (_, Some(agent)) => open::attach(&self.claude, agent),
-                (Some(session), None) => open::session(&self.claude, session, &agents),
+                (Some(session), None) => {
+                    let command = open::session(&self.claude, session, &agents)?;
+                    self.index.restore(session.row)?;
+                    Ok(command)
+                }
                 (None, None) => anyhow::bail!("this agent is no longer there"),
             }
         });

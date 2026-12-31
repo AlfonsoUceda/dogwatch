@@ -96,11 +96,12 @@ pub fn start(
 }
 
 fn command(claude: &Path, folder: &Path, tools: &Path) -> Command {
-    // Claude Code may start the tools with a reduced environment, and they must find the same index.
-    let env: serde_json::Map<String, Value> = ["CLAUDE_CONFIG_DIR", "XDG_CACHE_HOME", "HOME"]
-        .iter()
-        .filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?.into())))
-        .collect();
+    // Claude Code may start the tools with a reduced environment, and they must find the same index and archive.
+    let env: serde_json::Map<String, Value> =
+        ["CLAUDE_CONFIG_DIR", "XDG_CACHE_HOME", "XDG_DATA_HOME", "HOME"]
+            .iter()
+            .filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?.into())))
+            .collect();
     let servers = json!({"mcpServers": {"dogwatch": {
         "type": "stdio", "command": tools, "args": ["history-tools"], "env": env}}});
     let mut cmd = Command::new(claude);

@@ -13,6 +13,7 @@ anyhow = "1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "7"
+flate2 = "1"
 ratatui = "0.30"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

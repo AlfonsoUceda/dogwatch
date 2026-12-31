@@ -49,6 +49,7 @@ impl World {
             .env("CLAUDE_CONFIG_DIR", self.dir.path().join("config"))
             .env("HOME", self.dir.path())
             .env("XDG_CACHE_HOME", self.dir.path().join("cache"))
+            .env("XDG_DATA_HOME", self.dir.path().join("data"))
             .output()
             .unwrap()
     }
@@ -103,10 +104,30 @@ fn answers_a_question_with_its_sources_and_read_only_tools() {
     assert!(read("prompt").ends_with("Question: how did I fix it?"));
     let args = read("args");
     assert!(args.contains("--tools  --strict-mcp-config") && !args.contains("how did I"), "{args}");
+    // Without the archive's folder, the tools would drop archived sessions from the index.
+    assert!(args.contains("XDG_DATA_HOME"), "{args}");
 
     // No answer, or no tools to look with, is a failure.
     for lines in [vec![init], vec![serde_json::json!({"type": "system", "subtype": "init", "tools": []})]] {
         reply(&lines);
         assert!(!w.run(&["ask", "x"]).status.success());
     }
+}
+
+#[test]
+fn archived_sessions_can_be_found_and_resumed_after_they_are_deleted() {
+    let w = World::new();
+    assert!(w.stdout(&["archive"]).starts_with("The archive is off. It holds 0 sessions"));
+    let transcript = w.dir.path().join("config/projects/p/past.jsonl");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(29 * 86400);
+    fs::OpenOptions::new().append(true).open(&transcript).unwrap().set_modified(old).unwrap();
+    assert!(w.stdout(&["archive", "on"]).starts_with("The archive is on. It holds 1 session ("));
+
+    let original = fs::read(&transcript).unwrap();
+    fs::remove_file(&transcript).unwrap();
+    assert!(w.stdout(&["history", "flaky"]).contains("past"));
+    assert!(w.stdout(&["show", "past"]).contains("[user] Fix the flaky login test"));
+    assert!(!transcript.exists());
+    assert!(w.stdout(&["open", "past"]).ends_with("|--resume past\n"));
+    assert_eq!(fs::read(&transcript).unwrap(), original);
 }

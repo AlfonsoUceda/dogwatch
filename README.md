@@ -78,6 +78,22 @@ ones.
 It runs on your own Claude Code sign-in and counts towards your usage. It can only search and
 read this history: it has no access to your files, your shell or your other MCP servers.
 
+## Keep your history for good
+
+Claude Code deletes transcripts after 30 days by default. Turn on the archive to keep them:
+
+```
+dogwatch archive on
+```
+
+dogwatch then saves a compressed copy of every session that has been idle for ten minutes.
+Once Claude Code deletes a session, you can still search it, read it and resume it. Resuming
+puts its transcript back in `~/.claude/projects`.
+
+Copies are made while dogwatch is open, and whenever you search from a script, so use it at
+least once within those 30 days. The archive cannot bring back what was deleted before you
+turned it on, and it leaves out the separate transcripts of subagents.
+
 ## From scripts
 
 ```
@@ -85,6 +101,7 @@ dogwatch agents              # agents, the ones that need you first
 dogwatch history login test  # past sessions containing all of these words
 dogwatch show <session> [words]
 dogwatch ask "how did I fix that login bug?"
+dogwatch archive [on|off]    # keep sessions for good, or see what is kept
 dogwatch open <id>           # attach to an agent, or resume a past session
 dogwatch stop <id>
 ```
@@ -99,8 +116,13 @@ that appeared in a session. Deleting it is safe.
 Asking a question is the exception: Claude Code then sends the question, and the parts of your
 history that it reads, to Claude. dogwatch does not save the question or the answer.
 
-Claude Code deletes transcripts after 30 days by default, and they leave the index too. To
-keep more history, raise `cleanupPeriodDays` in your Claude Code settings.
+When Claude Code deletes a transcript, it leaves the index too, unless you turned on the
+archive. The archive is off by default. It holds complete transcripts, including the output of
+tools, in your user data directory. The copies are readable only by you, but not encrypted.
+
+`dogwatch archive off` stops saving and keeps what is there. `dogwatch archive` prints the
+folder: delete it to delete every copy, or delete one `.jsonl.gz` file to forget one session.
+Unlike the index, the archive can be the only copy of an old session.
 
 ## How it works
 
@@ -111,6 +133,7 @@ keep more history, raise `cleanupPeriodDays` in your Claude Code settings.
 | `src/index.rs` | Keeps a SQLite full-text index, reading only what was appended |
 | `src/ask.rs` | Runs `claude -p` to answer a question, and numbers its sources |
 | `src/history_tools.rs` | The two read-only MCP tools that the answering agent gets |
+| `src/archive.rs` | Keeps the optional copies of transcripts, and puts one back to resume it |
 | `src/app.rs` | What the screen shows and what each key does |
 | `src/ui.rs`, `src/theme.rs` | Draw it |
 | `src/tui.rs` | Event loop, and background refresh every two seconds |
