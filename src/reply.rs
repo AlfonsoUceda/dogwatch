@@ -1,0 +1,475 @@
+//! Answers an agent without opening it, in the two ways that Claude Code documents.
+//!
+//! Permission prompts and questions with choices are answered by a `PermissionRequest` hook,
+//! which dogwatch gives to the agents it starts. Claude Code runs it next to its own prompt,
+//! and the first answer counts. The hook leaves the request in a file, holds a lock on it
+//! while it waits, and passes on the answer that appears beside it.
+//!
+//! Any other question ended the agent's turn, so the answer is its next prompt: the agent
+//! is stopped and resumed with it.
+
+use crate::agents::{self, Agent, Phase};
+use crate::app::edit;
+use crate::archive::{create_private, create_private_dir};
+use anyhow::{Context, Result, bail};
+use ratatui::crossterm::event::KeyCode;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::fs::{self, File, TryLockError};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, SystemTime};
+
+const POLL: Duration = Duration::from_millis(200);
+/// How long the hook waits for you, in seconds. Claude Code's own prompt stays after that.
+const PATIENCE: u32 = 7 * 86400;
+
+/// What an agent asks through the hook.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Request {
+    session_id: String,
+    pub tool_name: String,
+    #[serde(default)]
+    pub tool_input: Value,
+    #[serde(skip)]
+    file: PathBuf,
+    #[serde(skip, default = "SystemTime::now")]
+    asked: SystemTime,
+}
+
+fn folder() -> Option<PathBuf> {
+    Some(crate::index::default_folder()?.join("requests"))
+}
+
+/// Settings for a new agent that make it send its requests here.
+pub fn settings() -> Option<String> {
+    let program = std::env::current_exe().ok()?;
+    let hook =
+        json!({"type": "command", "command": program, "args": ["hook", folder()?], "timeout": PATIENCE});
+    Some(json!({"hooks": {"PermissionRequest": [{"hooks": [hook]}]}}).to_string())
+}
+
+/// The hook: waits for an answer to the request in `input`, and writes it to `out`.
+/// Stops when `wanted` says that nobody waits for it any more, or its file is removed.
+pub fn hook(
+    folder: &Path,
+    mut input: impl Read,
+    mut out: impl Write,
+    wanted: impl Fn() -> bool,
+) -> Result<()> {
+    let mut text = String::new();
+    input.read_to_string(&mut text)?;
+    let request: Request = serde_json::from_str(&text)?;
+    // A plan needs reading in full, which is what opening the agent is for.
+    if request.tool_name == "ExitPlanMode" {
+        return Ok(());
+    }
+    create_private_dir(folder)?;
+    let file = folder.join(format!("{}.json", std::process::id()));
+    let new = file.with_extension("new");
+    let mut held = create_private(&new)?;
+    held.set_len(0)?;
+    held.lock()?;
+    held.write_all(text.as_bytes())?;
+    let _ = fs::remove_file(answer_to(&file));
+    fs::rename(&new, &file)?;
+
+    while wanted() && file.exists() {
+        if let Ok(answer) = fs::read(answer_to(&file)) {
+            out.write_all(&answer)?;
+            out.flush()?;
+            break;
+        }
+        thread::sleep(POLL);
+    }
+    // The request goes last: that tells dogwatch that the answer was passed on.
+    let _ = fs::remove_file(answer_to(&file));
+    let _ = fs::remove_file(&file);
+    Ok(())
+}
+
+fn answer_to(request: &Path) -> PathBuf {
+    request.with_extension("answer")
+}
+
+/// Gives each waiting agent its latest request, and drops requests that are over.
+/// `listed` is when Claude Code began to list the agents.
+pub fn attach_requests(agents: &mut [Agent], listed: SystemTime) {
+    if let Some(folder) = folder() {
+        attach_requests_in(&folder, agents, listed);
+    }
+}
+
+fn attach_requests_in(folder: &Path, agents: &mut [Agent], listed: SystemTime) {
+    let mut requests: Vec<Request> =
+        fs::read_dir(folder).into_iter().flatten().filter_map(|entry| read(&entry.ok()?.path())).collect();
+    requests.sort_by_key(|r| r.asked);
+    for request in requests {
+        let same = |a: &&mut Agent| a.session_id.as_ref() == Some(&request.session_id);
+        let Some(agent) = agents.iter_mut().find(same) else { continue };
+        if agent.phase() == Phase::NeedsInput {
+            agent.request = Some(request);
+        } else if listed.duration_since(request.asked).is_ok_and(|age| age > Duration::from_secs(5)) {
+            // Answered inside the agent. Claude Code does not tell the hook, which ends without its file.
+            let _ = fs::remove_file(&request.file);
+        }
+    }
+}
+
+fn read(path: &Path) -> Option<Request> {
+    if path.extension()? != "json" {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    if !matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)) {
+        // The hook that held the lock is gone, and its agent with it.
+        let _ = fs::remove_file(path);
+        return None;
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    let asked = file.metadata().and_then(|m| m.modified()).ok()?;
+    Some(Request { file: path.into(), asked, ..serde_json::from_str(&text).ok()? })
+}
+
+/// One question of Claude Code's `AskUserQuestion` tool.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[derive(Default)]
+pub struct Question {
+    pub question: String,
+    pub options: Vec<Choice>,
+    pub multi_select: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Choice {
+    pub label: String,
+    pub description: String,
+}
+
+pub enum Kind {
+    /// `refusing` once you said no, and can say why.
+    Permission {
+        refusing: bool,
+    },
+    Choices {
+        questions: Vec<Question>,
+        answers: Vec<String>,
+        picked: BTreeSet<usize>,
+    },
+    /// A question that ended the agent's turn, with the message it is in.
+    Open {
+        said: String,
+    },
+}
+
+/// The dialog. It keeps what it is about, because the list can move while it is open.
+pub struct Reply {
+    pub name: String,
+    pub kind: Kind,
+    pub request: Option<Request>,
+    pub text: String,
+    id: String,
+    session: String,
+    /// First visible line of a long request, and how many lines are below the visible ones.
+    pub top: usize,
+    pub below: usize,
+}
+
+/// What a key did to the dialog.
+pub enum Next {
+    Stay,
+    Close,
+    Send(Answer),
+}
+
+/// An answer on its way to an agent.
+pub struct Answer {
+    pub session: String,
+    /// What you typed, to give it back if it cannot be delivered.
+    pub typed: String,
+    to: To,
+}
+
+enum To {
+    Hook { request: Request, output: Value },
+    Agent { id: String },
+}
+
+/// Whether `Reply::new` can answer this agent.
+pub fn can_answer(agent: &Agent) -> bool {
+    agent.id.is_some()
+        && agent.session_id.is_some()
+        && agent.phase() == Phase::NeedsInput
+        && (agent.request.is_some() || !is_prompt(agent))
+}
+
+/// Whether Claude Code shows a prompt that a new message would not answer.
+fn is_prompt(agent: &Agent) -> bool {
+    agent.status.as_deref() == Some("waiting") || agent.waiting_for.is_some()
+}
+
+impl Reply {
+    pub fn new(name: &str, agent: &Agent, said: &str) -> Result<Reply> {
+        if agent.phase() != Phase::NeedsInput {
+            bail!("It is not waiting for an answer.");
+        }
+        let (Some(id), Some(session)) = (&agent.id, &agent.session_id) else {
+            bail!("It is open in another terminal. Answer it there.");
+        };
+        if !can_answer(agent) {
+            bail!("This one can only be answered inside the agent. Press enter to open it.");
+        }
+        let request = agent.request.clone().filter(|_| is_prompt(agent));
+        let kind = match &request {
+            None => Kind::Open { said: said.into() },
+            Some(r) if r.tool_name == "AskUserQuestion" => {
+                let questions: Vec<Question> =
+                    serde_json::from_value(r.tool_input["questions"].clone()).unwrap_or_default();
+                if questions.is_empty() {
+                    bail!("dogwatch can't read this question. Press enter to open the agent.");
+                }
+                Kind::Choices { questions, answers: Vec::new(), picked: BTreeSet::new() }
+            }
+            Some(_) => Kind::Permission { refusing: false },
+        };
+        let open = request.is_none();
+        Ok(Reply {
+            name: name.into(),
+            kind,
+            request,
+            text: String::new(),
+            id: id.clone(),
+            session: session.clone(),
+            // A long message starts at its end, where the question is.
+            top: if open { usize::MAX } else { 0 },
+            // Not on screen yet, so none of it was seen.
+            below: usize::MAX,
+        })
+    }
+
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    /// Whether letters go into the text field.
+    pub fn typing(&self) -> bool {
+        !matches!(self.kind, Kind::Permission { refusing: false })
+    }
+
+    pub fn key(&mut self, code: KeyCode, ctrl: bool) -> Next {
+        match code {
+            KeyCode::Up => self.top = self.top.saturating_sub(1),
+            KeyCode::Down => self.top += self.below.min(1),
+            KeyCode::PageUp => self.top = self.top.saturating_sub(10),
+            KeyCode::PageDown => self.top += self.below.min(10),
+            KeyCode::Esc => match &mut self.kind {
+                Kind::Permission { refusing } if *refusing => *refusing = false,
+                _ => return Next::Close,
+            },
+            _ => return self.answer_key(code, ctrl),
+        }
+        Next::Stay
+    }
+
+    fn answer_key(&mut self, code: KeyCode, ctrl: bool) -> Next {
+        let typed = self.text.trim().to_string();
+        match &mut self.kind {
+            Kind::Permission { refusing: refusing @ false } => match code {
+                // Nothing is allowed before all of it was on screen.
+                KeyCode::Char('y') if !ctrl && self.below == 0 => {
+                    return self.decide(json!({"behavior": "allow"}));
+                }
+                KeyCode::Char('n') if !ctrl => *refusing = true,
+                _ => {}
+            },
+            Kind::Permission { .. } if code == KeyCode::Enter => {
+                let why = if typed.is_empty() { "The user said no to this." } else { &typed };
+                return self.decide(json!({"behavior": "deny", "message": why}));
+            }
+            Kind::Choices { questions, answers, picked } => {
+                let question = &questions[answers.len()];
+                match code {
+                    KeyCode::Enter => {
+                        let labels = picked.iter().map(|&i| question.options[i].label.clone());
+                        let own = (!typed.is_empty()).then_some(typed);
+                        let answer: Vec<String> = labels.chain(own).collect();
+                        if answer.is_empty() {
+                            return Next::Stay;
+                        }
+                        answers.push(answer.join(", "));
+                        picked.clear();
+                        (self.top, self.below) = (0, 0);
+                        if answers.len() < questions.len() {
+                            self.text.clear();
+                            return Next::Stay;
+                        }
+                        let answers: serde_json::Map<String, Value> = questions
+                            .iter()
+                            .map(|q| q.question.clone())
+                            .zip(answers.drain(..).map(Value::from))
+                            .collect();
+                        let Some(request) = &self.request else { return Next::Close };
+                        let mut input = request.tool_input.clone();
+                        input["answers"] = answers.into();
+                        return self.decide(json!({"behavior": "allow", "updatedInput": input}));
+                    }
+                    KeyCode::Char(c) if !ctrl && self.text.is_empty() => {
+                        let number = c.to_digit(10).map_or(0, |n| n as usize);
+                        if !(1..=question.options.len()).contains(&number) {
+                            edit(&mut self.text, code, ctrl);
+                            // One answer: your own words replace a choice.
+                            if !question.multi_select {
+                                picked.clear();
+                            }
+                        } else if !picked.remove(&(number - 1)) {
+                            if !question.multi_select {
+                                picked.clear();
+                            }
+                            picked.insert(number - 1);
+                        }
+                    }
+                    _ => {
+                        edit(&mut self.text, code, ctrl);
+                    }
+                }
+            }
+            Kind::Open { .. } if code == KeyCode::Enter => {
+                if !typed.is_empty() {
+                    let to = To::Agent { id: self.id.clone() };
+                    return Next::Send(Answer { session: self.session.clone(), typed, to });
+                }
+            }
+            _ => {
+                edit(&mut self.text, code, ctrl);
+            }
+        }
+        Next::Stay
+    }
+
+    fn decide(&self, decision: Value) -> Next {
+        let Some(request) = self.request.clone() else { return Next::Close };
+        let output =
+            json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}});
+        let to = To::Hook { request, output };
+        Next::Send(Answer { session: self.session.clone(), typed: self.text.clone(), to })
+    }
+}
+
+impl Answer {
+    /// Delivers the answer. Takes up to a few seconds.
+    pub fn send(&self, claude: &Path) -> Result<()> {
+        match &self.to {
+            To::Hook { request, output } => pass_on(request, output),
+            To::Agent { id } => self.prompt(claude, id),
+        }
+    }
+
+    fn prompt(&self, claude: &Path, id: &str) -> Result<()> {
+        // The list on screen can be seconds old, and stopping must not interrupt any work.
+        let agents = agents::list(claude)?;
+        let agent = agents.iter().find(|a| a.id.as_deref() == Some(id)).context("the agent is gone")?;
+        if agent.phase() != Phase::NeedsInput || is_prompt(agent) {
+            bail!("the agent is no longer waiting for it");
+        }
+        if !Path::new(&agent.cwd).is_dir() {
+            bail!("its directory no longer exists: {}", agent.cwd);
+        }
+        // Claude Code continues a running session in a copy, and a stopped one in place.
+        if agent.is_running() {
+            agents::stop(claude, id)?;
+        }
+        // Any option here would start a copy too. The agent keeps those it was started with.
+        let out = Command::new(claude)
+            .args(["--resume", &self.session, "--bg", "--", &self.typed])
+            .current_dir(&agent.cwd)
+            .stdin(Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            bail!("{}", agents::first_line(&out.stderr));
+        }
+        let said = String::from_utf8_lossy(&out.stdout);
+        let started = said.lines().find_map(|l| l.strip_prefix("backgrounded · "));
+        if let Some(other) = started.and_then(|l| l.split(' ').next()).filter(|other| *other != id) {
+            bail!("Claude Code continued in a copy of the agent, {other}");
+        }
+        Ok(())
+    }
+}
+
+fn pass_on(request: &Request, output: &Value) -> Result<()> {
+    let over = "it was already answered, or the agent moved on";
+    // The number of a hook can be used again, so check that this is still the same request.
+    if read(&request.file).as_ref() != Some(request) {
+        bail!(over);
+    }
+    let answer = answer_to(&request.file);
+    let new = answer.with_extension("answer-new");
+    let mut file = create_private(&new)?;
+    file.set_len(0)?;
+    file.write_all(output.to_string().as_bytes())?;
+    fs::rename(&new, &answer)?;
+    for _ in 0..25 {
+        if !request.file.exists() {
+            return Ok(());
+        }
+        thread::sleep(POLL);
+    }
+    let _ = fs::remove_file(&answer);
+    bail!("the agent did not take it");
+}
+
+/// What a tool would do, in words and in full.
+pub fn describe(request: &Request) -> (String, String) {
+    let input = &request.tool_input;
+    let field = |name: &str| input[name].as_str().unwrap_or_default();
+    let marked = |sign: &str, text: &str| text.lines().map(|l| format!("{sign} {l}\n")).collect::<String>();
+    let (title, body) = match request.tool_name.as_str() {
+        "Bash" | "PowerShell" if input["command"].is_string() => {
+            ("Wants to run a command".into(), field("command").to_string())
+        }
+        "Write" if input["content"].is_string() => {
+            (format!("Wants to write {}", field("file_path")), marked("+", field("content")))
+        }
+        "Edit" if input["new_string"].is_string() => {
+            let every = if input["replace_all"] == true { "\nEverywhere in the file.\n" } else { "" };
+            let change = marked("-", field("old_string")) + &marked("+", field("new_string")) + every;
+            (format!("Wants to edit {}", field("file_path")), change)
+        }
+        tool => (format!("Wants to use {tool}"), serde_json::to_string_pretty(input).unwrap_or_default()),
+    };
+    (exposed(&title).replace('\n', " "), exposed(&body))
+}
+
+/// Shows characters that would hide part of what you are asked to allow.
+pub fn exposed(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}' => {
+                out.push_str(&format!("<U+{:04X}>", c as u32));
+            }
+            c if c.is_control() => out.push_str(&format!("<U+{:04X}>", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[path = "reply_tests.rs"]
+mod tests;

@@ -6,6 +6,7 @@ use crate::ask::{self, Running, Step};
 use crate::changes::{self, Changes, Target};
 use crate::index::Index;
 use crate::notify::{self, Channel, Route, Watch};
+use crate::reply::Answer;
 use crate::ui::{self, View};
 use anyhow::{Context, Result, bail};
 use chrono::Local;
@@ -34,6 +35,7 @@ enum Update {
     Indexed(Result<bool>),
     ArchiveFailed(anyhow::Error),
     Stopped(Result<()>),
+    Replied(Answer, Result<()>),
     /// The desktop could not show an alert.
     AlertFailed,
     /// News about a question, with its number.
@@ -165,6 +167,7 @@ impl Loop {
                     Update::Stopped(Ok(())) => {
                         self.app.notice = Some("Stopped. Its conversation is kept.".into())
                     }
+                    Update::Replied(answer, result) => self.app.replied(answer, result),
                     Update::AlertFailed => Route::Bell.write(&mut io::stdout(), "")?,
                     Update::AskStep(n, step) if n == self.question => self.app.asking_step(&step),
                     Update::Answered(n, answer) if n == self.question => {
@@ -215,6 +218,15 @@ impl Loop {
                         let (send, claude) = (self.send.clone(), self.app.claude.clone());
                         thread::spawn(move || {
                             let _ = send.send(Update::Stopped(agents::stop(&claude, &id)));
+                            let _ = send.send(list_agents(&claude));
+                        });
+                    }
+                    Action::Reply(answer) => {
+                        self.app.notice = Some("Sending…".into());
+                        let (send, claude) = (self.send.clone(), self.app.claude.clone());
+                        thread::spawn(move || {
+                            let result = answer.send(&claude);
+                            let _ = send.send(Update::Replied(answer, result));
                             let _ = send.send(list_agents(&claude));
                         });
                     }

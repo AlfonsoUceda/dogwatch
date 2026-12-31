@@ -7,6 +7,7 @@ mod history_tools;
 mod index;
 mod notify;
 mod open;
+mod reply;
 mod theme;
 mod transcript;
 mod tui;
@@ -67,6 +68,9 @@ enum Cmd {
     /// Give the answering agent its tools; `ask` starts this by itself
     #[command(hide = true)]
     HistoryTools,
+    /// Pass an agent's request on to dogwatch; Claude Code starts this by itself
+    #[command(hide = true)]
+    Hook { folder: PathBuf },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -142,6 +146,18 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::HistoryTools => {
             drop(out);
             history_tools::serve(io::stdin().lock(), io::stdout().lock(), open_index)?;
+        }
+        Cmd::Hook { folder } => {
+            drop(out);
+            // When Claude Code ends without a word, somebody else becomes the parent.
+            #[cfg(unix)]
+            let wanted = {
+                let parent = std::os::unix::process::parent_id();
+                move || std::os::unix::process::parent_id() == parent
+            };
+            #[cfg(not(unix))]
+            let wanted = || true;
+            reply::hook(&folder, io::stdin().lock(), io::stdout().lock(), wanted)?;
         }
         Cmd::Show { session, query } => {
             let index = history()?;

@@ -319,7 +319,11 @@ fn new_agent_prompt_is_passed_as_text() {
     s.press(KeyCode::Tab);
     assert!(s.text().contains("in ~/code/checkout-api"));
     let Action::Run { command, .. } = s.press(KeyCode::Enter) else { panic!("did not start") };
-    assert_eq!(command.get_args().collect::<Vec<_>>(), ["--bg", "--", "--help two lines"]);
+    let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+    let [first, "--settings", settings, "--", prompt] = args[..] else { panic!("{args:?}") };
+    assert_eq!((first, prompt), ("--bg", "--help two lines"));
+    let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+    assert_eq!(settings["hooks"]["PermissionRequest"][0]["hooks"][0]["args"][0], "hook");
     assert_eq!(command.get_current_dir().unwrap().to_str(), Some("/home/me/code/checkout-api"));
 }
 
@@ -532,4 +536,78 @@ fn asking_replaces_an_open_diff() {
     s.press(KeyCode::Esc);
     s.press(KeyCode::Char('u'));
     assert!(!s.app.showing_changes() && s.text().contains("tokens per day"));
+}
+
+#[test]
+fn answers_a_permission_from_the_list() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.press(KeyCode::Char('r'));
+    assert!(s.text().contains("This one can only be answered inside the agent."));
+
+    let ask = |command: String| {
+        let request = serde_json::json!({"session_id": "refund", "tool_name": "Bash",
+            "tool_input": {"command": command, "description": "Push the branch"}});
+        Some(serde_json::from_value(request).unwrap())
+    };
+    let mut agents = s.app.agents.clone();
+    agents[0].request = ask("git push origin fix/refund".into());
+    s.app.set_agents(Ok(agents.clone())).unwrap();
+    s.press(KeyCode::Home);
+    let text = s.text();
+    assert!(text.contains("Press r to answer it here,") && text.contains("r answer"), "{text}");
+    assert!(text.contains("? help"), "{text}");
+    s.press(KeyCode::Char('r'));
+    let expected = r#"
+ Answer fix-refund-rounding
+
+ Wants to run a command
+
+  git push origin fix/refund
+
+ Push the branch
+
+ y allow it once
+ n say no
+"#
+    .trim_start_matches('\n');
+    let text = s.text();
+    let pane: Vec<&str> = text.lines().skip(2).take(10).map(|l| l.split('│').nth(1).unwrap()).collect();
+    let pane: String = pane.iter().map(|l| format!("{}\n", l.trim_end())).collect();
+    assert_eq!(pane, expected, "\n{text}");
+    assert!(matches!(s.press(KeyCode::Char('y')), Action::Reply(_)));
+
+    // A long command has to be scrolled through before it can be allowed.
+    agents[0].request = ask((1..40).map(|i| format!("echo {i}\n")).collect());
+    s.app.set_agents(Ok(agents)).unwrap();
+    s.press(KeyCode::Char('r'));
+    let text = s.text();
+    assert!(text.contains("more lines") && text.contains("read the rest first"), "{text}");
+    assert!(matches!(s.press(KeyCode::Char('y')), Action::None));
+    for _ in 0..5 {
+        s.press(KeyCode::PageDown);
+    }
+    assert!(s.text().contains("echo 39"));
+    assert!(matches!(s.press(KeyCode::Char('y')), Action::Reply(_)));
+}
+
+#[test]
+fn an_answer_that_was_not_delivered_can_be_sent_again() {
+    let mut s = Screen::new(80, 24, true, true);
+    let mut agents = s.app.agents.clone();
+    agents[0].waiting_for = None;
+    s.app.set_agents(Ok(agents)).unwrap();
+    s.press(KeyCode::Char('r'));
+    // The question stays in view while you type.
+    assert!(s.text().contains("Tests pass. Pushing the branch."));
+    s.write("Keep q and y");
+    let Action::Reply(answer) = s.press(KeyCode::Enter) else { panic!("did not answer") };
+    let result = answer.send(&s.app.claude);
+    s.app.replied(answer, result);
+    assert!(s.text().contains("Not sent: "));
+    s.press(KeyCode::Char('r'));
+    assert!(s.text().contains("Keep q and y█"));
+    s.press(KeyCode::Esc);
+    s.press(KeyCode::Char('?'));
+    let text = s.text();
+    assert!(text.contains("- stopped") && text.contains("answer an agent that needs you"), "{text}");
 }

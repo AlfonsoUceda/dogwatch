@@ -1,0 +1,207 @@
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+fn waiting(request: Option<Request>) -> Agent {
+    Agent {
+        id: Some("a1".into()),
+        session_id: Some("s1".into()),
+        state: Some("blocked".into()),
+        waiting_for: request.is_some().then(|| "permission prompt".into()),
+        request,
+        ..Default::default()
+    }
+}
+
+fn request(tool: &str, input: Value) -> Request {
+    Request {
+        session_id: "s1".into(),
+        tool_name: tool.into(),
+        tool_input: input,
+        file: PathBuf::new(),
+        asked: SystemTime::UNIX_EPOCH,
+    }
+}
+
+/// Opens the dialog as if all of the request had been on screen.
+fn open(request: Option<Request>) -> Reply {
+    let mut reply = Reply::new("x", &waiting(request), "").unwrap();
+    reply.below = 0;
+    reply
+}
+
+fn press(reply: &mut Reply, keys: &str) -> Option<Answer> {
+    let mut sent = None;
+    for c in keys.chars() {
+        let code = if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) };
+        if let Next::Send(answer) = reply.key(code, false) {
+            sent = Some(answer);
+        }
+    }
+    sent
+}
+
+fn decision(answer: Option<Answer>) -> Value {
+    match answer.expect("nothing was sent").to {
+        To::Hook { output, .. } => output["hookSpecificOutput"]["decision"].clone(),
+        To::Agent { .. } => panic!("went to the agent"),
+    }
+}
+
+struct Output(Arc<Mutex<Vec<u8>>>);
+impl Write for Output {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(data)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_request_reaches_the_list_and_its_answer_the_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("requests");
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let wanted = Arc::new(AtomicBool::new(true));
+    let start = || {
+        let (folder, out, wanted) = (folder.clone(), Output(out.clone()), wanted.clone());
+        let input = json!({"session_id": "s1", "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash", "tool_input": {"command": "git push"}, "new": 1});
+        thread::spawn(move || {
+            hook(&folder, input.to_string().as_bytes(), out, || wanted.load(Ordering::Relaxed)).unwrap()
+        })
+    };
+    let listed = |mut agent: Agent, at: SystemTime| {
+        agent.request = None;
+        let mut agents = [agent];
+        attach_requests_in(&folder, &mut agents, at);
+        let [agent] = agents;
+        agent.request
+    };
+    let arrives = || {
+        for _ in 0..100 {
+            if let Some(r) = listed(waiting(None), SystemTime::now()) {
+                return r;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the request did not arrive");
+    };
+
+    let running = start();
+    let asked = arrives();
+    assert_eq!(asked.tool_input["command"], "git push");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&asked.file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&folder).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    let answer = press(&mut open(Some(asked)), "y").unwrap();
+    answer.send(Path::new("/no/such/claude")).unwrap();
+    running.join().unwrap();
+    let said: Value = serde_json::from_slice(&out.lock().unwrap()).unwrap();
+    assert_eq!(said["hookSpecificOutput"]["decision"], json!({"behavior": "allow"}));
+    // The same answer cannot be given twice.
+    assert!(answer.send(Path::new("/no/such/claude")).is_err());
+    out.lock().unwrap().clear();
+
+    // Answered inside the agent, which is working again.
+    let running = start();
+    arrives();
+    let busy = Agent { state: Some("working".into()), status: Some("busy".into()), ..waiting(None) };
+    assert_eq!(listed(busy.clone(), SystemTime::now()), None);
+    assert!(!running.is_finished());
+    listed(busy, SystemTime::now() + Duration::from_secs(60));
+    running.join().unwrap();
+
+    // Claude Code is gone.
+    let running = start();
+    arrives();
+    wanted.store(false, Ordering::Relaxed);
+    running.join().unwrap();
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+    assert!(out.lock().unwrap().is_empty());
+
+    // The hook was killed, so nothing holds its file.
+    let left = folder.join("1.json");
+    fs::write(&left, r#"{"session_id":"s1","tool_name":"Bash"}"#).unwrap();
+    assert_eq!(listed(waiting(None), SystemTime::now()), None);
+    assert!(!left.exists());
+}
+
+#[test]
+fn allows_only_what_was_on_screen_and_says_no_with_a_reason() {
+    let ask = || Some(request("Bash", json!({"command": "git push"})));
+    let mut reply = Reply::new("x", &waiting(ask()), "").unwrap();
+    assert!(press(&mut reply, "y").is_none());
+    reply.below = 3;
+    assert!(press(&mut reply, "y\n").is_none());
+    reply.below = 0;
+    assert!(press(&mut reply, "\n").is_none());
+    assert_eq!(decision(press(&mut reply, "y")), json!({"behavior": "allow"}));
+
+    let no = decision(press(&mut open(ask()), "nyes, but later\n"));
+    assert_eq!(no, json!({"behavior": "deny", "message": "yes, but later"}));
+    let no = decision(press(&mut open(ask()), "n\n"));
+    assert_eq!(no["message"], "The user said no to this.");
+}
+
+#[test]
+fn answers_questions_with_choices_or_your_own_words() {
+    let questions = json!([
+        {"question": "Which cache?", "options": [{"label": "Redis"}, {"label": "Memory", "description": "d"}]},
+        {"question": "Where?", "options": [{"label": "EU"}, {"label": "US"}, {"label": "Asia"}], "multiSelect": true},
+        {"question": "How many?", "options": [{"label": "One"}, {"label": "Two"}]}
+    ]);
+    let input = json!({"questions": questions, "metadata": 1});
+    let mut reply = open(Some(request("AskUserQuestion", input)));
+    assert!(press(&mut reply, "\n12\n").is_none());
+    let sent = decision(press(&mut reply, "132 3\n1about 12\n"));
+    assert_eq!(sent["behavior"], "allow");
+    assert_eq!(sent["updatedInput"]["questions"], questions);
+    let answers = json!({"Which cache?": "Memory", "Where?": "EU, US, Asia, 3", "How many?": "about 12"});
+    assert_eq!(sent["updatedInput"]["answers"], answers);
+}
+
+#[test]
+fn a_question_without_choices_gets_a_message() {
+    let mut reply = open(None);
+    assert!(press(&mut reply, " \n").is_none());
+    let answer = press(&mut reply, "-yes, keep it\n").unwrap();
+    assert!(matches!(&answer.to, To::Agent { id } if id == "a1"));
+    assert_eq!((answer.session.as_str(), answer.typed.as_str()), ("s1", "-yes, keep it"));
+}
+
+#[test]
+fn leaves_other_prompts_to_claude_code() {
+    let refused = |agent: &Agent| {
+        assert!(!can_answer(agent));
+        Reply::new("x", agent, "").err().unwrap().to_string()
+    };
+    let prompt = Agent { waiting_for: Some("sandbox request".into()), ..waiting(None) };
+    assert!(refused(&prompt).contains("inside the agent"));
+    assert!(refused(&Agent { id: None, ..waiting(None) }).contains("another terminal"));
+    assert!(refused(&Agent { state: Some("done".into()), ..waiting(None) }).contains("not waiting"));
+
+    let plan = r#"{"session_id":"s1","tool_name":"ExitPlanMode","tool_input":{"plan":"x"}}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let mut out = Vec::new();
+    hook(dir.path(), plan.as_bytes(), &mut out, || true).unwrap();
+    assert!(out.is_empty());
+}
+
+#[test]
+fn shows_what_would_happen_in_full() {
+    let edit = json!({"file_path": "/a.rs", "old_string": "a\nb", "new_string": "c", "replace_all": true});
+    let (title, body) = describe(&request("Edit", edit));
+    assert_eq!(
+        (title.as_str(), body.as_str()),
+        ("Wants to edit /a.rs", "- a\n- b\n+ c\n\nEverywhere in the file.\n")
+    );
+    let (title, body) = describe(&request("mcp__shop__refund", json!({"order": 7})));
+    assert_eq!((title.as_str(), body.as_str()), ("Wants to use mcp__shop__refund", "{\n  \"order\": 7\n}"));
+    let (_, body) = describe(&request("Bash", json!({"command": "ls \u{202e}\x1b[8m; rm x\r\n\u{200b}"})));
+    assert_eq!(body, "ls <U+202E><U+001B>[8m; rm x<U+000D>\n<U+200B>");
+}
