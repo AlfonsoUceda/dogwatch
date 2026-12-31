@@ -75,6 +75,7 @@ impl Screen {
         index.refresh().unwrap();
         let mut app = App::new("/no/such/claude".into(), index, "/home/me".into(), "/home/me".into());
         app.now = now();
+        app.prompts = Some(dir.path().join("data/prompts.txt"));
         app.indexing = false;
         let listed = if agents { sample_agents() } else { "[]".into() };
         app.set_agents(crate::agents::parse(listed.as_bytes())).unwrap();
@@ -173,7 +174,7 @@ fn live_screen_matches_the_design() {
                                  │
                                  │  ! Waiting for permission
                                  │  Press enter to open it and answer.
-                                 │  Detach to come back here.
+                                 │  Then ctrl+z brings you back here.
 ─────────────────────────────────┴──────────────────────────────────────────────
  enter open   d diff   x stop   n new   / search   a ask   u usage   ? help
 "#
@@ -328,6 +329,87 @@ fn new_agent_prompt_is_passed_as_text() {
 }
 
 #[test]
+fn starts_an_agent_from_a_saved_prompt() {
+    let mut s = Screen::new(80, 24, true, true);
+    let ctrl = |s: &mut Screen, c| s.press_with(KeyCode::Char(c), KeyModifiers::CONTROL);
+    s.press(KeyCode::Char('n'));
+    assert!(s.text().contains("ctrl+s keeps a prompt"));
+    for prompt in ["Fix the failing tests", "Update the dependencies"] {
+        ctrl(&mut s, 'u');
+        s.write(prompt);
+        assert!(s.text().contains("ctrl+s save"));
+        ctrl(&mut s, 's');
+    }
+    s.press(KeyCode::Esc);
+
+    // Going through the saved prompts keeps what was typed.
+    s.press(KeyCode::Char('n'));
+    s.write("Half a thought");
+    s.press(KeyCode::Down);
+    s.press(KeyCode::Down);
+    s.press(KeyCode::Down);
+    assert!(s.text().contains("▌ Update the dependencies"), "{}", s.text());
+    s.press(KeyCode::Up);
+    assert!(s.text().contains("▌ Fix the failing tests"), "{}", s.text());
+    s.press(KeyCode::Up);
+    assert!(s.text().contains(" Half a thought█"), "{}", s.text());
+
+    // A saved prompt can be completed before it starts, which does not change the saved one.
+    s.press(KeyCode::Down);
+    s.write(" in billing");
+    assert!(!s.text().contains("▌ Fix"), "{}", s.text());
+    let Action::Run { command, .. } = s.press(KeyCode::Enter) else { panic!("did not start") };
+    assert_eq!(command.get_args().last().unwrap(), "Fix the failing tests in billing");
+
+    // What is forgotten stays in the field, so it can be saved again.
+    let file = s._dir.path().join("data/prompts.txt");
+    s.press(KeyCode::Char('n'));
+    s.press(KeyCode::Down);
+    ctrl(&mut s, 'd');
+    assert_eq!(fs::read_to_string(&file).unwrap(), "Update the dependencies\n");
+    assert!(s.text().contains("Forgotten"));
+    ctrl(&mut s, 's');
+    assert_eq!(fs::read_to_string(&file).unwrap(), "Update the dependencies\nFix the failing tests\n");
+}
+
+#[test]
+fn saved_prompts_survive_other_editors() {
+    let mut s = Screen::new(80, 24, true, true);
+    let file = s._dir.path().join("data/prompts.txt");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    s.press(KeyCode::Char('n'));
+    // Written by hand while the dialog was open, without a line break at the end.
+    fs::write(&file, "One\n\n  Two").unwrap();
+    s.write("Three");
+    s.press_with(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "One\nTwo\nThree\n");
+
+    // A file that cannot be read is never replaced.
+    fs::write(&file, b"\xff\xfe").unwrap();
+    s.write("!");
+    s.press_with(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(s.text().contains("could not read"), "{}", s.text());
+    assert_eq!(fs::read(&file).unwrap(), b"\xff\xfe");
+}
+
+#[test]
+fn many_saved_prompts_fit_a_small_window() {
+    for (w, h) in [(30, 8), (64, 12), (80, 24)] {
+        let mut s = Screen::new(w, h, true, true);
+        let file = s._dir.path().join("data/prompts.txt");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let prompts: String = (1..=40).map(|n| format!("{n} {}\n", "long prompt ".repeat(30))).collect();
+        fs::write(&file, prompts).unwrap();
+        s.press(KeyCode::Char('n'));
+        for _ in 0..40 {
+            s.press(KeyCode::Down);
+        }
+        let text = s.text();
+        assert!(h < 12 || text.contains("▌ 40 long"), "{text}");
+    }
+}
+
+#[test]
 fn selection_follows_a_conversation_between_groups() {
     let mut s = Screen::new(80, 24, true, true);
     let mut agents = s.app.agents.clone();
@@ -335,6 +417,52 @@ fn selection_follows_a_conversation_between_groups() {
     s.app.set_agents(Ok(agents)).unwrap();
     let item = s.app.current().unwrap();
     assert_eq!((item.key.as_str(), item.group), ("refund", Group::History));
+}
+
+#[test]
+fn starts_at_the_top_until_a_key_is_pressed() {
+    let s = Screen::new(80, 24, true, true);
+    let agents = s.app.agents.clone();
+    let Screen { _dir, app, .. } = s;
+    let start = |index| {
+        let mut app = App::new("/no/such/claude".into(), index, "/home/me".into(), "/home/me".into());
+        // As when it opens: the history is there at once, and the agents come later.
+        app.reload().unwrap();
+        app
+    };
+    let mut app = start(app.index);
+    app.set_agents(Ok(agents.clone())).unwrap();
+    assert_eq!((app.selected, app.current().unwrap().group), (0, Group::NeedsYou));
+
+    let mut app = start(app.index);
+    app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 10, 0).unwrap();
+    let chosen = app.current().unwrap().key.clone();
+    app.set_agents(Ok(agents)).unwrap();
+    assert_eq!(app.current().unwrap().key, chosen);
+}
+
+#[test]
+fn pasted_lines_stay_apart() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.press(KeyCode::Char('/'));
+    for pasted in ["currency\rtotals\r", "currency\r\ntotals\r\n", "currency\ntotals"] {
+        s.press_with(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        s.app.paste(pasted).unwrap();
+        assert_eq!(s.app.query(), "currency totals");
+    }
+}
+
+#[test]
+fn a_worktree_counts_as_its_project() {
+    let mut s = Screen::new(80, 24, true, true);
+    let mut agents = s.app.agents.clone();
+    agents[0].cwd = "/home/me/code/checkout-api/.claude/worktrees/brave-fox".into();
+    s.app.set_agents(Ok(agents)).unwrap();
+    s.press(KeyCode::Home);
+    assert!(s.text().contains("permission · checkout-api"), "{}", s.text());
+    s.press(KeyCode::Char('n'));
+    s.press(KeyCode::Tab);
+    assert!(s.text().contains("in ~/code/checkout-api\n"), "{}", s.text());
 }
 
 #[test]

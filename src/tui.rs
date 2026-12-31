@@ -6,6 +6,7 @@ use crate::ask::{self, Running, Step};
 use crate::changes::{self, Changes, Target};
 use crate::index::Index;
 use crate::notify::{self, Channel, Route, Watch};
+use crate::prompts;
 use crate::reply::Answer;
 use crate::ui::{self, View};
 use anyhow::{Context, Result, bail};
@@ -53,6 +54,7 @@ pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Ind
     let index = open_index()?;
     let writer = open_index()?;
     let mut app = App::new(claude.clone(), index, home, here.to_string_lossy().into_owned());
+    app.prompts = prompts::default_path();
     app.reload()?;
 
     // While Claude Code has the terminal, ctrl+c there must not end dogwatch. A handler

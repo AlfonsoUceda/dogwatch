@@ -1,10 +1,10 @@
 //! Draws the split view: agents and history on the left, the conversation on the right.
 
 use crate::agents::Phase;
-use crate::app::{App, Dialog, Group, Item};
+use crate::app::{App, Dialog, Group, Item, chosen};
 use crate::index::terms;
 use crate::theme::theme;
-use crate::transcript::Role;
+use crate::transcript::{Role, without_worktree};
 use crate::usage_ui;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -181,10 +181,22 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let keys = match (&app.dialog, &app.search) {
-        (Dialog::NewAgent { dirs, .. }, _) if dirs.len() > 1 => {
-            hints(&[("enter", "start"), ("tab", "other directory"), ("esc", "cancel")])
+        (Dialog::NewAgent { prompt, dirs, saved, .. }, _) => {
+            let mut keys = vec![("enter", "start")];
+            if !saved.is_empty() {
+                keys.push(("↑↓", "saved"));
+            }
+            if chosen(saved, prompt).is_some() {
+                keys.push(("ctrl+d", "forget"));
+            } else if !prompt.trim().is_empty() {
+                keys.push(("ctrl+s", "save"));
+            }
+            if dirs.len() > 1 {
+                keys.push(("tab", "other directory"));
+            }
+            keys.push(("esc", "cancel"));
+            hints(&keys)
         }
-        (Dialog::NewAgent { .. }, _) => hints(&[("enter", "start"), ("esc", "cancel")]),
         (Dialog::Reply(reply), _) => reply::keys(reply),
         (Dialog::Help, _) => hints(&[("any key", "close")]),
         _ if app.asking && app.ask.running() => hints(&[("esc", "stop looking")]),
@@ -380,10 +392,10 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
                 1 => "1 hit".into(),
                 n => format!("{n} hits"),
             };
-            Some((folder(&item.cwd), hits))
+            Some((folder(without_worktree(&item.cwd)), hits))
         } else if item.group == Group::NeedsYou {
             let reason = waiting(item).0;
-            let place = item.project.is_none().then(|| format!(" · {}", folder(&item.cwd)));
+            let place = item.project.is_none().then(|| format!(" · {}", folder(without_worktree(&item.cwd))));
             Some((reason + &place.unwrap_or_default(), String::new()))
         } else {
             None
@@ -450,9 +462,9 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     match &mut app.dialog {
         Dialog::Help => return help(frame, area),
         Dialog::Reply(reply) => return reply::draw(frame, reply, area),
-        Dialog::NewAgent { prompt, dirs, dir } => {
-            let (prompt, dir) = (prompt.clone(), dirs[*dir].clone());
-            return new_agent(frame, &prompt, &app.short_path(&dir), area);
+        Dialog::NewAgent { prompt, dirs, dir, saved, .. } => {
+            let (prompt, dir, saved) = (prompt.clone(), dirs[*dir].clone(), saved.clone());
+            return new_agent(frame, &prompt, &app.short_path(&dir), &saved, area);
         }
         _ => {}
     }
@@ -571,7 +583,7 @@ fn conversation(app: &App, item: &Item, width: usize) -> (Vec<Line<'static>>, Op
         } else if item.agent.as_ref().is_some_and(crate::reply::can_answer) {
             ["Press r to answer it here,", "or enter to open it."]
         } else {
-            ["Press enter to open it and answer.", "Detach to come back here."]
+            ["Press enter to open it and answer.", "Then ctrl+z brings you back here."]
         };
         let boxed = Style::new().bg(t.waiting).fg(t.waiting_text);
         let row = |text: String, style: Style| {
@@ -677,7 +689,7 @@ fn fit_text(text: &str, width: usize) -> String {
     fit(vec![Span::raw(text.to_string())], width).iter().map(|s| s.content.as_ref()).collect()
 }
 
-fn new_agent(frame: &mut Frame, prompt: &str, dir: &str, area: Rect) {
+fn new_agent(frame: &mut Frame, prompt: &str, dir: &str, saved: &[String], area: Rect) {
     let width = area.width as usize;
     let mut lines = vec![
         Line::styled("New agent", bold(plain())),
@@ -688,13 +700,34 @@ fn new_agent(frame: &mut Frame, prompt: &str, dir: &str, area: Rect) {
     // The block at the end is the cursor.
     let text = format!("{prompt}█");
     let wrapped = textwrap::wrap(&text, width.saturating_sub(2).max(10));
-    let room = (area.height as usize).saturating_sub(6).max(1);
-    for line in wrapped.iter().skip(wrapped.len().saturating_sub(room)) {
+    let height = area.height as usize;
+    // Saved prompts keep some rows for themselves, below a field that is large enough for
+    // most of them, so that the list stays in place while going through it.
+    let (least, list) = if saved.is_empty() { (1, 0) } else { (3, saved.len().min(4) + 2) };
+    let room = height.saturating_sub(6 + list).max(1);
+    let typed = wrapped.iter().skip(wrapped.len().saturating_sub(room)).map(|l| l.as_ref());
+    let blank = least.min(room).saturating_sub(wrapped.len());
+    for line in typed.chain(std::iter::repeat_n("", blank)) {
         let pad = width.saturating_sub(line.width() + 1);
         lines.push(Line::styled(format!(" {line}{}", " ".repeat(pad)), field.patch(plain())));
     }
     lines.push(Line::default());
-    lines.push(Line::styled("It will run in the background.", dim()));
+    if saved.is_empty() {
+        lines.push(Line::styled("It will run in the background.", dim()));
+        lines.push(Line::styled("ctrl+s keeps a prompt to use it again.", dim()));
+    } else {
+        lines.push(Line::styled("SAVED PROMPTS", bold(dim())));
+        let chosen = chosen(saved, prompt);
+        let rows = height.saturating_sub(lines.len()).max(1);
+        let above = chosen.map_or(0, |i| (i + 1).saturating_sub(rows));
+        for (i, text) in saved.iter().enumerate().skip(above).take(rows) {
+            let (bar, style) = if chosen == Some(i) { ("▌ ", bold(plain())) } else { ("  ", plain()) };
+            let bar = Span::styled(bar, Style::new().fg(theme().working));
+            let line = ends(vec![bar, Span::styled(text.clone(), style)], vec![], width);
+            let line = if chosen == Some(i) { line.style(Style::new().bg(theme().selected)) } else { line };
+            lines.push(line);
+        }
+    }
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -702,13 +735,14 @@ fn help(frame: &mut Frame, area: Rect) {
     let rows = [
         ("↑ ↓  j k", "move, or scroll the conversation"),
         ("enter", "open the agent, or resume"),
+        ("ctrl+z", "in an agent: back to dogwatch"),
         ("p", "group agents by project or state"),
         ("d", "show what an agent changed"),
         ("←→", "next, previous file of a diff"),
         ("r", "answer an agent that needs you"),
         ("l", "show an agent's logs"),
         ("x", "stop an agent, asks first"),
-        ("n", "start a new agent"),
+        ("n", "new agent, or a saved prompt"),
         ("/", "search every conversation"),
         ("a", "ask about your past sessions"),
         ("u", "tokens by session and project"),
@@ -721,7 +755,6 @@ fn help(frame: &mut Frame, area: Rect) {
     lines.extend(rows.map(|(key, what)| {
         Line::from(vec![Span::styled(format!("{key:<11}"), bold(plain())), Span::styled(what, dim())])
     }));
-    lines.push(Line::default());
     let marks =
         ["! needs you   ● working   ○ idle", "◇ open in another terminal", "✓ done   ✕ failed   - stopped"];
     lines.extend(marks.map(|m| Line::styled(m, dim())));

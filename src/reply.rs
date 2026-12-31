@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -385,11 +385,9 @@ impl Answer {
             agents::stop(claude, id)?;
         }
         // Any option here would start a copy too. The agent keeps those it was started with.
-        let out = Command::new(claude)
-            .args(["--resume", &self.session, "--bg", "--", &self.typed])
-            .current_dir(&agent.cwd)
-            .stdin(Stdio::null())
-            .output()?;
+        let mut resume = Command::new(claude);
+        resume.args(["--resume", &self.session, "--bg", "--", &self.typed]).current_dir(&agent.cwd);
+        let out = agents::run(&mut resume, Duration::from_secs(30))?;
         if !out.status.success() {
             bail!("{}", agents::first_line(&out.stderr));
         }
