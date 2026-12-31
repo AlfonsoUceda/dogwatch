@@ -12,7 +12,8 @@ past session, searchable across all your projects.
   the matches, and resume the one you were looking for.
 
 dogwatch is an early version. So far its agent commands have only been tested with a
-stand-in for Claude Code.
+stand-in for Claude Code, so please
+[open an issue](https://github.com/AlfonsoUceda/dogwatch/issues) if something is off.
 
 ## Install
 
