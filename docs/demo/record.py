@@ -31,7 +31,7 @@ COLS, ROWS = 80, 24
 MINUTE, HOUR, DAY = 60, 3600, 86400
 BACKGROUND, TEXT = "10161f", "d5dde8"
 BAR, KEY = "1a2434", "ffc45c"
-UP, DOWN, ESC, NEXT_MATCH = "\x1b[A", "\x1b[B", "\x1b", "\x0e"
+UP, DOWN, ESC, NEXT_MATCH, SAVE = "\x1b[A", "\x1b[B", "\x1b", "\x0e", "\x13"
 
 # (name, project, started, fields of `claude agents --json`, conversation)
 AGENTS = [
@@ -230,7 +230,14 @@ class World:
 
         self.update_agent("fix-refund-rounding")
         claude = root / "claude"
-        claude.write_text(f'#!/bin/sh\n[ "$1" = agents ] && cat "{root}/agents.json"\n')
+        self.next = root / "next"
+        self.next.mkdir()
+        claude.write_text(f'''#!/bin/sh
+case "$1" in
+agents) cat "{root}/agents.json" ;;
+--bg) mv "{self.next}"/*.jsonl "{self.projects}" && mv "{self.next}/agents.json" "{root}" ;;
+esac
+''')
         claude.chmod(0o755)
         self.env = {
             "PATH": os.environ["PATH"], "HOME": str(self.home), "XDG_CACHE_HOME": str(root / "cache"),
@@ -249,6 +256,17 @@ class World:
         delegated = [line for subagent, line in used if subagent]
         (subagents / "agent-1.jsonl").write_text("".join(json.dumps(l) + "\n" for l in delegated))
         return str(cwd)
+
+    def prepare_agent(self, name, project, *messages):
+        """The agent that appears when dogwatch starts one."""
+        session = f"agent-{len(self.agents)}"
+        cwd = str(self.home / "code" / project)
+        self.agents[name] = {"sessionId": session, "id": f"bg{len(self.agents)}", "name": name, "cwd": cwd,
+                             "kind": "background", "startedAt": int(time.time() * 1000), "state": "working",
+                             "status": "busy", "pid": 1}
+        self.say(session, messages, cwd, "main", time.time())
+        (self.projects / f"{session}.jsonl").rename(self.next / f"{session}.jsonl")
+        (self.next / "agents.json").write_text(json.dumps(list(self.agents.values())))
 
     def append(self, session, lines):
         with open(self.projects / f"{session}.jsonl", "a") as file:
@@ -288,6 +306,8 @@ class Terminal:
         self.process = subprocess.Popen([binary], stdin=child, stdout=child, stderr=child, env=env,
                                         cwd=env["HOME"], start_new_session=True)
         os.close(child)
+        # dogwatch asks where the cursor is when it takes the terminal back.
+        self.screen.write_process_input = lambda answer: os.write(self.fd, answer.encode())
 
     def wait(self, seconds):
         end = time.time() + seconds
@@ -475,6 +495,43 @@ def projects(clip):
     clip.press("p", 1.5, "back to grouping by state")
 
 
+def prompts(clip):
+    world = clip.world
+    task = "Fix the failing tests"
+    # Two prompts are there from before.
+    clip.terminal.press("n")
+    for text in ("Update the dependencies", "Review this branch for bugs"):
+        for letter in "\x15" + text + SAVE:
+            clip.terminal.press(letter, 0.02)
+    clip.terminal.press(ESC, 0.6)
+
+    clip.hold(1)
+    clip.press("n", 1.5, "start a new agent")
+    clip.note = "type a task that you repeat"
+    clip.type(task)
+    clip.hold(0.6)
+    clip.press(SAVE, 2, "save it for next time")
+    world.prepare_agent("fix-failing-tests", "checkout-api", ("user", task), ("Bash", "cargo test"))
+    clip.press("\t", 1.2, "pick the project")
+    clip.press("\r", 1.2, "start it", 1)
+    clip.happen(1.5, "the agent is working")
+
+    for _ in range(3):
+        clip.press(DOWN, 0.5, "later, in another project")
+    clip.press("n", 1, "start a new agent")
+    clip.press(DOWN, 0.8, "go through your saved prompts")
+    clip.press(DOWN, 0.8)
+    clip.press(DOWN, 1.2)
+    clip.note = "add details if you like"
+    clip.type(" in search")
+    clip.hold(0.6)
+    clip.press("\t", 1.2, "pick the project")
+    world.prepare_agent("fix-search-tests", "storefront", ("user", task + " in search"),
+                        ("Bash", "npm test -- search"))
+    clip.press("\r", 1.2, "start it", 1)
+    clip.happen(2.5, "both agents are working")
+
+
 def search(clip):
     clip.press("/", 0.5, "search every past session")
     clip.type("session cookie")
@@ -502,7 +559,7 @@ def usage(clip):
 
 
 NAMES = {UP: "↑", DOWN: "↓", ESC: "esc", NEXT_MATCH: "ctrl+n", "\t": "tab", "\r": "enter",
-         "\x15": "ctrl+u"}
+         "\x15": "ctrl+u", SAVE: "ctrl+s"}
 
 
 def film(name, scene, binary, painter, out):
@@ -524,7 +581,8 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--fonts", type=Path, default=Path("/usr/share/fonts/truetype/jetbrains-mono"))
     args = parser.parse_args()
-    scenes = {"demo": tour, "diff": diff, "projects": projects, "search": search, "usage": usage}
+    scenes = {"demo": tour, "diff": diff, "projects": projects, "prompts": prompts,
+              "search": search, "usage": usage}
     with ProcessPoolExecutor() as pool:
         films = [pool.submit(film, name, scene, args.binary.resolve(), Painter(args.fonts, 22), args.out)
                  for name, scene in scenes.items()]
