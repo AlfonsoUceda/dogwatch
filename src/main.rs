@@ -1,7 +1,11 @@
 mod agents;
+mod app;
 mod index;
 mod open;
+mod theme;
 mod transcript;
+mod tui;
+mod ui;
 
 use agents::Agent;
 use anyhow::{Context, Result, bail};
@@ -13,13 +17,15 @@ use std::process::{Command, ExitCode};
 
 /// Watch over your Claude Code agents, live and past
 #[derive(Parser)]
-#[command(version, arg_required_else_help = true)]
+///
+/// Without a command, opens the full-screen interface.
+#[command(version)]
 struct Cli {
     /// Claude Code executable to use
     #[arg(long, env = "DOGWATCH_CLAUDE", default_value = "claude", global = true)]
     claude: PathBuf,
     #[command(subcommand)]
-    command: Cmd,
+    command: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -57,8 +63,9 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    let Some(command) = cli.command else { return tui::run(cli.claude, open_index) };
     let mut out = io::stdout().lock();
-    match cli.command {
+    match command {
         Cmd::Agents => {
             let agents = agents::list(&cli.claude)?;
             if agents.is_empty() {
@@ -94,8 +101,8 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Show { session, query } => {
             let index = history()?;
             let s = index.by_id(&session)?.with_context(|| format!("no session {session}"))?;
-            let (messages, hit) = index.messages(s.row, &query.join(" "))?;
-            for m in &messages[hit.unwrap_or(0)..] {
+            let hit = index.matches(s.row, &query.join(" "))?.first().copied();
+            for m in index.messages(s.row, hit)?.iter().filter(|m| Some(m.id) >= hit) {
                 writeln!(out, "[{}] {}\n", m.role.as_str(), m.text)?;
             }
         }
@@ -121,14 +128,18 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn history() -> Result<Index> {
+    let mut index = open_index()?;
+    index.refresh()?;
+    Ok(index)
+}
+
+fn open_index() -> Result<Index> {
     let config = match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => dirs::home_dir().context("no home directory")?.join(".claude"),
     };
     let projects = config.join("projects");
-    let mut index = Index::open(&index::default_path(&projects)?, &projects)?;
-    index.refresh()?;
-    Ok(index)
+    Index::open(&index::default_path(&projects)?, &projects)
 }
 
 /// Replaces this process, so that Claude Code gets the terminal and its signals directly.

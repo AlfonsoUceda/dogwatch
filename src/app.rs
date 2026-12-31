@@ -1,0 +1,526 @@
+//! What the screen shows and how keys change it. Nothing here touches the terminal.
+
+use crate::agents::{self, Agent, Phase};
+use crate::index::{Index, Message, Session};
+use crate::open;
+use anyhow::Result;
+use chrono::{DateTime, Local, TimeZone};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Command;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Group {
+    NeedsYou,
+    Working,
+    Idle,
+    Elsewhere,
+    Finished,
+    History,
+}
+
+/// One entry of the left pane.
+#[derive(Debug, Clone)]
+pub struct Item {
+    /// Same for an agent and for its session in the history, so that the selection
+    /// stays on a conversation while it moves between groups.
+    pub key: String,
+    pub group: Group,
+    pub name: String,
+    pub cwd: String,
+    pub time: String,
+    pub hits: usize,
+    pub agent: Option<Agent>,
+    pub session: Option<Session>,
+}
+
+pub struct Search {
+    pub query: String,
+    /// Only sessions of this directory.
+    pub project: Option<String>,
+}
+
+pub enum Dialog {
+    None,
+    Help,
+    /// Holds the agent itself: the list can move while the question is open.
+    Stop {
+        id: String,
+        name: String,
+    },
+    NewAgent {
+        prompt: String,
+        dirs: Vec<String>,
+        dir: usize,
+    },
+}
+
+#[derive(Default)]
+pub struct Preview {
+    pub messages: Vec<Message>,
+    pub matches: Vec<i64>,
+    /// Position in `matches` of the one being looked at.
+    pub current: usize,
+}
+
+/// Work for the event loop, which owns the terminal.
+pub enum Action {
+    None,
+    Quit,
+    Stop(String),
+    Run { command: Command, pause: Pause },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pause {
+    Always,
+    OnFailure,
+}
+
+pub struct App {
+    pub claude: PathBuf,
+    pub index: Index,
+    pub now: DateTime<Local>,
+    pub home: String,
+    pub launch_dir: String,
+
+    pub agents: Vec<Agent>,
+    pub agents_error: Option<String>,
+    pub indexing: bool,
+    pub items: Vec<Item>,
+    pub past: usize,
+    pub selected: usize,
+    pub search: Option<Search>,
+    pub dialog: Dialog,
+    pub reading: bool,
+    pub notice: Option<String>,
+
+    pub preview: Preview,
+    /// Changes whenever the preview does, so the view knows when to lay it out again.
+    pub preview_version: u64,
+    /// First visible line; `None` follows the end of the conversation.
+    pub scroll: Option<usize>,
+    /// Set to make the view scroll to the current match.
+    pub jump: bool,
+}
+
+impl App {
+    pub fn new(claude: PathBuf, index: Index, home: String, launch_dir: String) -> App {
+        App {
+            claude,
+            index,
+            now: Local::now(),
+            home,
+            launch_dir,
+            agents: Vec::new(),
+            agents_error: None,
+            indexing: true,
+            items: Vec::new(),
+            past: 0,
+            selected: 0,
+            search: None,
+            dialog: Dialog::None,
+            reading: false,
+            notice: None,
+            preview: Preview::default(),
+            preview_version: 0,
+            scroll: None,
+            jump: false,
+        }
+    }
+
+    pub fn current(&self) -> Option<&Item> {
+        self.items.get(self.selected)
+    }
+
+    pub fn query(&self) -> &str {
+        self.search.as_ref().map_or("", |s| &s.query)
+    }
+
+    pub fn count(&self, phase: Phase) -> usize {
+        self.agents.iter().filter(|a| a.phase() == phase).count()
+    }
+
+    pub fn set_agents(&mut self, listed: Result<Vec<Agent>>) -> Result<()> {
+        match listed {
+            Ok(agents) => {
+                self.agents = agents;
+                self.agents_error = None;
+            }
+            // Keep the last known agents, and say that they may be out of date.
+            Err(e) => self.agents_error = Some(format!("{e:#}")),
+        }
+        self.reload()
+    }
+
+    /// Rebuilds the list from the agents and the index, keeping the selection.
+    pub fn reload(&mut self) -> Result<()> {
+        let key = self.current().map(|i| i.key.clone());
+        let query = self.query().to_string();
+        let sessions = self.index.search(&query)?;
+        let mut by_id: HashMap<&str, &Agent> = HashMap::new();
+        for a in self.agents.iter().rev() {
+            if let Some(id) = &a.session_id {
+                by_id.insert(id, a);
+            }
+        }
+
+        let mut items = Vec::new();
+        if let Some(search) = &self.search {
+            let hits = self.index.hits(&query)?;
+            for s in sessions {
+                if search.project.as_ref().is_some_and(|p| *p != s.cwd) {
+                    continue;
+                }
+                let agent = by_id.get(s.id.as_str()).map(|a| (*a).clone());
+                let live = agent.as_ref().is_some_and(Agent::is_running);
+                items.push(Item {
+                    key: s.id.clone(),
+                    group: agent.as_ref().map_or(Group::History, group),
+                    name: agent.as_ref().and_then(|a| a.name.clone()).unwrap_or_else(|| s.title.clone()),
+                    cwd: s.cwd.clone(),
+                    time: if live { "now".into() } else { self.date(s.updated_at) },
+                    hits: hits.get(&s.row).copied().unwrap_or(0),
+                    agent,
+                    session: Some(s),
+                });
+            }
+        } else {
+            let mut seen: HashMap<String, Session> = HashMap::new();
+            let mut past = Vec::new();
+            for s in sessions {
+                if by_id.contains_key(s.id.as_str()) {
+                    seen.entry(s.id.clone()).or_insert(s);
+                } else {
+                    past.push(s);
+                }
+            }
+            self.past = past.len();
+            for a in &self.agents {
+                let session = a.session_id.as_ref().and_then(|id| seen.get(id)).cloned();
+                let title = session.as_ref().map(|s| s.title.clone()).filter(|t| !t.is_empty());
+                items.push(Item {
+                    key: a.key(),
+                    group: group(a),
+                    name: a.name.clone().or(title).unwrap_or_else(|| "(unnamed)".into()),
+                    cwd: a.cwd.clone(),
+                    time: self.since(a.started_at),
+                    hits: 0,
+                    agent: Some(a.clone()),
+                    session,
+                });
+            }
+            items.sort_by_key(|i| i.group);
+            items.extend(past.into_iter().map(|s| Item {
+                key: s.id.clone(),
+                group: Group::History,
+                name: s.title.clone(),
+                cwd: s.cwd.clone(),
+                time: self.date(s.updated_at),
+                hits: 0,
+                agent: None,
+                session: Some(s),
+            }));
+        }
+        self.items = items;
+        let same = key.as_ref().and_then(|k| self.items.iter().position(|i| i.key == *k));
+        self.selected = same.unwrap_or(self.selected.min(self.items.len().saturating_sub(1)));
+        self.load_preview(same.is_some())
+    }
+
+    fn load_preview(&mut self, same: bool) -> Result<()> {
+        let row = self.current().and_then(|i| i.session.as_ref()).map(|s| s.row);
+        let matches = match row {
+            Some(row) => self.index.matches(row, self.query())?,
+            None => Vec::new(),
+        };
+        if !same {
+            self.scroll = None;
+        }
+        // Stay on the match being looked at while the conversation grows.
+        let current =
+            if same && matches.starts_with(&self.preview.matches) && !self.preview.matches.is_empty() {
+                self.preview.current
+            } else {
+                self.jump = !matches.is_empty();
+                0
+            };
+        let messages = match row {
+            Some(row) => self.index.messages(row, matches.get(current).copied())?,
+            None => Vec::new(),
+        };
+        self.preview = Preview { messages, matches, current };
+        self.preview_version += 1;
+        Ok(())
+    }
+
+    fn select(&mut self, to: usize) -> Result<()> {
+        let to = to.min(self.items.len().saturating_sub(1));
+        if to != self.selected {
+            self.selected = to;
+            self.preview = Preview::default();
+            self.load_preview(false)?;
+        }
+        Ok(())
+    }
+
+    /// Starts from the top of the results after the query or its scope changed.
+    fn search_again(&mut self) -> Result<()> {
+        self.items.clear();
+        self.selected = 0;
+        self.reload()
+    }
+
+    fn next_match(&mut self, step: isize) -> Result<()> {
+        let n = self.preview.matches.len() as isize;
+        if n > 0 {
+            self.preview.current = (self.preview.current as isize + step).rem_euclid(n) as usize;
+            self.jump = true;
+            if let Some(row) = self.current().and_then(|i| i.session.as_ref()).map(|s| s.row) {
+                let at = self.preview.matches[self.preview.current];
+                self.preview.messages = self.index.messages(row, Some(at))?;
+                self.preview_version += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Pasted text never counts as keys, so a newline in it cannot start or open anything.
+    pub fn paste(&mut self, text: &str) -> Result<()> {
+        let text = crate::transcript::clean(text).replace('\n', " ");
+        if let Dialog::NewAgent { prompt, .. } = &mut self.dialog {
+            prompt.push_str(&text);
+        } else if let (Dialog::None, Some(search)) = (&self.dialog, &mut self.search) {
+            search.query.push_str(&text);
+            self.search_again()?;
+        }
+        Ok(())
+    }
+
+    /// `page` is how many lines of conversation fit on the screen, `top` the first one shown.
+    pub fn key(&mut self, key: KeyEvent, page: usize, top: usize) -> Result<Action> {
+        self.notice = None;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('c') {
+            return Ok(Action::Quit);
+        }
+        if !matches!(self.dialog, Dialog::None) {
+            return Ok(self.dialog_key(key.code, ctrl));
+        }
+
+        // The same everywhere.
+        match key.code {
+            KeyCode::PageUp => return Ok(self.scroll_to(top.saturating_sub(page.max(2) - 1))),
+            KeyCode::PageDown => return Ok(self.scroll_to(top + page.max(2) - 1)),
+            KeyCode::Enter => return Ok(self.open()),
+            _ => {}
+        }
+        if self.search.is_some() {
+            return self.search_key(key.code, ctrl);
+        }
+        if ctrl {
+            return Ok(Action::None);
+        }
+
+        match key.code {
+            KeyCode::Char('q') => return Ok(Action::Quit),
+            KeyCode::Char('?') => self.dialog = Dialog::Help,
+            KeyCode::Char('/') => {
+                self.search = Some(Search { query: String::new(), project: None });
+                self.reading = false;
+                self.search_again()?;
+            }
+            KeyCode::Tab => self.reading = !self.reading,
+            KeyCode::Esc => self.reading = false,
+            KeyCode::Up | KeyCode::Char('k') if self.reading => {
+                return Ok(self.scroll_to(top.saturating_sub(1)));
+            }
+            KeyCode::Down | KeyCode::Char('j') if self.reading => return Ok(self.scroll_to(top + 1)),
+            KeyCode::Home | KeyCode::Char('g') if self.reading => return Ok(self.scroll_to(0)),
+            KeyCode::End | KeyCode::Char('G') if self.reading => self.scroll = None,
+            KeyCode::Up | KeyCode::Char('k') => self.select(self.selected.saturating_sub(1))?,
+            KeyCode::Down | KeyCode::Char('j') => self.select(self.selected + 1)?,
+            KeyCode::Home | KeyCode::Char('g') => self.select(0)?,
+            KeyCode::End | KeyCode::Char('G') => self.select(usize::MAX)?,
+            KeyCode::Char('l') => return Ok(self.logs()),
+            KeyCode::Char('x') => self.ask_to_stop(),
+            KeyCode::Char('n') => {
+                let mut dirs = vec![self.launch_dir.clone()];
+                dirs.extend(self.current().map(|i| i.cwd.clone()).filter(|d| *d != self.launch_dir));
+                self.dialog = Dialog::NewAgent { prompt: String::new(), dirs, dir: 0 };
+            }
+            _ => {}
+        }
+        Ok(Action::None)
+    }
+
+    fn search_key(&mut self, code: KeyCode, ctrl: bool) -> Result<Action> {
+        let project = self.current().map(|i| i.cwd.clone());
+        let Some(search) = &mut self.search else { return Ok(Action::None) };
+        match code {
+            KeyCode::Esc => {
+                self.search = None;
+                self.scroll = None;
+                self.reload()?;
+                return Ok(Action::None);
+            }
+            KeyCode::Tab => search.project = if search.project.is_some() { None } else { project },
+            KeyCode::Char('n') if ctrl => return self.next_match(1).map(|()| Action::None),
+            KeyCode::Char('p') if ctrl => return self.next_match(-1).map(|()| Action::None),
+            KeyCode::Up => return self.select(self.selected.saturating_sub(1)).map(|()| Action::None),
+            KeyCode::Down => return self.select(self.selected + 1).map(|()| Action::None),
+            _ => {
+                if !edit(&mut search.query, code, ctrl) {
+                    return Ok(Action::None);
+                }
+            }
+        }
+        self.search_again()?;
+        Ok(Action::None)
+    }
+
+    fn dialog_key(&mut self, code: KeyCode, ctrl: bool) -> Action {
+        match &mut self.dialog {
+            Dialog::Stop { id, .. } => {
+                let id = id.clone();
+                self.dialog = Dialog::None;
+                if code == KeyCode::Char('y') {
+                    return Action::Stop(id);
+                }
+            }
+            Dialog::NewAgent { prompt, dirs, dir } => match code {
+                KeyCode::Esc => self.dialog = Dialog::None,
+                KeyCode::Tab => *dir = (*dir + 1) % dirs.len(),
+                KeyCode::Enter if !prompt.trim().is_empty() => {
+                    let mut command = Command::new(&self.claude);
+                    // After `--`, a prompt that starts with a dash is not read as an option.
+                    command.args(["--bg", "--", prompt.trim()]).current_dir(&dirs[*dir]);
+                    self.dialog = Dialog::None;
+                    return Action::Run { command, pause: Pause::OnFailure };
+                }
+                _ => {
+                    edit(prompt, code, ctrl);
+                }
+            },
+            Dialog::Help | Dialog::None => self.dialog = Dialog::None,
+        }
+        Action::None
+    }
+
+    fn scroll_to(&mut self, line: usize) -> Action {
+        self.scroll = Some(line);
+        Action::None
+    }
+
+    fn open(&mut self) -> Action {
+        let Some(item) = self.current().cloned() else { return Action::None };
+        // Ask again right before opening: the list on screen can be seconds old.
+        let command = agents::list(&self.claude).and_then(|agents| {
+            let live = agents.iter().find(|a| a.key() == item.key);
+            match (&item.session, live) {
+                (_, Some(agent)) => open::attach(&self.claude, agent),
+                (Some(session), None) => open::session(&self.claude, session, &agents),
+                (None, None) => anyhow::bail!("this agent is no longer there"),
+            }
+        });
+        match command {
+            Ok(command) => Action::Run { command, pause: Pause::OnFailure },
+            Err(e) => self.say(format!("Can't open it: {e:#}")),
+        }
+    }
+
+    fn logs(&mut self) -> Action {
+        match self.current().and_then(|i| i.agent.as_ref()).and_then(|a| a.id.clone()) {
+            Some(id) => {
+                let mut command = Command::new(&self.claude);
+                command.args(["logs", &id]);
+                Action::Run { command, pause: Pause::Always }
+            }
+            None => self.say("Only background agents have logs.".into()),
+        }
+    }
+
+    fn ask_to_stop(&mut self) {
+        let Some(item) = self.current() else { return };
+        match item.agent.as_ref().map(|a| (a.id.clone(), item.group)) {
+            Some((Some(_), Group::Finished)) | None => {
+                self.say("It is not running.".into());
+            }
+            Some((Some(id), _)) => self.dialog = Dialog::Stop { id, name: item.name.clone() },
+            Some((None, _)) => {
+                self.say("It is open in another terminal. Stop it there.".into());
+            }
+        }
+    }
+
+    fn say(&mut self, text: String) -> Action {
+        self.notice = Some(text);
+        Action::None
+    }
+
+    /// Time since an agent started, short enough for the list.
+    fn since(&self, at_ms: i64) -> String {
+        match (self.now.timestamp_millis() - at_ms).max(0) / 60_000 {
+            0 => "now".into(),
+            m @ 1..60 => format!("{m}m"),
+            m @ 60..1440 => format!("{}h", m / 60),
+            m => format!("{}d", m / 1440),
+        }
+    }
+
+    pub fn date(&self, at_ms: i64) -> String {
+        let Some(at) = Local.timestamp_millis_opt(at_ms).single() else { return String::new() };
+        let days = (self.now.date_naive() - at.date_naive()).num_days();
+        let format = match days {
+            ..=0 => return self.since(at_ms),
+            1..7 => "%a",
+            7..300 => "%b %-d",
+            _ => "%b %Y",
+        };
+        at.format(format).to_string()
+    }
+
+    pub fn started(&self, at_ms: i64) -> String {
+        let Some(at) = Local.timestamp_millis_opt(at_ms).single() else { return String::new() };
+        let today = at.date_naive() == self.now.date_naive();
+        at.format(if today { "%H:%M" } else { "%b %-d %H:%M" }).to_string()
+    }
+
+    pub fn short_path(&self, path: &str) -> String {
+        match path.strip_prefix(&self.home) {
+            Some(rest) if !self.home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+                format!("~{rest}")
+            }
+            _ => path.to_string(),
+        }
+    }
+}
+
+fn group(agent: &Agent) -> Group {
+    match agent.phase() {
+        Phase::NeedsInput => Group::NeedsYou,
+        Phase::Failed | Phase::Done | Phase::Stopped => Group::Finished,
+        _ if agent.id.is_none() => Group::Elsewhere,
+        Phase::Working => Group::Working,
+        Phase::Idle => Group::Idle,
+    }
+}
+
+/// Applies a key to a one-line text field. Returns whether the text changed.
+fn edit(text: &mut String, code: KeyCode, ctrl: bool) -> bool {
+    let before = text.len();
+    match code {
+        KeyCode::Backspace => {
+            text.pop();
+        }
+        KeyCode::Char('u') if ctrl => text.clear(),
+        KeyCode::Char('w') if ctrl => {
+            let kept = text.trim_end().rfind(' ').map_or(0, |i| i + 1);
+            text.truncate(kept);
+        }
+        KeyCode::Char(c) if !ctrl => text.push(c),
+        _ => {}
+    }
+    text.len() != before
+}

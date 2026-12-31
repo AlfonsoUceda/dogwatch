@@ -1,0 +1,71 @@
+//! Colours of the split view design.
+
+use ratatui::style::Color;
+use std::sync::OnceLock;
+
+pub struct Theme {
+    pub background: Color,
+    pub text: Color,
+    pub dim: Color,
+    pub rule: Color,
+    pub selected: Color,
+    pub selected_dim: Color,
+    pub attention: Color,
+    pub working: Color,
+    pub done: Color,
+    pub failed: Color,
+    pub waiting: Color,
+    pub waiting_text: Color,
+    pub field: Color,
+}
+
+pub fn theme() -> &'static Theme {
+    static THEME: OnceLock<Theme> = OnceLock::new();
+    THEME.get_or_init(|| {
+        let full = std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit");
+        let c = |rgb: u32| if full { Color::from_u32(rgb) } else { Color::Indexed(nearest(rgb)) };
+        Theme {
+            background: c(0x10161f),
+            text: c(0xd5dde8),
+            dim: c(0x8a99ad),
+            rule: c(0x33435a),
+            selected: c(0x22314a),
+            selected_dim: c(0xa9b8cc),
+            attention: c(0xffc45c),
+            working: c(0x6cb8ff),
+            done: c(0x7fd6a4),
+            failed: c(0xff8b7e),
+            waiting: c(0x3a2f16),
+            waiting_text: c(0xf3e3c0),
+            field: c(0x1a2434),
+        }
+    })
+}
+
+/// Closest colour of the 256-colour palette, for terminals such as older macOS Terminal
+/// versions that cannot show 24-bit colour.
+fn nearest(rgb: u32) -> u8 {
+    let want = [(rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255].map(|v| v as i32);
+    let distance = |have: [i32; 3]| (0..3).map(|i| (want[i] - have[i]).pow(2)).sum::<i32>();
+    let level = |n: i32| if n == 0 { 0 } else { 55 + 40 * n };
+    (16..=255u8)
+        .min_by_key(|&i| {
+            let n = i as i32 - 16;
+            distance(if n < 216 {
+                [level(n / 36), level(n / 6 % 6), level(n % 6)]
+            } else {
+                [8 + 10 * (n - 216); 3]
+            })
+        })
+        .unwrap_or(16)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn nearest_palette_colour() {
+        assert_eq!(super::nearest(0xffffff), 231);
+        assert_eq!(super::nearest(0xff0000), 196);
+        assert_eq!(super::nearest(0x080808), 232);
+    }
+}

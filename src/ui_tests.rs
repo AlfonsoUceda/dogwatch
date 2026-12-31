@@ -1,0 +1,259 @@
+//! Draws the chosen design's sample data at 80x24 and compares the text on screen.
+
+use super::*;
+use crate::agents::Agent;
+use crate::app::Action;
+use crate::index::Index;
+use chrono::{DateTime, Duration, Local, TimeZone};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::fs;
+
+struct Screen {
+    _dir: tempfile::TempDir,
+    app: App,
+    view: View,
+    terminal: Terminal<TestBackend>,
+}
+
+fn now() -> DateTime<Local> {
+    Local.with_ymd_and_hms(2026, 12, 31, 14, 32, 0).unwrap()
+}
+
+type Turn = (&'static str, &'static str);
+
+const REFUND: &[Turn] = &[
+    ("user", "Refunds are a cent off on split payments. Find out why and fix it."),
+    ("assistant", "Each line is rounded, then the sum is rounded again. I will round once, at the end."),
+    ("Edit", "src/refund.rs"),
+    ("Bash", "cargo test refund"),
+    ("assistant", "Tests pass. Pushing the branch."),
+    ("Bash", "git push origin fix/refund"),
+];
+const CURRENCY: &[Turn] = &[
+    ("user", "Fix currency totals"),
+    ("assistant", "The invoice. Our rounding happens before the discount is applied."),
+    ("Grep", "\"rounding\" src/"),
+    ("assistant", "I moved Rounding after the discount."),
+];
+
+impl Screen {
+    fn new(width: u16, height: u16, agents: bool, sessions: bool) -> Screen {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let folder = projects.join("p");
+        fs::create_dir_all(&folder).unwrap();
+        let write = |id: &str, cwd: &str, ago: Duration, turns: &[Turn]| {
+            let at = (now() - ago).to_rfc3339();
+            let lines: String = turns
+                .iter()
+                .map(|(who, text)| {
+                    let (kind, content) = match *who {
+                        "user" | "assistant" => (*who, serde_json::json!(text)),
+                        tool => (
+                            "assistant",
+                            serde_json::json!([{"type": "tool_use", "name": tool, "input": {"command": text}}]),
+                        ),
+                    };
+                    let line = serde_json::json!({"type": kind, "cwd": cwd, "gitBranch": "main",
+                        "timestamp": at, "message": {"content": content}});
+                    format!("{line}\n")
+                })
+                .collect();
+            fs::write(folder.join(format!("{id}.jsonl")), lines).unwrap();
+        };
+        if sessions {
+            write("refund", "/home/me/code/checkout-api", Duration::zero(), REFUND);
+            write("webhook", "/home/me/code/api", Duration::days(1), &[("user", "Add webhook retries")]);
+            write("billing", "/home/me/code/api", Duration::days(2), &[("user", "Split the billing module")]);
+            write("currency", "/home/me/code/checkout-api", Duration::days(9), CURRENCY);
+        }
+        let mut index = Index::open(&dir.path().join("i.db"), &projects).unwrap();
+        index.refresh().unwrap();
+        let mut app = App::new("/no/such/claude".into(), index, "/home/me".into(), "/home/me".into());
+        app.now = now();
+        app.indexing = false;
+        let listed = if agents { sample_agents() } else { "[]".into() };
+        app.set_agents(crate::agents::parse(listed.as_bytes())).unwrap();
+        let terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        Screen { _dir: dir, app, view: View::default(), terminal }
+    }
+
+    fn text(&mut self) -> String {
+        self.terminal.draw(|f| draw(f, &mut self.app, &mut self.view)).unwrap();
+        let buffer = self.terminal.backend().buffer();
+        let rows = buffer.content().chunks(buffer.area.width as usize);
+        rows.map(|r| r.iter().map(|c| c.symbol()).collect::<String>().trim_end().to_string() + "\n").collect()
+    }
+
+    fn press(&mut self, code: KeyCode) -> Action {
+        self.press_with(code, KeyModifiers::NONE)
+    }
+
+    fn press_with(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Action {
+        self.text();
+        self.app.key(KeyEvent::new(code, modifiers), self.view.page, self.view.top).unwrap()
+    }
+
+    fn write(&mut self, text: &str) {
+        for c in text.chars() {
+            self.press(KeyCode::Char(c));
+        }
+    }
+
+    fn highlighted(&self) -> Vec<String> {
+        let buffer = self.terminal.backend().buffer();
+        let mut out = vec![String::new()];
+        for cell in buffer.content() {
+            if cell.bg == theme().attention {
+                out.last_mut().unwrap().push_str(cell.symbol());
+            } else if !out.last().unwrap().is_empty() {
+                out.push(String::new());
+            }
+        }
+        out.pop();
+        out
+    }
+}
+
+fn sample_agents() -> String {
+    let at = |minutes: i64| (now() - Duration::minutes(minutes)).timestamp_millis();
+    serde_json::json!([
+        {"id": "a1", "sessionId": "refund", "name": "fix-refund-rounding", "kind": "background",
+         "cwd": "/home/me/code/checkout-api", "startedAt": at(12), "pid": 1, "state": "blocked",
+         "waitingFor": "permission prompt"},
+        {"id": "a2", "name": "upgrade-postgres-16", "kind": "background", "cwd": "/home/me/infra",
+         "startedAt": at(41), "pid": 2, "state": "blocked", "waitingFor": "input needed"},
+        {"id": "a3", "name": "search-index-rebuild", "kind": "background", "cwd": "/x", "startedAt": at(8),
+         "pid": 3, "state": "working"},
+        {"name": "docs-rewrite", "kind": "interactive", "cwd": "/x", "startedAt": at(60), "pid": 4,
+         "status": "busy", "sessionId": "docs"},
+        {"id": "a5", "name": "import-csv-orders", "kind": "background", "cwd": "/x", "startedAt": at(120),
+         "state": "failed"},
+        {"id": "a6", "name": "rename-env-vars", "kind": "background", "cwd": "/x", "startedAt": at(180),
+         "state": "done"},
+    ])
+    .to_string()
+}
+
+#[test]
+fn live_screen_matches_the_design() {
+    let mut s = Screen::new(80, 24, true, true);
+    let expected = r#"
+ dogwatch   2 need you   2 working                              3 past sessions
+─────────────────────────────────┬──────────────────────────────────────────────
+ NEEDS YOU                       │ fix-refund-rounding               background
+▌ ! fix-refund-rounding      12m │ ~/code/checkout-api · started 14:20
+▌   permission · checkout-api    │
+  ! upgrade-postgres-16      41m │ you    Refunds are a cent off on split
+    question · infra             │        payments. Find out why and fix it.
+ WORKING                         │
+  ● search-index-rebuild      8m │ claude Each line is rounded, then the sum is
+ OPEN IN ANOTHER TERMINAL        │        rounded again. I will round once, at
+  ◇ docs-rewrite              1h │        the end.
+ FINISHED                        │
+  ✕ import-csv-orders         2h │ tool   Edit  src/refund.rs
+  ✓ rename-env-vars           3h │ tool   Bash  cargo test refund
+ HISTORY                / search │
+    Add webhook retries      Wed │ claude Tests pass. Pushing the branch.
+    Split the billing module Tue │
+    Fix currency totals   Dec 22 │ tool   Bash  git push origin fix/refund
+                                 │
+                                 │  ! Waiting for permission
+                                 │  Press enter to open it and answer.
+                                 │  Detach to come back here.
+─────────────────────────────────┴──────────────────────────────────────────────
+ enter open   l logs   x stop   n new agent   / search   tab pane   ? help
+"#
+    .trim_start_matches('\n');
+    let text = s.text();
+    assert_eq!(text, expected, "\n{text}");
+}
+
+#[test]
+fn searches_highlights_and_steps_through_matches() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.press(KeyCode::Char('/'));
+    s.write("round");
+    s.press(KeyCode::Down);
+    let text = s.text();
+    assert!(text.contains("2 sessions") && text.contains("history · all projects"), "{text}");
+    assert!(text.contains("match 1 of 3") && text.contains("3 hits"), "{text}");
+    assert!(s.highlighted().iter().filter(|h| h.eq_ignore_ascii_case("round")).count() >= 4);
+    s.press_with(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    assert!(s.text().contains("match 3 of 3"));
+    s.press(KeyCode::Esc);
+    // The session found by searching stays selected in the full list.
+    assert_eq!(s.app.current().unwrap().key, "currency");
+    s.press(KeyCode::Char('/'));
+    s.write("zzz");
+    assert!(s.text().contains("Nothing found."));
+}
+
+#[test]
+fn stop_asks_first_and_keeps_its_target() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.press(KeyCode::Char('x'));
+    assert!(s.text().contains("Stop fix-refund-rounding?"));
+    assert!(matches!(s.press(KeyCode::Char('n')), Action::None));
+    s.press(KeyCode::Char('x'));
+    // The agent leaves the list while the question is open.
+    let agents: Vec<Agent> = s.app.agents.drain(1..).collect();
+    s.app.set_agents(Ok(agents)).unwrap();
+    assert!(matches!(s.press(KeyCode::Char('y')), Action::Stop(id) if id == "a1"));
+}
+
+#[test]
+fn new_agent_prompt_is_passed_as_text() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.press(KeyCode::Char('n'));
+    assert!(matches!(s.press(KeyCode::Enter), Action::None));
+    s.write("--help ");
+    s.app.paste("two\nlines").unwrap();
+    s.press(KeyCode::Tab);
+    assert!(s.text().contains("in ~/code/checkout-api"));
+    let Action::Run { command, .. } = s.press(KeyCode::Enter) else { panic!("did not start") };
+    assert_eq!(command.get_args().collect::<Vec<_>>(), ["--bg", "--", "--help two lines"]);
+    assert_eq!(command.get_current_dir().unwrap().to_str(), Some("/home/me/code/checkout-api"));
+}
+
+#[test]
+fn selection_follows_a_conversation_between_groups() {
+    let mut s = Screen::new(80, 24, true, true);
+    let mut agents = s.app.agents.clone();
+    agents.retain(|a| a.id.as_deref() != Some("a1"));
+    s.app.set_agents(Ok(agents)).unwrap();
+    let item = s.app.current().unwrap();
+    assert_eq!((item.key.as_str(), item.group), ("refund", Group::History));
+}
+
+#[test]
+fn explains_empty_and_failing_states() {
+    let mut s = Screen::new(80, 24, false, false);
+    assert!(s.text().contains("No agents or history yet."));
+    s.app.set_agents(Err(anyhow::anyhow!("could not run claude"))).unwrap();
+    assert!(s.text().contains("Can't list agents"));
+    for key in ["x", "l", "j", "G", "g"] {
+        s.write(key);
+    }
+    s.press(KeyCode::Enter);
+}
+
+#[test]
+fn draws_at_every_size() {
+    for (w, h) in [(1, 1), (29, 8), (30, 8), (63, 10), (64, 10), (100, 30), (200, 60)] {
+        let mut s = Screen::new(w, h, true, true);
+        for key in ["", "?", "q", "n", "text"] {
+            s.write(key);
+            s.text();
+        }
+        s.press(KeyCode::Esc);
+        s.press(KeyCode::Tab);
+        s.text();
+        s.press(KeyCode::PageUp);
+        s.press(KeyCode::Char('/'));
+        s.write("round");
+        s.text();
+    }
+}

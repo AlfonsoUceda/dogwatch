@@ -4,7 +4,7 @@
 use crate::transcript::{self, Role};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -32,6 +32,7 @@ pub struct Session {
 
 #[derive(Debug, Clone)]
 pub struct Message {
+    pub id: i64,
     pub role: Role,
     pub text: String,
 }
@@ -230,44 +231,47 @@ impl Index {
             .optional()?)
     }
 
-    /// The conversation to preview, with the position of the first match when searching:
-    /// the end of the conversation without a query, the part around the match with one.
-    pub fn messages(&self, session: i64, query: &str) -> Result<(Vec<Message>, Option<usize>)> {
-        let any: Vec<String> = terms(query).map(fts_prefix).collect();
-        let hit: Option<i64> = if any.is_empty() {
-            None
-        } else {
-            self.db.query_row(
-                "SELECT min(id) FROM messages WHERE session = ? AND id IN (SELECT rowid FROM fts WHERE fts MATCH ?)",
-                params![session, any.join(" OR ")],
-                |r| r.get(0),
-            )?
+    /// How many messages contain any of the words, per session row.
+    pub fn hits(&self, query: &str) -> Result<HashMap<i64, usize>> {
+        let Some(any) = any_term(query) else { return Ok(HashMap::new()) };
+        let mut q = self.db.prepare_cached(
+            "SELECT session, count(*) FROM messages
+             WHERE id IN (SELECT rowid FROM fts WHERE fts MATCH ?) GROUP BY session",
+        )?;
+        let rows = q.query_map([any], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Ids of the messages in one session that contain any of the words, oldest first.
+    pub fn matches(&self, session: i64, query: &str) -> Result<Vec<i64>> {
+        let Some(any) = any_term(query) else { return Ok(Vec::new()) };
+        let mut q = self.db.prepare_cached(
+            "SELECT id FROM messages WHERE session = ?
+             AND id IN (SELECT rowid FROM fts WHERE fts MATCH ?) ORDER BY id",
+        )?;
+        let rows = q.query_map(params![session, any], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Part of a conversation: the end of it, or the part around one message.
+    pub fn messages(&self, session: i64, around: Option<i64>) -> Result<Vec<Message>> {
+        let (upto, before) = match around {
+            Some(id) => (id, 50),
+            None => (i64::MAX, PREVIEW_LIMIT),
         };
-        let from: i64 = match hit {
-            Some(hit) => self.db.query_row(
-                "SELECT min(id) FROM (SELECT id FROM messages WHERE session = ? AND id <= ? ORDER BY id DESC LIMIT 50)",
-                params![session, hit],
-                |r| r.get(0),
-            )?,
-            None => self.db.query_row(
-                "SELECT coalesce(min(id), 0) FROM (SELECT id FROM messages WHERE session = ? ORDER BY id DESC LIMIT ?)",
-                params![session, PREVIEW_LIMIT],
-                |r| r.get(0),
-            )?,
-        };
+        let from: i64 = self.db.query_row(
+            "SELECT coalesce(min(id), 0) FROM
+             (SELECT id FROM messages WHERE session = ? AND id <= ? ORDER BY id DESC LIMIT ?)",
+            params![session, upto, before],
+            |r| r.get(0),
+        )?;
         let mut q = self.db.prepare_cached(
             "SELECT id, role, text FROM messages WHERE session = ? AND id >= ? ORDER BY id LIMIT ?",
         )?;
-        let mut at = None;
-        let mut out = Vec::new();
-        let mut rows = q.query(params![session, from, PREVIEW_LIMIT])?;
-        while let Some(r) = rows.next()? {
-            if Some(r.get::<_, i64>(0)?) == hit {
-                at = Some(out.len());
-            }
-            out.push(Message { role: Role::parse(&r.get::<_, String>(1)?), text: r.get(2)? });
-        }
-        Ok((out, at))
+        let rows = q.query_map(params![session, from, PREVIEW_LIMIT], |r| {
+            Ok(Message { id: r.get(0)?, role: Role::parse(&r.get::<_, String>(1)?), text: r.get(2)? })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 }
 
@@ -285,6 +289,11 @@ fn session_from_row(r: &rusqlite::Row) -> rusqlite::Result<Session> {
 /// Words worth searching for. Pure punctuation has no tokens in the full text index.
 pub fn terms(query: &str) -> impl Iterator<Item = &str> {
     query.split_whitespace().filter(|t| t.chars().any(char::is_alphanumeric))
+}
+
+fn any_term(query: &str) -> Option<String> {
+    let any: Vec<String> = terms(query).map(fts_prefix).collect();
+    (!any.is_empty()).then(|| any.join(" OR "))
 }
 
 /// Quoted so that FTS5 operators in the query are plain text; `*` matches prefixes.
@@ -369,7 +378,7 @@ mod tests {
 
         let s = index.by_id("s1").unwrap().unwrap();
         assert_eq!((s.title.as_str(), s.cwd.as_str()), ("Fix the checkout", "/work/shop"));
-        assert_eq!(index.messages(s.row, "").unwrap().0.len(), 2);
+        assert_eq!(index.messages(s.row, None).unwrap().len(), 2);
     }
 
     #[test]
@@ -398,8 +407,13 @@ mod tests {
         append(&dir.join("s1.jsonl"), &body);
         index.refresh().unwrap();
         let row = index.by_id("s1").unwrap().unwrap().row;
-        let (messages, at) = index.messages(row, "number120x").unwrap();
-        assert_eq!(messages[at.unwrap()].text, "message number120x");
+        let matches = index.matches(row, "number120x number130x").unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(index.hits("number120x number130x").unwrap()[&row], 2);
+        let messages = index.messages(row, Some(matches[0])).unwrap();
+        let hit = messages.iter().find(|m| m.id == matches[0]).unwrap();
+        assert_eq!(hit.text, "message number120x");
+        assert_eq!(messages.last().unwrap().text, "message number199x");
     }
 
     #[test]

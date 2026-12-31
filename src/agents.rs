@@ -60,6 +60,12 @@ impl Agent {
         }
     }
 
+    /// Stable identity: the conversation when known, so that it survives moving to the background.
+    pub fn key(&self) -> String {
+        let known = self.session_id.clone().or_else(|| self.id.clone());
+        known.unwrap_or_else(|| format!("pid-{}", self.pid.unwrap_or(0)))
+    }
+
     /// Whether some process currently has this conversation open.
     pub fn is_running(&self) -> bool {
         self.pid.is_some()
