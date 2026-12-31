@@ -1,0 +1,120 @@
+# Pushing a tag such as v0.1.0 publishes a release and updates Formula/dogwatch.rb.
+# On pull requests that touch packaging, everything runs except the publishing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/formula.sh
+      - Cargo.toml
+      - Cargo.lock
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          # Static binaries, so they run on any distribution.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check that the tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: grep -qxF "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
+      - run: cargo test --release --locked --target "$TARGET"
+      - run: cargo build --release --locked --target "$TARGET"
+      - name: Package
+        run: |
+          mkdir "dogwatch-$TARGET"
+          cp "target/$TARGET/release/dogwatch" LICENSE README.md "dogwatch-$TARGET"
+          tar -czf "dogwatch-$TARGET.tar.gz" "dogwatch-$TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dogwatch-${{ matrix.target }}
+          path: dogwatch-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  # Installs the packages with Homebrew before anyone else can.
+  formula:
+    needs: build
+    strategy:
+      matrix:
+        os: [macos-15, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Install and test the formula
+        run: |
+          if ! command -v brew; then
+            [ -x /home/linuxbrew/.linuxbrew/bin/brew ] ||
+              NONINTERACTIVE=1 bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          fi
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          brew tap-new --no-git ci/dogwatch
+          formula=$(brew --repository ci/dogwatch)/Formula/dogwatch.rb
+          scripts/formula.sh "$version" dist "file://$PWD/dist" > "$formula"
+          brew style "$formula"
+          brew install ci/dogwatch/dogwatch
+          brew test ci/dogwatch/dogwatch
+          dogwatch --version
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: formula
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the downloads
+        run: |
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
+      - name: Update the Homebrew formula
+        run: |
+          mkdir -p Formula
+          scripts/formula.sh "${GITHUB_REF_NAME#v}" dist \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME" > Formula/dogwatch.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/dogwatch.rb
+          git commit -m "Update the Homebrew formula to $GITHUB_REF_NAME"
+          git push origin "HEAD:$BRANCH"
