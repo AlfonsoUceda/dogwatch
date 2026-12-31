@@ -389,6 +389,84 @@ fn saved_prompts_survive_other_editors() {
 }
 
 #[test]
+fn starts_an_agent_with_a_skill() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.press(KeyCode::Char('n'));
+    assert_eq!(s.app.wanted_skills(), None);
+    s.write("/");
+    assert!(s.text().contains("Looking for skills"), "{}", s.text());
+    let folder = s.app.wanted_skills().unwrap();
+    let skill = |name: &str, hint: &str| crate::skills::Skill {
+        name: name.into(),
+        description: format!("About {name}"),
+        argument_hint: hint.into(),
+        ..Default::default()
+    };
+    let skills = vec![skill("deploy", ""), skill("fix-issue", "[issue]"), skill("fix-tests", "")];
+    s.app.set_skills(folder, Ok(skills.clone()));
+    assert!(s.text().contains("▌ /deploy     About deploy"), "{}", s.text());
+
+    // Enter picks the skill first, so that it can be told more.
+    s.write("fi");
+    s.press(KeyCode::Down);
+    assert!(s.text().contains("▌ /fix-tests"), "{}", s.text());
+    s.press(KeyCode::Up);
+    assert!(matches!(s.press(KeyCode::Enter), Action::None));
+    assert!(s.text().contains(" /fix-issue █"), "{}", s.text());
+    assert!(
+        s.text().contains(" [issue] About fix-issue") && s.text().contains("enter start"),
+        "{}",
+        s.text()
+    );
+    s.write("42");
+    let Action::Run { command, .. } = s.press(KeyCode::Enter) else { panic!("did not start") };
+    assert_eq!(command.get_args().last().unwrap(), "/fix-issue 42");
+
+    // A name typed in full starts at once, and so does something that is no skill.
+    for prompt in ["/deploy", "/etc/hosts is wrong"] {
+        s.press(KeyCode::Char('n'));
+        s.write(prompt);
+        let Action::Run { command, .. } = s.press(KeyCode::Enter) else { panic!("did not start") };
+        assert_eq!(command.get_args().last().unwrap(), prompt);
+    }
+
+    // Another project has other skills.
+    s.press(KeyCode::Char('n'));
+    s.write("/");
+    s.press(KeyCode::Tab);
+    assert!(s.text().contains("Looking for skills"), "{}", s.text());
+    let folder = s.app.wanted_skills().unwrap();
+    s.app.set_skills(folder.clone(), Err("no answer".into()));
+    assert!(s.text().contains("Can't list skills: no answer"), "{}", s.text());
+
+    // A saved prompt can be a skill too.
+    s.app.set_skills(folder, Ok(skills));
+    s.write("deploy");
+    s.press_with(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(s.text().contains("▌ /deploy") && s.text().contains("SAVED PROMPTS"), "{}", s.text());
+}
+
+#[test]
+fn many_skills_fit_a_small_window() {
+    for (w, h) in [(30, 8), (64, 12), (80, 24)] {
+        let mut s = Screen::new(w, h, true, true);
+        s.press(KeyCode::Char('n'));
+        s.write("/");
+        let skills = (1..=40).map(|n| crate::skills::Skill {
+            name: format!("skill-{n}-{}", "x".repeat(n)),
+            description: "long ".repeat(50),
+            ..Default::default()
+        });
+        s.app.set_skills(s.app.wanted_skills().unwrap(), Ok(skills.collect()));
+        for _ in 0..45 {
+            s.press(KeyCode::Down);
+        }
+        let text = s.text();
+        assert!(h < 12 || text.contains("▌ /skill-40-x"), "{text}");
+    }
+}
+
+#[test]
 fn many_saved_prompts_fit_a_small_window() {
     for (w, h) in [(30, 8), (64, 12), (80, 24)] {
         let mut s = Screen::new(w, h, true, true);

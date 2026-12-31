@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
@@ -147,8 +147,17 @@ pub fn stop(claude: &Path, id: &str) -> Result<()> {
 /// Runs a command to its end, or stops it when it takes too long: a Claude Code that hangs
 /// must not freeze the interface.
 pub fn run(command: &mut Command, timeout: Duration) -> Result<Output> {
+    run_with(command, "", timeout)
+}
+
+/// Like `run`, for a command that reads a few lines of input.
+pub fn run_with(command: &mut Command, input: &str, timeout: Duration) -> Result<Output> {
     let deadline = Instant::now() + timeout;
-    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A command that ends without reading it says why in its own output.
+        let _ = stdin.write_all(input.as_bytes());
+    }
     let stdout = read(child.stdout.take());
     let stderr = read(child.stderr.take());
     let left = || deadline.saturating_duration_since(Instant::now());

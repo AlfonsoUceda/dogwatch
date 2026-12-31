@@ -8,6 +8,7 @@ mod index;
 mod notify;
 mod open;
 mod prompts;
+mod skills;
 mod theme;
 mod transcript;
 mod tui;

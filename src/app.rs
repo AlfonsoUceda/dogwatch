@@ -6,6 +6,7 @@ use crate::changes::{Changes, Target};
 use crate::index::{Index, Message, Session};
 use crate::open;
 use crate::prompts;
+use crate::skills::{self, Skill};
 use crate::transcript::without_worktree;
 use crate::ui::folder;
 use crate::usage::Screen;
@@ -68,6 +69,8 @@ pub enum Dialog {
         saved: Vec<String>,
         /// What was typed before going through the saved prompts.
         draft: String,
+        /// Position among the suggested skills.
+        skill: usize,
     },
 }
 
@@ -138,6 +141,8 @@ pub struct App {
     pub launch_dir: String,
     /// The file with the saved prompts.
     pub prompts: Option<PathBuf>,
+    /// The skills read last, and the folder they are for.
+    skills: Option<(String, Result<Vec<Skill>, String>)>,
 
     pub agents: Vec<Agent>,
     pub agents_error: Option<String>,
@@ -188,6 +193,7 @@ impl App {
             home,
             launch_dir,
             prompts: None,
+            skills: None,
             agents: Vec::new(),
             agents_error: None,
             indexing: true,
@@ -472,8 +478,9 @@ impl App {
         // Terminals send the line breaks of a paste as carriage returns.
         let lines = text.replace("\r\n", "\n").replace('\r', "\n");
         let text = crate::transcript::printable(lines.trim_matches('\n')).replace('\n', " ");
-        if let Dialog::NewAgent { prompt, .. } = &mut self.dialog {
+        if let Dialog::NewAgent { prompt, skill, .. } = &mut self.dialog {
             prompt.push_str(&text);
+            *skill = 0;
         } else if let (Dialog::None, true) = (&self.dialog, self.asking) {
             self.ask.input.push_str(&text);
         } else if let (Dialog::None, Some(search)) = (&self.dialog, &mut self.search) {
@@ -570,7 +577,7 @@ impl App {
                     Vec::new()
                 });
                 let (prompt, draft) = (String::new(), String::new());
-                self.dialog = Dialog::NewAgent { prompt, dirs, dir: 0, saved, draft };
+                self.dialog = Dialog::NewAgent { prompt, dirs, dir: 0, saved, draft, skill: 0 };
             }
             _ => {}
         }
@@ -690,7 +697,53 @@ impl App {
         if self.asking { self.reload() } else { Ok(()) }
     }
 
+    /// The folder whose skills the screen needs, for the event loop to read them.
+    pub fn wanted_skills(&self) -> Option<String> {
+        let Dialog::NewAgent { prompt, dirs, dir, .. } = &self.dialog else { return None };
+        prompt.starts_with('/').then(|| dirs[*dir].clone())
+    }
+
+    pub fn set_skills(&mut self, folder: String, result: Result<Vec<Skill>, String>) {
+        self.skills = Some((folder, result));
+    }
+
+    /// The skills for the new agent, once they have been read.
+    pub fn skills(&self) -> Option<&Result<Vec<Skill>, String>> {
+        let folder = self.wanted_skills()?;
+        self.skills.as_ref().filter(|(of, _)| *of == folder).map(|(_, result)| result)
+    }
+
+    /// The skills that fit what is typed. Empty unless the prompt is the start of a skill's name.
+    pub fn suggested(&self) -> Vec<&Skill> {
+        let Dialog::NewAgent { prompt, saved, .. } = &self.dialog else { return Vec::new() };
+        match (skills::typing(prompt), self.skills()) {
+            (Some(typed), Some(Ok(all))) if chosen(saved, prompt).is_none() => skills::matching(all, typed),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Keys that go through the suggested skills. Returns whether the key was one.
+    fn skill_key(&mut self, code: KeyCode) -> bool {
+        let names: Vec<String> = self.suggested().iter().map(|s| format!("/{}", s.name)).collect();
+        let Dialog::NewAgent { prompt, skill, .. } = &mut self.dialog else { return false };
+        let Some(last) = names.len().checked_sub(1) else { return false };
+        match code {
+            KeyCode::Down => *skill = (*skill + 1).min(last),
+            KeyCode::Up => *skill = skill.saturating_sub(1),
+            // A name that is complete starts the agent.
+            KeyCode::Enter if names[(*skill).min(last)] != *prompt => {
+                *prompt = format!("{} ", names[(*skill).min(last)]);
+                *skill = 0;
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn dialog_key(&mut self, code: KeyCode, ctrl: bool) -> Action {
+        if self.skill_key(code) {
+            return Action::None;
+        }
         match &mut self.dialog {
             Dialog::Stop { id, .. } => {
                 let id = id.clone();
@@ -699,9 +752,9 @@ impl App {
                     return Action::Stop(id);
                 }
             }
-            Dialog::NewAgent { prompt, dirs, dir, saved, draft } => match code {
+            Dialog::NewAgent { prompt, dirs, dir, saved, draft, skill } => match code {
                 KeyCode::Esc => self.dialog = Dialog::None,
-                KeyCode::Tab => *dir = (*dir + 1) % dirs.len(),
+                KeyCode::Tab => (*dir, *skill) = ((*dir + 1) % dirs.len(), 0),
                 KeyCode::Enter if !prompt.trim().is_empty() => {
                     let mut command = Command::new(&self.claude);
                     // After `--`, a prompt that starts with a dash is not read as an option.
@@ -735,7 +788,9 @@ impl App {
                     }
                 }
                 _ => {
-                    edit(prompt, code, ctrl);
+                    if edit(prompt, code, ctrl) {
+                        *skill = 0;
+                    }
                 }
             },
             Dialog::Help | Dialog::None => self.dialog = Dialog::None,
