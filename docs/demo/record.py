@@ -236,6 +236,7 @@ class World:
 case "$1" in
 agents) cat "{root}/agents.json" ;;
 --bg) mv "{self.next}"/*.jsonl "{self.projects}" && mv "{self.next}/agents.json" "{root}" ;;
+--resume) echo "backgrounded · bg${{2#agent-}}" ;;
 esac
 ''')
         claude.chmod(0o755)
@@ -295,6 +296,22 @@ esac
         new = self.root / "agents.new"
         new.write_text(json.dumps(list(self.agents.values())))
         new.rename(self.root / "agents.json")
+
+
+    def ask(self, binary, name, tool, tool_input):
+        """Runs dogwatch's hook the way Claude Code does when an agent needs an answer."""
+        request = {"session_id": self.agents[name]["sessionId"], "tool_name": tool, "tool_input": tool_input}
+        hook = subprocess.Popen([binary, "hook", self.root / "cache" / "dogwatch" / "requests"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.env)
+        hook.stdin.write(json.dumps(request).encode())
+        hook.stdin.close()
+        waiting = "input needed" if tool == "AskUserQuestion" else "permission prompt"
+        self.update_agent(name, state="blocked", status="waiting", waitingFor=waiting)
+        return hook
+
+    def answered(self, name, *messages):
+        self.agent_says(name, *messages)
+        self.update_agent(name, state="working", status="busy", waitingFor=None)
 
 
 class Terminal:
@@ -532,6 +549,57 @@ def prompts(clip):
     clip.happen(2.5, "both agents are working")
 
 
+def replies(clip):
+    world, binary = clip.world, clip.terminal.process.args[0]
+    refund, postgres, login, index = (
+        "fix-refund-rounding", "upgrade-postgres-17", "flaky-login-test", "search-index-rebuild")
+    hooks = [
+        world.ask(binary, refund, "Bash", {
+            "command": "git push -u origin fix/refund-rounding", "description": "Push the finished fix"}),
+        world.ask(binary, postgres, "AskUserQuestion", {"questions": [{
+            "question": "How should I upgrade staging?", "header": "Upgrade", "multiSelect": False,
+            "options": [{"label": "In place", "description": "Five minutes of downtime"},
+                        {"label": "Through a replica", "description": "Almost no downtime, takes an hour"}]}]})]
+    clip.terminal.wait(2.6)
+    clip.note = "two agents need you"
+    clip.hold(2)
+    clip.press("r", 3, "answer without opening the agent")
+    clip.press("y", 1.2, "allow the command, once", 1)
+    world.answered(refund, ("Bash", "git push -u origin fix/refund-rounding"),
+                   ("assistant", "Pushed. I'll open a pull request now."))
+    clip.happen(2.2, "it carries on")
+    clip.press("g", 1.2, "the next one asks a question")
+    clip.press("r", 2.5, "answer it")
+    clip.press("2", 1.5, "choose an option, or type your own answer")
+    clip.press("\r", 1.2, "send", 1)
+    world.answered(postgres, ("assistant", "Through a replica, then. I'll set it up."))
+    clip.happen(1.8, "it carries on")
+    hooks.append(world.ask(binary, index, "Bash", {
+        "command": "npm run search:delete-index -- products_v1", "description": "Delete the old search index"}))
+    clip.happen(1.2, "another agent wants to delete something")
+    clip.press("g", 1.2, "go to it")
+    clip.press("r", 2.5, "see what it wants")
+    clip.press("n", 0.8, "say no, and why")
+    clip.type("Keep it until Monday")
+    clip.hold(0.8)
+    clip.press("\r", 1.2, "send", 1)
+    world.answered(index, ("assistant", "I'll keep the old index and remind you on Monday."))
+    clip.happen(2, "it does something else instead")
+    world.agent_says(login, ("assistant", "Fixed: 50 runs in a row pass. The signup test has the same "
+                                          "problem. Should I fix that one too?"))
+    world.update_agent(login, state="blocked", status="idle")
+    clip.happen(1.2, "this one asks in its own words")
+    clip.press("g", 2, "go to it")
+    clip.press("r", 0.8, "reply")
+    clip.type("Yes, in the same branch")
+    clip.hold(0.8)
+    clip.press("\r", 1.2, "send", 1)
+    world.answered(login, ("user", "Yes, in the same branch"), ("assistant", "On it."))
+    clip.happen(2.5, "nobody is waiting for you any more")
+    for hook in hooks:
+        hook.wait(timeout=5)
+
+
 def search(clip):
     clip.press("/", 0.5, "search every past session")
     clip.type("session cookie")
@@ -582,7 +650,7 @@ def main():
     parser.add_argument("--fonts", type=Path, default=Path("/usr/share/fonts/truetype/jetbrains-mono"))
     args = parser.parse_args()
     scenes = {"demo": tour, "diff": diff, "projects": projects, "prompts": prompts,
-              "search": search, "usage": usage}
+              "replies": replies, "search": search, "usage": usage}
     with ProcessPoolExecutor() as pool:
         films = [pool.submit(film, name, scene, args.binary.resolve(), Painter(args.fonts, 22), args.out)
                  for name, scene in scenes.items()]

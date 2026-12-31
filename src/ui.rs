@@ -16,6 +16,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[path = "ui_changes.rs"]
 mod changes;
+#[path = "ui_reply.rs"]
+mod reply;
 
 /// Below this width the two panes do not fit side by side, so one is shown at a time.
 const NARROW: u16 = 64;
@@ -195,6 +197,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             keys.push(("esc", "cancel"));
             hints(&keys)
         }
+        (Dialog::Reply(reply), _) => reply::keys(reply),
         (Dialog::Help, _) => hints(&[("any key", "close")]),
         _ if app.asking && app.ask.running() => hints(&[("esc", "stop looking")]),
         _ if app.asking => {
@@ -228,6 +231,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         _ => {
             let mut keys = vec![
                 ("enter", "open"),
+                ("r", "answer"),
                 ("d", "diff"),
                 ("x", "stop"),
                 ("n", "new"),
@@ -235,6 +239,11 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
                 ("a", "ask"),
                 ("u", "usage"),
             ];
+            if !app.can_reply() {
+                keys.remove(1);
+            } else if area.width < 110 {
+                keys.retain(|(key, _)| *key != "u");
+            }
             // At 80 columns not every key fits. The help lists these too.
             if area.width >= 98 {
                 keys.extend([("l", "logs"), ("tab", "pane")]);
@@ -450,10 +459,12 @@ fn tail(text: &str, width: usize) -> String {
 }
 
 fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
-    match &app.dialog {
+    match &mut app.dialog {
         Dialog::Help => return help(frame, area),
+        Dialog::Reply(reply) => return reply::draw(frame, reply, area),
         Dialog::NewAgent { prompt, dirs, dir, saved, .. } => {
-            return new_agent(frame, prompt, &app.short_path(&dirs[*dir]), saved, area);
+            let (prompt, dir, saved) = (prompt.clone(), dirs[*dir].clone(), saved.clone());
+            return new_agent(frame, &prompt, &app.short_path(&dir), &saved, area);
         }
         _ => {}
     }
@@ -569,6 +580,8 @@ fn conversation(app: &App, item: &Item, width: usize) -> (Vec<Line<'static>>, Op
         let away = item.agent.as_ref().is_some_and(|a| a.id.is_none());
         let what = if away {
             ["It is open in another terminal.", "Go there to answer."]
+        } else if item.agent.as_ref().is_some_and(crate::reply::can_answer) {
+            ["Press r to answer it here,", "or enter to open it."]
         } else {
             ["Press enter to open it and answer.", "Then ctrl+z brings you back here."]
         };
@@ -726,6 +739,7 @@ fn help(frame: &mut Frame, area: Rect) {
         ("p", "group agents by project or state"),
         ("d", "show what an agent changed"),
         ("←→", "next, previous file of a diff"),
+        ("r", "answer an agent that needs you"),
         ("l", "show an agent's logs"),
         ("x", "stop an agent, asks first"),
         ("n", "new agent, or a saved prompt"),
@@ -736,11 +750,11 @@ fn help(frame: &mut Frame, area: Rect) {
         ("pgup pgdn", "scroll the conversation"),
         ("q", "quit; agents keep running"),
     ];
-    let mut lines = vec![Line::styled("Keys", bold(plain())), Line::default()];
+    // At 80x24 everything just fits.
+    let mut lines = vec![Line::styled("Keys", bold(plain()))];
     lines.extend(rows.map(|(key, what)| {
         Line::from(vec![Span::styled(format!("{key:<11}"), bold(plain())), Span::styled(what, dim())])
     }));
-    lines.push(Line::default());
     let marks =
         ["! needs you   ● working   ○ idle", "◇ open in another terminal", "✓ done   ✕ failed   - stopped"];
     lines.extend(marks.map(|m| Line::styled(m, dim())));
