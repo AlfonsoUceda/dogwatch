@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +133,19 @@ pub fn last_cwd(path: &Path) -> Option<String> {
     let mut end = Vec::new();
     file.take(TAIL).read_to_end(&mut end).ok()?;
     String::from_utf8_lossy(&end).lines().rev().find_map(|line| parse_line(line)?.cwd)
+}
+
+/// The pull request that Claude Code linked to a session last.
+pub fn last_pull_request(path: &Path) -> Option<String> {
+    let lines = BufReader::new(File::open(path).ok()?).split(b'\n').map_while(Result::ok);
+    // Reading every line as JSON would be slow in a long session.
+    let links = lines.filter(|line| line.windows(9).take(200).any(|w| w == b"\"pr-link\""));
+    let urls = links.filter_map(|line| {
+        let v: Value = serde_json::from_slice(&line).ok()?;
+        let url = v["prUrl"].as_str().filter(|_| v["type"] == "pr-link")?;
+        (url.starts_with("https://") && url.contains("/pull/")).then(|| url.to_string())
+    });
+    urls.last()
 }
 
 fn usage(message: &Value) -> Option<Usage> {

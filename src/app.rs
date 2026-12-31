@@ -5,6 +5,7 @@ use crate::ask::{self, Answer, Step};
 use crate::changes::{Changes, Target};
 use crate::index::{Index, Message, Session};
 use crate::open;
+use crate::pulls::{Pull, Wanted};
 use crate::ui::folder;
 use crate::usage::Screen;
 use anyhow::Result;
@@ -134,6 +135,8 @@ pub struct App {
 
     pub agents: Vec<Agent>,
     pub agents_error: Option<String>,
+    /// The pull requests of the agents that have one, by the key of the agent.
+    pub pulls: HashMap<String, Pull>,
     pub indexing: bool,
     pub items: Vec<Item>,
     pub past: usize,
@@ -180,6 +183,7 @@ impl App {
             launch_dir,
             agents: Vec::new(),
             agents_error: None,
+            pulls: HashMap::new(),
             indexing: true,
             items: Vec::new(),
             past: 0,
@@ -371,6 +375,15 @@ impl App {
         let transcript = item.session.as_ref().and_then(|s| self.index.transcript(s.row).ok());
         let cwd = item.agent.as_ref()?.cwd.clone();
         Some(Target { key: item.key.clone(), cwd, transcript })
+    }
+
+    /// The agents whose pull requests to look for.
+    pub fn wanted_pulls(&self) -> Result<Vec<Wanted>> {
+        let wanted = self.agents.iter().map(|a| {
+            let session = a.session_id.as_ref().map_or(Ok(None), |id| self.index.by_id(id))?;
+            Ok(Wanted::new(a, session.and_then(|s| self.index.transcript(s.row).ok())))
+        });
+        wanted.collect()
     }
 
     pub fn set_changes(&mut self, target: Target, result: Result<Changes, String>) {

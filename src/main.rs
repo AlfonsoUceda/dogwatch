@@ -7,6 +7,7 @@ mod history_tools;
 mod index;
 mod notify;
 mod open;
+mod pulls;
 mod theme;
 mod transcript;
 mod tui;

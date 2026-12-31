@@ -533,3 +533,23 @@ fn asking_replaces_an_open_diff() {
     s.press(KeyCode::Char('u'));
     assert!(!s.app.showing_changes() && s.text().contains("tokens per day"));
 }
+
+#[test]
+fn shows_the_pull_request_of_an_agent() {
+    use crate::pulls::{Checks, Pull, Stage};
+    let mut s = Screen::new(80, 24, true, true);
+    let pull = |stage, checks| Pull { number: 214, title: "Round refunds once".into(), stage, checks };
+    s.app.pulls.insert("refund".into(), pull(Stage::Open, Checks::Running));
+    s.app.pulls.insert("a6".into(), pull(Stage::Merged, Checks::Passed));
+    let text = s.text();
+    for expected in [
+        "▌   permission · checkout-api    │ #214 Round refunds once · open · checks run…\n▌   #214 open · checks running   │\n",
+        "  ✓ rename-env-vars           3h │",
+        "    #214 merged                  │",
+    ] {
+        assert!(text.contains(expected), "\n{text}");
+    }
+    // Search results stay about the search.
+    s.press(KeyCode::Char('/'));
+    assert!(!s.text().lines().any(|l| l.split('│').next().unwrap().contains("#214")));
+}
