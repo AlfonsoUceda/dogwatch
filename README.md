@@ -1,3 +1,5 @@
+<img src="docs/icon.svg" alt="" width="96" height="96">
+
 # dogwatch
 
 Watch over your Claude Code agents from the terminal: the ones running now, and every
