@@ -10,6 +10,7 @@ mod open;
 mod prompts;
 mod pulls;
 mod reply;
+mod skills;
 mod theme;
 mod transcript;
 mod tui;

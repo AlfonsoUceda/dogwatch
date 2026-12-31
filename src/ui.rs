@@ -19,6 +19,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 mod changes;
 #[path = "ui_reply.rs"]
 mod reply;
+#[path = "ui_skills.rs"]
+mod skills;
 
 /// Below this width the two panes do not fit side by side, so one is shown at a time.
 const NARROW: u16 = 64;
@@ -183,13 +185,16 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
     }
     let keys = match (&app.dialog, &app.search) {
         (Dialog::NewAgent { prompt, dirs, saved, .. }, _) => {
-            let mut keys = vec![("enter", "start")];
-            if !saved.is_empty() {
+            let picking = !app.suggested().is_empty();
+            let mut keys = vec![("enter", if picking { "pick" } else { "start" })];
+            if picking {
+                keys.push(("↑↓", "skills"));
+            } else if !saved.is_empty() {
                 keys.push(("↑↓", "saved"));
             }
             if chosen(saved, prompt).is_some() {
                 keys.push(("ctrl+d", "forget"));
-            } else if !prompt.trim().is_empty() {
+            } else if !picking && !prompt.trim().is_empty() {
                 keys.push(("ctrl+s", "save"));
             }
             if dirs.len() > 1 {
@@ -486,7 +491,8 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
         Dialog::Reply(reply) => return reply::draw(frame, reply, area),
         Dialog::NewAgent { prompt, dirs, dir, saved, .. } => {
             let (prompt, dir, saved) = (prompt.clone(), dirs[*dir].clone(), saved.clone());
-            return new_agent(frame, &prompt, &app.short_path(&dir), &saved, area);
+            let below = new_agent(frame, &prompt, &app.short_path(&dir), &saved, area);
+            return skills::draw(frame, app, below);
         }
         _ => {}
     }
@@ -723,7 +729,8 @@ fn fit_text(text: &str, width: usize) -> String {
     fit(vec![Span::raw(text.to_string())], width).iter().map(|s| s.content.as_ref()).collect()
 }
 
-fn new_agent(frame: &mut Frame, prompt: &str, dir: &str, saved: &[String], area: Rect) {
+/// Returns the area below the field.
+fn new_agent(frame: &mut Frame, prompt: &str, dir: &str, saved: &[String], area: Rect) -> Rect {
     let width = area.width as usize;
     let mut lines = vec![
         Line::styled("New agent", bold(plain())),
@@ -745,10 +752,12 @@ fn new_agent(frame: &mut Frame, prompt: &str, dir: &str, saved: &[String], area:
         let pad = width.saturating_sub(line.width() + 1);
         lines.push(Line::styled(format!(" {line}{}", " ".repeat(pad)), field.patch(plain())));
     }
+    let used = (lines.len() as u16).min(area.height);
     lines.push(Line::default());
     if saved.is_empty() {
         lines.push(Line::styled("It will run in the background.", dim()));
         lines.push(Line::styled("ctrl+s keeps a prompt to use it again.", dim()));
+        lines.push(Line::styled("/ at the start lists your skills.", dim()));
     } else {
         lines.push(Line::styled("SAVED PROMPTS", bold(dim())));
         let chosen = chosen(saved, prompt);
@@ -763,6 +772,7 @@ fn new_agent(frame: &mut Frame, prompt: &str, dir: &str, saved: &[String], area:
         }
     }
     frame.render_widget(Paragraph::new(lines), area);
+    Rect { y: area.y + used, height: area.height - used, ..area }
 }
 
 fn help(frame: &mut Frame, area: Rect) {
@@ -776,7 +786,7 @@ fn help(frame: &mut Frame, area: Rect) {
         ("r", "answer an agent that needs you"),
         ("l", "show an agent's logs"),
         ("x", "stop an agent, asks first"),
-        ("n", "new agent, or a saved prompt"),
+        ("n", "new agent; / there lists skills"),
         ("/", "search every conversation"),
         ("a", "ask about your past sessions"),
         ("u", "tokens by session and project"),

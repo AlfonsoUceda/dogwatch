@@ -9,6 +9,7 @@ use crate::notify::{self, Channel, Route, Watch};
 use crate::prompts;
 use crate::pulls::{self, Pull, Wanted, Watcher};
 use crate::reply::Answer;
+use crate::skills::{self, Skill};
 use crate::ui::{self, View};
 use anyhow::{Context, Result, bail};
 use chrono::Local;
@@ -46,6 +47,7 @@ enum Update {
     AskStep(u64, Step),
     Answered(u64, Result<String>),
     Changes(Target, Result<Changes>),
+    Skills(String, Result<Vec<Skill>>),
     Pulls(HashMap<String, Pull>),
     BrowserFailed(anyhow::Error),
 }
@@ -96,6 +98,7 @@ pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Ind
         question: 0,
         running: None,
         changes: None,
+        skills: None,
         wanted_pulls,
     };
     let result = context.run(&mut terminal);
@@ -177,6 +180,8 @@ struct Loop {
     running: Option<Running>,
     /// The changes asked for last. The time is when they came, `None` while git is busy.
     changes: Option<(Target, Option<Instant>)>,
+    /// The folder whose skills were asked for last.
+    skills: Option<String>,
     /// The agents on screen, for the thread that looks for their pull requests.
     wanted_pulls: Arc<Mutex<Vec<Wanted>>>,
 }
@@ -214,6 +219,9 @@ impl Loop {
                         self.changes = Some((target.clone(), Some(Instant::now())));
                         self.app.set_changes(target, result.map_err(|e| format!("{e:#}")));
                     }
+                    Update::Skills(folder, result) => {
+                        self.app.set_skills(folder, result.map_err(|e| format!("{e:#}")));
+                    }
                     Update::BrowserFailed(e) => self.app.notice = Some(format!("{e:#}")),
                     Update::Pulls(pulls) => self.app.pulls = pulls,
                     Update::Stopped(Err(e)) => self.app.notice = Some(format!("{e:#}")),
@@ -228,6 +236,7 @@ impl Loop {
                 stale = false;
             }
             self.read_changes();
+            self.read_skills();
             terminal.draw(|frame| ui::draw(frame, &mut self.app, &mut self.view))?;
 
             if !event::poll(Duration::from_millis(250))? {
@@ -357,6 +366,23 @@ impl Loop {
             thread::spawn(move || {
                 let result = changes::read(&target);
                 let _ = send.send(Update::Changes(target, result));
+            });
+        }
+    }
+
+    /// Reads the skills once for each prompt that starts with a slash, so that new ones show up.
+    fn read_skills(&mut self) {
+        let wanted = self.app.wanted_skills();
+        if self.skills == wanted {
+            return;
+        }
+        self.skills = wanted.clone();
+        if let Some(folder) = wanted {
+            let send = self.send.clone();
+            let (claude, neutral) = (self.app.claude.clone(), self.app.index.folder.clone());
+            thread::spawn(move || {
+                let result = skills::list(&claude, &neutral, Path::new(&folder));
+                let _ = send.send(Update::Skills(folder, result));
             });
         }
     }

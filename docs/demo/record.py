@@ -175,6 +175,25 @@ def make_changes(folder):
             git(folder, "switch", "-c", "fix/refund-rounding")
 
 
+# What Claude Code can start with: (name, arguments, description), for every project and for one
+SKILLS = [("release-notes", "[version]", "Write the release notes (user)")]
+BUILT_IN = [("code-review", "[pull request]", "Review the current diff or a PR for bugs"),
+            ("simplify", "", "Clean up the changed code"),
+            ("security-review", "", "Review the changes for security problems")]
+PROJECT_SKILLS = {
+    "checkout-api": [("fix-issue", "[issue]", "Fix a GitHub issue and test it (project)"),
+                     ("add-migration", "[change]", "Change the database safely (project)")],
+    "storefront": [("new-page", "[name]", "Add a page with tests (project)")],
+}
+
+
+def skill_list(own):
+    commands = [{"name": name, "argumentHint": hint, "description": text} for name, hint, text in SKILLS + own]
+    commands += [{"name": name, "argumentHint": hint, "menuDescription": text, "builtin": True}
+                 for name, hint, text in BUILT_IN]
+    return json.dumps({"type": "control_response", "response": {"response": {"commands": commands}}})
+
+
 # Tokens for the usage screen: session -> (millions in all, days it ran, model, part by subagents)
 USAGE = {
     "agent-0": (4.2, 1, "opus", 0), "agent-1": (2.6, 1, "opus", 0.3), "agent-2": (9.8, 2, "sonnet", 0.55),
@@ -232,8 +251,17 @@ class World:
         claude = root / "claude"
         self.next = root / "next"
         self.next.mkdir()
+        # Only projects with a folder for Claude Code are asked about.
+        for project, own in PROJECT_SKILLS.items():
+            (self.home / "code" / project / ".claude").mkdir()
+            (root / f"{project}.skills").write_text(skill_list(own))
+        (root / "no.skills").write_text(skill_list([]))
         claude.write_text(f'''#!/bin/sh
 case "$1" in
+-p) for last; do :; done
+    file="{root}/$(basename "$last").skills"
+    [ -f "$file" ] || file="{root}/no.skills"
+    cat "$file" ;;
 agents) cat "{root}/agents.json" ;;
 --bg) mv "{self.next}"/*.jsonl "{self.projects}" && mv "{self.next}/agents.json" "{root}" ;;
 --resume) echo "backgrounded · bg${{2#agent-}}" ;;
@@ -599,6 +627,30 @@ def prompts(clip):
     clip.happen(2.5, "both agents are working")
 
 
+def skills(clip):
+    world = clip.world
+    clip.hold(1)
+    clip.press("n", 1.2, "start a new agent")
+    clip.press("\t", 1.2, "pick the project")
+    clip.press("/", 2, "/ lists your skills and the project's", 0.8)
+    for _ in range(3):
+        clip.press(DOWN, 0.6, "go through them")
+    clip.note = "or type part of a name"
+    clip.type("fix")
+    clip.hold(1)
+    clip.press("\r", 1.8, "pick it, and see what it needs")
+    clip.type("128")
+    clip.hold(0.8)
+    world.prepare_agent("fix-issue-128", "checkout-api", ("user", "/fix-issue 128"),
+                        ("Bash", "gh issue view 128"),
+                        ("assistant", "The receipt shows the wrong time zone. I'll write a test for it first."),
+                        ("Edit", "tests/receipt.rs"))
+    clip.press("\r", 1.2, "start it", 1)
+    clip.happen(0.8, "the agent is working")
+    clip.press(DOWN, 0.4, "look at it")
+    clip.press(DOWN, 3, "the agent follows the skill")
+
+
 def replies(clip):
     world, binary = clip.world, clip.terminal.process.args[0]
     refund, postgres, login, index = (
@@ -700,7 +752,7 @@ def main():
     parser.add_argument("--fonts", type=Path, default=Path("/usr/share/fonts/truetype/jetbrains-mono"))
     args = parser.parse_args()
     scenes = {"demo": tour, "diff": diff, "projects": projects, "prompts": prompts,
-              "pulls": pulls, "replies": replies, "search": search, "usage": usage}
+              "pulls": pulls, "replies": replies, "skills": skills, "search": search, "usage": usage}
     with ProcessPoolExecutor() as pool:
         films = [pool.submit(film, name, scene, args.binary.resolve(), Painter(args.fonts, 22), args.out)
                  for name, scene in scenes.items()]
