@@ -3,12 +3,33 @@
 Watch over your Claude Code agents from the terminal: the ones running now, and every
 past session, searchable across all your projects.
 
+![Moving between agents in dogwatch, then searching past sessions for "session cookie"](docs/demo.gif)
+
+- **See who needs you.** Agents waiting for a permission or an answer come first, then the
+  ones still working, then the finished ones.
+- **Jump in and out.** `enter` attaches to an agent. Detach, and you are back in dogwatch.
+- **Find that old conversation.** Search the full text of your past sessions, step through
+  the matches, and resume the one you were looking for.
+- **Ask your history.** "How did I fix that login bug?" gets an answer, with the sessions it
+  comes from.
+
+dogwatch is an early version. So far its agent commands have only been tested with a
+stand-in for Claude Code, so please
+[open an issue](https://github.com/AlfonsoUceda/dogwatch/issues) if something is off.
+
+## Install
+
+You need Rust 1.89 or later, a C compiler (for the bundled SQLite), and
+[Claude Code](https://code.claude.com/docs/en/agent-view) with background agents.
+
 ```
-dogwatch
+cargo install --locked --git https://github.com/AlfonsoUceda/dogwatch
 ```
 
-opens a split view: agents and history on the left, the conversation on the right. Agents
-that need you come first.
+Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
+`--claude <path>` or `DOGWATCH_CLAUDE`.
+
+## Keys
 
 | Key | Does |
 | - | - |
@@ -17,10 +38,30 @@ that need you come first.
 | `a` | Ask a question about your past sessions |
 | `n` | Start a background agent |
 | `l`, `x` | Show an agent's logs, or stop it (asks first) |
-| `tab` | Switch between the list and the conversation |
+| `tab` | Switch between the list and the conversation; in a search, keep to one project |
 | `?`, `q` | Help, quit. Agents keep running when you quit |
 
-The same things work from scripts:
+An agent that is open in another terminal can be read but not opened, because Claude Code
+has no way to attach to it.
+
+## Search
+
+Type a few words, or the start of them. dogwatch lists the sessions that contain them all,
+newest first, and opens each one at the match.
+
+![A search for "session cookie" with two sessions found and the matches highlighted](docs/search.png)
+
+## Ask your history
+
+Press `a` and ask something like "why did we drop Redis?". Claude Code searches your past
+sessions, reads the parts it needs, and answers with numbered sources. With the question
+field empty, `enter` resumes the selected source. Follow-up questions remember the earlier
+ones.
+
+It runs on your own Claude Code sign-in and counts towards your usage. It can only search and
+read this history: it has no access to your files, your shell or your other MCP servers.
+
+## From scripts
 
 ```
 dogwatch agents              # agents, the ones that need you first
@@ -31,25 +72,18 @@ dogwatch open <id>           # attach to an agent, or resume a past session
 dogwatch stop <id>
 ```
 
-An agent that is open in another terminal can be read but not opened, because Claude Code
-has no way to attach to it.
+## Your data
 
-## Ask your history
+dogwatch reads the transcripts that Claude Code keeps in `~/.claude/projects`, and makes no
+network requests of its own. Its search index is a cache in your user cache directory
+(`dogwatch/`), readable only by you. It holds conversation text, which can include secrets
+that appeared in a session. Deleting it is safe.
 
-Press `a` and ask something like "why did we drop Redis?". Claude Code searches your past
-sessions, reads the parts it needs, and answers with numbered sources. With the question
-field empty, `enter` resumes the selected source. Follow-up questions remember the earlier ones.
+Asking a question is the exception: Claude Code then sends the question, and the parts of your
+history that it reads, to Claude. dogwatch does not save the question or the answer.
 
-It runs on your own Claude Code sign-in and counts towards your usage. The parts it reads are
-sent to Claude, as they were in the original sessions. It can only search and read this
-history: it has no access to your files, your shell or your other MCP servers. The question
-and the answer are not saved.
-
-## Install
-
-Install with `cargo install --path .`. It needs Rust 1.89 or later, a C compiler for the
-bundled SQLite, and the `claude` command. Use `--claude <path>` or `DOGWATCH_CLAUDE` if
-`claude` is not on your `PATH`.
+Claude Code deletes transcripts after 30 days by default, and they leave the index too. To
+keep more history, raise `cleanupPeriodDays` in your Claude Code settings.
 
 ## How it works
 
@@ -65,10 +99,8 @@ bundled SQLite, and the `claude` command. Use `--claude <path>` or `DOGWATCH_CLA
 | `src/tui.rs` | Event loop, and background refresh every two seconds |
 | `src/open.rs` | Chooses between attaching and resuming, so a conversation is never opened twice |
 
-The index is a cache in your user cache directory (`dogwatch/`), readable only by you. It
-holds conversation text, which can include secrets that appeared in a session. Deleting it
-is safe. When Claude Code deletes a transcript (after 30 days by default, see
-`cleanupPeriodDays`), it leaves the index too.
+The sessions in the pictures are made up. `docs/demo/record.py` records them again after
+the interface changes.
 
 ## Licence
 
