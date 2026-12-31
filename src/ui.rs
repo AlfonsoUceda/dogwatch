@@ -4,7 +4,7 @@ use crate::agents::Phase;
 use crate::app::{App, Dialog, Group, Item};
 use crate::index::terms;
 use crate::theme::theme;
-use crate::transcript::{Role, project};
+use crate::transcript::{Role, without_worktree};
 use crate::usage_ui;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -312,23 +312,32 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         rows.extend(wrapped.into_iter().take(4).map(|l| Line::styled(format!(" {l}"), dim())));
     }
 
-    let mut group = None;
+    let mut section = None;
     for (i, item) in app.items.iter().enumerate() {
         let start = rows.len();
-        if app.search.is_none() && !app.asking && group != Some(item.group) {
-            group = Some(item.group);
-            let (title, style) = match item.group {
-                Group::NeedsYou => ("NEEDS YOU", Style::new().fg(t.attention)),
-                Group::Working => ("WORKING", Style::new().fg(t.working)),
-                Group::Idle => ("IDLE", dim()),
-                Group::Elsewhere => ("OPEN IN ANOTHER TERMINAL", dim()),
-                Group::Finished => ("FINISHED", dim()),
-                Group::History => ("HISTORY", dim()),
+        let here = Some((item.project.is_none().then_some(item.group), item.project.as_ref()));
+        if app.search.is_none() && !app.asking && section != here {
+            let first = section.is_none();
+            section = here;
+            let (title, style) = match (&item.project, item.group) {
+                (Some(project), _) => (project.as_str(), plain()),
+                (_, Group::NeedsYou) => ("NEEDS YOU", Style::new().fg(t.attention)),
+                (_, Group::Working) => ("WORKING", Style::new().fg(t.working)),
+                (_, Group::Idle) => ("IDLE", dim()),
+                (_, Group::Elsewhere) => ("OPEN IN ANOTHER TERMINAL", dim()),
+                (_, Group::Finished) => ("FINISHED", dim()),
+                (_, Group::History) => ("HISTORY", dim()),
             };
-            let hint = if item.group == Group::History { "/ search" } else { "" };
-            let line =
-                ends(vec![Span::styled(title, bold(style))], vec![Span::styled(hint, dim())], width - 2);
-            rows.push(indent(line));
+            let hint = match item.group {
+                Group::History => "/ search",
+                _ if !first => "",
+                _ if app.by_project => "p by state",
+                _ => "p by project",
+            };
+            // The title matters more than the hint.
+            let hint = if title.width() + hint.width() + 3 > width { "" } else { hint };
+            let title = Span::styled(title.to_string(), bold(style));
+            rows.push(indent(ends(vec![title], vec![Span::styled(hint, dim())], width - 2)));
         }
 
         let selected = i == app.selected;
@@ -362,9 +371,11 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
                 1 => "1 hit".into(),
                 n => format!("{n} hits"),
             };
-            Some((folder(project(&item.cwd)), hits))
+            Some((folder(without_worktree(&item.cwd)), hits))
         } else if item.group == Group::NeedsYou {
-            Some((format!("{} · {}", waiting(item).0, folder(project(&item.cwd))), String::new()))
+            let reason = waiting(item).0;
+            let place = item.project.is_none().then(|| format!(" · {}", folder(without_worktree(&item.cwd))));
+            Some((reason + &place.unwrap_or_default(), String::new()))
         } else {
             None
         };
@@ -679,6 +690,7 @@ fn help(frame: &mut Frame, area: Rect) {
         ("↑ ↓  j k", "move, or scroll the conversation"),
         ("enter", "open the agent, or resume"),
         ("ctrl+z", "in an agent: back to dogwatch"),
+        ("p", "group agents by project or state"),
         ("d", "show what an agent changed"),
         ("←→", "next, previous file of a diff"),
         ("l", "show an agent's logs"),

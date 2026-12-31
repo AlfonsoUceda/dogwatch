@@ -5,14 +5,19 @@ use crate::ask::{self, Answer, Step};
 use crate::changes::{Changes, Target};
 use crate::index::{Index, Message, Session};
 use crate::open;
-use crate::transcript::project;
+use crate::transcript::without_worktree;
+use crate::ui::folder;
 use crate::usage::Screen;
 use anyhow::Result;
 use chrono::{DateTime, Local, TimeZone};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+
+/// This file exists next to the index while the agents are grouped by project.
+const BY_PROJECT: &str = "by-project";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
@@ -31,6 +36,8 @@ pub struct Item {
     /// stays on a conversation while it moves between groups.
     pub key: String,
     pub group: Group,
+    /// Title of the project it is listed under, when the agents are grouped by project.
+    pub project: Option<String>,
     pub name: String,
     pub cwd: String,
     pub time: String,
@@ -134,6 +141,8 @@ pub struct App {
     pub selected: usize,
     /// Set by the first listing or key. Until then nobody chose the selected entry.
     settled: bool,
+    /// Whether the agents are grouped by project instead of by state.
+    pub by_project: bool,
     pub search: Option<Search>,
     /// Whether the screen shows the questions instead of a conversation.
     pub asking: bool,
@@ -165,6 +174,7 @@ pub struct App {
 
 impl App {
     pub fn new(claude: PathBuf, index: Index, home: String, launch_dir: String) -> App {
+        let by_project = index.folder.join(BY_PROJECT).exists();
         App {
             claude,
             index,
@@ -178,6 +188,7 @@ impl App {
             past: 0,
             selected: 0,
             settled: false,
+            by_project,
             search: None,
             asking: false,
             before_asking: None,
@@ -257,7 +268,7 @@ impl App {
         } else if let Some(search) = &self.search {
             let hits = self.index.hits(&query)?;
             for s in sessions {
-                if search.project.as_ref().is_some_and(|p| p != project(&s.cwd)) {
+                if search.project.as_ref().is_some_and(|p| p != without_worktree(&s.cwd)) {
                     continue;
                 }
                 let agent = by_id.get(s.id.as_str()).copied();
@@ -281,6 +292,7 @@ impl App {
                 items.push(Item {
                     key: a.key(),
                     group: group(a),
+                    project: None,
                     name: a.name.clone().or(title).unwrap_or_else(|| "(unnamed)".into()),
                     cwd: a.cwd.clone(),
                     time: self.since(a.started_at),
@@ -289,10 +301,15 @@ impl App {
                     session,
                 });
             }
-            items.sort_by_key(|i| i.group);
+            if self.by_project {
+                group_by_project(&mut items);
+            } else {
+                items.sort_by_key(|i| i.group);
+            }
             items.extend(past.into_iter().map(|s| Item {
                 key: s.id.clone(),
                 group: Group::History,
+                project: None,
                 name: s.title.clone(),
                 cwd: s.cwd.clone(),
                 time: self.date(s.updated_at),
@@ -313,6 +330,7 @@ impl App {
         Item {
             key: s.id.clone(),
             group: agent.map_or(Group::History, group),
+            project: None,
             name: agent.and_then(|a| a.name.clone()).unwrap_or_else(|| s.title.clone()),
             cwd: s.cwd.clone(),
             time: if live { "now".into() } else { self.date(s.updated_at) },
@@ -401,6 +419,14 @@ impl App {
         self.diff = !self.diff;
         self.reading = self.diff;
         self.changes_top = 0;
+    }
+
+    fn toggle_projects(&mut self) -> Result<()> {
+        self.by_project = !self.by_project;
+        // Remembered for the next start. If that fails, it still works until then.
+        let file = self.index.folder.join(BY_PROJECT);
+        let _ = if self.by_project { fs::write(file, "") } else { fs::remove_file(file) };
+        self.reload()
     }
 
     fn select(&mut self, to: usize) -> Result<()> {
@@ -506,6 +532,7 @@ impl App {
             KeyCode::Tab => self.reading = !self.reading,
             KeyCode::Esc => (self.reading, self.diff) = (false, false),
             KeyCode::Char('d') => self.toggle_changes(),
+            KeyCode::Char('p') => self.toggle_projects()?,
             KeyCode::Right if self.showing_changes() => self.file_step = Some(1),
             KeyCode::Left if self.showing_changes() => self.file_step = Some(-1),
             KeyCode::Up | KeyCode::Char('k') if self.reading => {
@@ -526,7 +553,9 @@ impl App {
             KeyCode::Char('n') => {
                 let mut dirs = vec![self.launch_dir.clone()];
                 dirs.extend(
-                    self.current().map(|i| project(&i.cwd).to_string()).filter(|d| *d != self.launch_dir),
+                    self.current()
+                        .map(|i| without_worktree(&i.cwd).to_string())
+                        .filter(|d| *d != self.launch_dir),
                 );
                 self.dialog = Dialog::NewAgent { prompt: String::new(), dirs, dir: 0 };
             }
@@ -562,7 +591,7 @@ impl App {
     }
 
     fn search_key(&mut self, code: KeyCode, ctrl: bool) -> Result<Action> {
-        let of_selected = self.current().map(|i| project(&i.cwd).to_string());
+        let of_selected = self.current().map(|i| without_worktree(&i.cwd).to_string());
         let Some(search) = &mut self.search else { return Ok(Action::None) };
         match code {
             KeyCode::Esc => {
@@ -695,7 +724,7 @@ impl App {
                 (Some(session), None) => {
                     let command = open::session(&self.claude, session, &agents)?;
                     self.index.restore(session.row)?;
-                    Ok(command)
+                    Ok(open::in_background(&self.claude, session)?.unwrap_or(command))
                 }
                 (None, None) => anyhow::bail!("this agent is no longer there"),
             }
@@ -771,6 +800,42 @@ impl App {
             _ => path.to_string(),
         }
     }
+}
+
+/// Puts the agents of a project together. Projects where an agent needs you come first, and
+/// those where all have finished last. Otherwise they go by name, so that they stay in place
+/// while their agents work.
+fn group_by_project(items: &mut [Item]) {
+    let path = |i: &Item| match &i.agent {
+        Some(a) if !a.project.is_empty() => a.project.clone(),
+        _ => i.cwd.clone(),
+    };
+    let paths: BTreeSet<String> = items.iter().map(path).collect();
+    let mut urgency: HashMap<String, u8> = HashMap::new();
+    for item in items.iter() {
+        let own = match item.group {
+            Group::NeedsYou => 0,
+            Group::Finished => 2,
+            _ => 1,
+        };
+        let first = urgency.entry(path(item)).or_insert(own);
+        *first = own.min(*first);
+    }
+    for item in items.iter_mut() {
+        let own = path(item);
+        let name = folder(&own);
+        // Tell projects with the same name apart by the folder they are in.
+        let shared = paths.iter().filter(|p| folder(p) == name).count() > 1;
+        let parent = own.trim_end_matches('/').rsplit_once('/').map(|(parent, _)| folder(parent));
+        item.project = Some(match parent.filter(|p| shared && !p.is_empty()) {
+            Some(parent) => format!("{parent}/{name}"),
+            None => name,
+        });
+    }
+    items.sort_by_cached_key(|i| {
+        let path = path(i);
+        (urgency[&path], i.project.as_ref().map(|p| p.to_lowercase()), path, i.group)
+    });
 }
 
 fn group(agent: &Agent) -> Group {

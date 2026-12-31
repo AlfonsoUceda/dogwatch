@@ -82,7 +82,7 @@ pub fn list(frame: &mut Frame, app: &mut App, area: Rect) {
         let (what, share) = match &e.key {
             Key::All => (sessions, String::new()),
             Key::Session(_) if usage.project.is_none() => {
-                (folder(crate::transcript::project(&e.cwd)), percent(e.tokens, total))
+                (folder(crate::transcript::without_worktree(&e.cwd)), percent(e.tokens, total))
             }
             Key::Session(_) => (String::new(), percent(e.tokens, total)),
             Key::Project(_) => (sessions, percent(e.tokens, total)),

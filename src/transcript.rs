@@ -124,9 +124,9 @@ pub fn parse_line(line: &str) -> Option<Entry> {
     Some(entry)
 }
 
-/// The project a directory belongs to. Claude Code gives a background agent a worktree inside
-/// the project, with a made-up name that says nothing about where the work belongs.
-pub fn project(cwd: &str) -> &str {
+/// The directory that a worktree made by Claude Code belongs to, or the directory itself. Goes by
+/// the path alone, because the worktrees of past sessions are often gone.
+pub fn without_worktree(cwd: &str) -> &str {
     cwd.split_once("/.claude/worktrees/").map_or(cwd, |(project, _)| project)
 }
 
@@ -219,9 +219,9 @@ mod tests {
 
     #[test]
     fn a_worktree_belongs_to_its_project() {
-        assert_eq!(project("/code/shop/.claude/worktrees/brave-fox"), "/code/shop");
-        assert_eq!(project("/code/shop/.claude/worktrees/brave-fox/src"), "/code/shop");
-        assert_eq!(project("/code/shop"), "/code/shop");
+        assert_eq!(without_worktree("/code/shop/.claude/worktrees/brave-fox"), "/code/shop");
+        assert_eq!(without_worktree("/code/shop/.claude/worktrees/brave-fox/src"), "/code/shop");
+        assert_eq!(without_worktree("/code/shop"), "/code/shop");
     }
 
     #[test]

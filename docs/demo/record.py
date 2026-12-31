@@ -454,6 +454,27 @@ def diff(clip):
     clip.press("\t", 1.8, "back to the list, with the diff beside it")
 
 
+def projects(clip):
+    world = clip.world
+    storefront = world.home / "code" / "storefront"
+    git(storefront, "init", "-b", "main")
+    git(storefront, "commit", "--allow-empty", "-m", "Start")
+    git(storefront, "worktree", "add", ".claude/worktrees/flaky")
+    world.update_agent("flaky-login-test", cwd=str(storefront / ".claude/worktrees/flaky"))
+    world.update_agent("upgrade-postgres-17", state="working", status="busy", waitingFor=None)
+    clip.terminal.wait(2.6)
+    clip.note = "agents grouped by state"
+    clip.hold(1.5)
+    clip.press("p", 2, "group them by project")
+    for _ in range(4):
+        clip.press(DOWN, 0.6, "look at each agent")
+    clip.press(DOWN, 1.8, "this one is in a git worktree of storefront")
+    world.agent_says("flaky-login-test", ("assistant", "50 runs in a row pass. Can I push the fix?"))
+    world.update_agent("flaky-login-test", state="blocked", status="waiting", waitingFor="permission prompt")
+    clip.happen(2.5, "it needs you, so its project moves up")
+    clip.press("p", 1.5, "back to grouping by state")
+
+
 def search(clip):
     clip.press("/", 0.5, "search every past session")
     clip.type("session cookie")
@@ -503,7 +524,7 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--fonts", type=Path, default=Path("/usr/share/fonts/truetype/jetbrains-mono"))
     args = parser.parse_args()
-    scenes = {"demo": tour, "diff": diff, "search": search, "usage": usage}
+    scenes = {"demo": tour, "diff": diff, "projects": projects, "search": search, "usage": usage}
     with ProcessPoolExecutor() as pool:
         films = [pool.submit(film, name, scene, args.binary.resolve(), Painter(args.fonts, 22), args.out)
                  for name, scene in scenes.items()]

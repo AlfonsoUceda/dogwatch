@@ -116,7 +116,7 @@ impl Screen {
     }
 
     fn project_of(&self, session: i64) -> &str {
-        transcript::project(self.cwd(session))
+        transcript::without_worktree(self.cwd(session))
     }
 
     fn in_view(&self, today: NaiveDate) -> impl Iterator<Item = &Used> {
