@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Records the pictures in the README: the real dogwatch, showing made-up sessions.
+"""Records the GIFs in the README: the real dogwatch, showing made-up sessions.
 
     cargo build --release
     pip install pyte pillow
@@ -29,6 +29,7 @@ from PIL import Image, ImageDraw, ImageFont
 COLS, ROWS = 100, 28
 MINUTE, HOUR, DAY = 60, 3600, 86400
 BACKGROUND, TEXT = "10161f", "d5dde8"
+UP, DOWN, ESC, NEXT_MATCH = "\x1b[A", "\x1b[B", "\x1b", "\x0e"
 
 # (name, project, started, fields of `claude agents --json`, conversation)
 AGENTS = [
@@ -318,62 +319,103 @@ class Painter:
             draw.text((left + w / 2, top + h * 0.76), c, font=font, fill=color, anchor="ms")
 
 
-def record(terminal, still, moving, out):
-    frames = []
+class Clip:
+    """Presses keys and films the result, for one looping GIF."""
 
-    def hold(seconds):
-        frames.append((moving.paint(terminal.screen), int(seconds * 1000)))
+    def __init__(self, terminal, painter):
+        self.terminal = terminal
+        self.painter = painter
+        self.frames = []
 
-    def save(name):
-        still.paint(terminal.screen).save(out / name, optimize=True)
+    def hold(self, seconds):
+        self.frames.append((self.painter.paint(self.terminal.screen), int(seconds * 1000)))
 
-    terminal.wait(3)
-    terminal.press("d", 1.5)
-    save("diff.png")
-    terminal.press("\x1b")
-    hold(2.5)
-    for pause in (2.2, 1.8):
-        terminal.press("j")
-        hold(pause)
-    terminal.press("/")
-    hold(0.7)
-    for letter in "session cookie":
-        terminal.press(letter, 0.35)
-        hold(0.09)
-    hold(2.2)
-    terminal.press("\x0e")
-    hold(1.8)
-    terminal.press("\x0e")
-    save("search.png")
-    hold(2.5)
-    terminal.press("\x1b", 0.6)
-    hold(1.2)
-    terminal.press("u\t")
-    terminal.press("j")
-    save("usage.png")
+    def press(self, keys, hold, settle=0.4):
+        self.terminal.press(keys, settle)
+        self.hold(hold)
 
-    # One palette for all frames, so that colours do not flicker.
-    strip = Image.new("RGB", (frames[0][0].width, frames[0][0].height * 3))
-    for i, n in enumerate((0, 2, -2)):
-        strip.paste(frames[n][0], (0, i * frames[0][0].height))
-    palette = strip.quantize(255, method=Image.Quantize.MAXCOVERAGE)
-    images = [f.quantize(palette=palette, dither=Image.Dither.NONE) for f, _ in frames]
-    images[0].save(out / "demo.gif", save_all=True, append_images=images[1:],
-                   duration=[ms for _, ms in frames], loop=0, optimize=True)
+    def type(self, text):
+        for letter in text:
+            self.press(letter, 0.12, 0.35)
+
+    def save(self, path):
+        # One palette with the colours of all frames, so that they do not flicker.
+        colors = {color for image, _ in self.frames for _, color in image.getcolors(1 << 24)}
+        swatch = Image.new("RGB", (len(colors), 1))
+        swatch.putdata(sorted(colors))
+        palette = swatch.quantize(255, method=Image.Quantize.MAXCOVERAGE)
+        first, *rest = [f.quantize(palette=palette, dither=Image.Dither.NONE) for f, _ in self.frames]
+        first.save(path, save_all=True, append_images=rest, duration=[ms for _, ms in self.frames],
+                   loop=0, optimize=True)
+
+
+def tour(clip):
+    clip.hold(0.7)
+    for _ in range(4):
+        clip.press(DOWN, 0.6)
+    for _ in range(3):
+        clip.press(UP, 0.15)
+    clip.press(UP, 0.6)
+    clip.press("d", 1.8, 1.5)
+    clip.press(ESC, 0.6)
+    clip.press("/", 0.4)
+    clip.type("session cookie")
+    clip.press(NEXT_MATCH, 0.9)
+    clip.press(NEXT_MATCH, 1.4)
+    clip.press(ESC, 0.4, 0.6)
+    clip.press("u", 1.2)
+    clip.press("\t", 0.8)
+    clip.press(DOWN, 1.8)
+
+
+def diff(clip):
+    clip.hold(0.7)
+    clip.press("d", 1.4, 1.5)
+    for _ in range(2):
+        clip.press(DOWN, 0.3)
+    clip.hold(1)
+    clip.press("\t", 2)
+    clip.press("\t", 0.8)
+
+
+def search(clip):
+    clip.hold(0.5)
+    clip.press("/", 0.4)
+    clip.type("session cookie")
+    clip.hold(0.6)
+    for _ in range(4):
+        clip.press(NEXT_MATCH, 0.8)
+    clip.press(DOWN, 1.6)
+
+
+def usage(clip):
+    clip.press("u", 0.8)
+    clip.press(DOWN, 0.6)
+    clip.press(DOWN, 0.6)
+    clip.press("\t", 0.8)
+    for _ in range(3):
+        clip.press(DOWN, 0.8)
+    clip.press(UP, 0.3)
+    clip.press(UP, 1.6)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Records the pictures in the README.")
+    parser = argparse.ArgumentParser(description="Records the GIFs in the README.")
     parser.add_argument("binary", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--fonts", type=Path, default=Path("/usr/share/fonts/truetype/jetbrains-mono"))
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as root:
-        terminal = Terminal(args.binary.resolve(), make_world(Path(root)))
-        try:
-            record(terminal, Painter(args.fonts, 28), Painter(args.fonts, 18), args.out)
-        finally:
-            terminal.close()
+    painter = Painter(args.fonts, 18)
+    for name, scene in {"demo": tour, "diff": diff, "search": search, "usage": usage}.items():
+        with tempfile.TemporaryDirectory() as root:
+            terminal = Terminal(args.binary.resolve(), make_world(Path(root)))
+            try:
+                terminal.wait(3)
+                clip = Clip(terminal, painter)
+                scene(clip)
+                clip.save(args.out / f"{name}.gif")
+            finally:
+                terminal.close()
 
 
 if __name__ == "__main__":

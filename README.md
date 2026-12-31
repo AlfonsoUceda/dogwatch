@@ -5,7 +5,7 @@
 Watch over your Claude Code agents from the terminal: the ones running now, and every
 past session, searchable across all your projects.
 
-![Moving between agents in dogwatch, then searching past sessions for "session cookie"](docs/demo.gif)
+![Moving between agents, opening a diff, searching past sessions and showing token usage](docs/demo.gif)
 
 - **See who needs you.** Agents waiting for a permission or an answer come first, then the
   ones still working, then the finished ones.
@@ -56,7 +56,7 @@ Press `d` on an agent to review its work: the commits on its branch since it lef
 one, along with edits and new files that are not committed yet. The diff follows the agent
 as it works, and `tab` puts it next to the list to go from one agent to the next.
 
-![The diff of an agent that fixed a rounding mistake, with its branch and two changed files](docs/diff.png)
+![Opening the diff of an agent that fixed a rounding mistake, then showing it next to the list](docs/diff.gif)
 
 If Claude Code moved the agent into a git worktree, dogwatch shows that one. Agents that
 share a folder also share its diff, and dogwatch says so. It only reads your repositories.
@@ -66,7 +66,7 @@ share a folder also share its diff, and dogwatch says so. It only reads your rep
 Type a few words, or the start of them. dogwatch lists the sessions that contain them all,
 newest first, and opens each one at the match.
 
-![A search for "session cookie" with two sessions found and the matches highlighted](docs/search.png)
+![Typing "session cookie", then stepping through the highlighted matches in two sessions](docs/search.gif)
 
 ## Alerts
 
@@ -115,7 +115,7 @@ missing from the usage of old sessions.
 Press `u` to see which sessions used the most tokens. `tab` switches to projects, `enter` on a
 project shows its sessions, and `t` changes the period.
 
-![Tokens used by each project, and by kind, model and day for the selected one](docs/usage.png)
+![Moving through the tokens used by each session, then by each project](docs/usage.gif)
 
 The numbers come from the transcripts, so they cover the sessions that Claude Code or your
 archive still keeps. The work of subagents counts towards the session that started them. Most tokens are
@@ -170,7 +170,7 @@ Unlike the index, the archive can be the only copy of an old session.
 | `src/notify.rs` | Notices when an agent needs you or ends, and picks how to alert you |
 | `src/open.rs` | Chooses between attaching and resuming, so a conversation is never opened twice |
 
-The sessions in the pictures are made up. `docs/demo/record.py` records them again after
+The sessions in the recordings are made up. `docs/demo/record.py` records them again after
 the interface changes.
 
 ## Licence
