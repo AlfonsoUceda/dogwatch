@@ -174,7 +174,7 @@ fn live_screen_matches_the_design() {
                                  │
                                  │  ! Waiting for permission
                                  │  Press enter to open it and answer.
-                                 │  Detach to come back here.
+                                 │  Then ctrl+z brings you back here.
 ─────────────────────────────────┴──────────────────────────────────────────────
  enter open   d diff   x stop   n new   / search   a ask   u usage   ? help
 "#
@@ -413,6 +413,52 @@ fn selection_follows_a_conversation_between_groups() {
     s.app.set_agents(Ok(agents)).unwrap();
     let item = s.app.current().unwrap();
     assert_eq!((item.key.as_str(), item.group), ("refund", Group::History));
+}
+
+#[test]
+fn starts_at_the_top_until_a_key_is_pressed() {
+    let s = Screen::new(80, 24, true, true);
+    let agents = s.app.agents.clone();
+    let Screen { _dir, app, .. } = s;
+    let start = |index| {
+        let mut app = App::new("/no/such/claude".into(), index, "/home/me".into(), "/home/me".into());
+        // As when it opens: the history is there at once, and the agents come later.
+        app.reload().unwrap();
+        app
+    };
+    let mut app = start(app.index);
+    app.set_agents(Ok(agents.clone())).unwrap();
+    assert_eq!((app.selected, app.current().unwrap().group), (0, Group::NeedsYou));
+
+    let mut app = start(app.index);
+    app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 10, 0).unwrap();
+    let chosen = app.current().unwrap().key.clone();
+    app.set_agents(Ok(agents)).unwrap();
+    assert_eq!(app.current().unwrap().key, chosen);
+}
+
+#[test]
+fn pasted_lines_stay_apart() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.press(KeyCode::Char('/'));
+    for pasted in ["currency\rtotals\r", "currency\r\ntotals\r\n", "currency\ntotals"] {
+        s.press_with(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        s.app.paste(pasted).unwrap();
+        assert_eq!(s.app.query(), "currency totals");
+    }
+}
+
+#[test]
+fn a_worktree_counts_as_its_project() {
+    let mut s = Screen::new(80, 24, true, true);
+    let mut agents = s.app.agents.clone();
+    agents[0].cwd = "/home/me/code/checkout-api/.claude/worktrees/brave-fox".into();
+    s.app.set_agents(Ok(agents)).unwrap();
+    s.press(KeyCode::Home);
+    assert!(s.text().contains("permission · checkout-api"), "{}", s.text());
+    s.press(KeyCode::Char('n'));
+    s.press(KeyCode::Tab);
+    assert!(s.text().contains("in ~/code/checkout-api\n"), "{}", s.text());
 }
 
 #[test]
