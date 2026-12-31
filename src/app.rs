@@ -6,6 +6,7 @@ use crate::changes::{Changes, Target};
 use crate::index::{Index, Message, Session};
 use crate::open;
 use crate::prompts;
+use crate::transcript::without_worktree;
 use crate::ui::folder;
 use crate::usage::Screen;
 use anyhow::{Context, Result};
@@ -144,6 +145,8 @@ pub struct App {
     pub items: Vec<Item>,
     pub past: usize,
     pub selected: usize,
+    /// Set by the first listing or key. Until then nobody chose the selected entry.
+    settled: bool,
     /// Whether the agents are grouped by project instead of by state.
     pub by_project: bool,
     pub search: Option<Search>,
@@ -191,6 +194,7 @@ impl App {
             items: Vec::new(),
             past: 0,
             selected: 0,
+            settled: false,
             by_project,
             search: None,
             asking: false,
@@ -229,6 +233,12 @@ impl App {
             Ok(agents) => {
                 self.agents = agents;
                 self.agents_error = None;
+                // The history is on screen first. Start at the top all the same, where the
+                // agents that need you are, and not on the past session that was there.
+                if !std::mem::replace(&mut self.settled, true) {
+                    self.selected = 0;
+                    return self.reload_at(None);
+                }
             }
             // Keep the last known agents, and say that they may be out of date.
             Err(e) => self.agents_error = Some(format!("{e:#}")),
@@ -265,7 +275,7 @@ impl App {
         } else if let Some(search) = &self.search {
             let hits = self.index.hits(&query)?;
             for s in sessions {
-                if search.project.as_ref().is_some_and(|p| *p != s.cwd) {
+                if search.project.as_ref().is_some_and(|p| p != without_worktree(&s.cwd)) {
                     continue;
                 }
                 let agent = by_id.get(s.id.as_str()).copied();
@@ -459,7 +469,9 @@ impl App {
 
     /// Pasted text never counts as keys, so a newline in it cannot start or open anything.
     pub fn paste(&mut self, text: &str) -> Result<()> {
-        let text = crate::transcript::clean(text).replace('\n', " ");
+        // Terminals send the line breaks of a paste as carriage returns.
+        let lines = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = crate::transcript::printable(lines.trim_matches('\n')).replace('\n', " ");
         if let Dialog::NewAgent { prompt, .. } = &mut self.dialog {
             prompt.push_str(&text);
         } else if let (Dialog::None, true) = (&self.dialog, self.asking) {
@@ -474,6 +486,7 @@ impl App {
     /// `page` is how many lines of conversation fit on the screen, `top` the first one shown.
     pub fn key(&mut self, key: KeyEvent, page: usize, top: usize) -> Result<Action> {
         self.notice = None;
+        self.settled = true;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             return Ok(Action::Quit);
@@ -546,7 +559,11 @@ impl App {
             KeyCode::Char('x') => self.ask_to_stop(),
             KeyCode::Char('n') => {
                 let mut dirs = vec![self.launch_dir.clone()];
-                dirs.extend(self.current().map(|i| i.cwd.clone()).filter(|d| *d != self.launch_dir));
+                dirs.extend(
+                    self.current()
+                        .map(|i| without_worktree(&i.cwd).to_string())
+                        .filter(|d| *d != self.launch_dir),
+                );
                 let saved = self.prompts.as_deref().map_or(Ok(Vec::new()), prompts::read);
                 let saved = saved.unwrap_or_else(|e| {
                     self.notice = Some(format!("{e:#}"));
@@ -587,7 +604,7 @@ impl App {
     }
 
     fn search_key(&mut self, code: KeyCode, ctrl: bool) -> Result<Action> {
-        let project = self.current().map(|i| i.cwd.clone());
+        let of_selected = self.current().map(|i| without_worktree(&i.cwd).to_string());
         let Some(search) = &mut self.search else { return Ok(Action::None) };
         match code {
             KeyCode::Esc => {
@@ -596,7 +613,7 @@ impl App {
                 self.reload()?;
                 return Ok(Action::None);
             }
-            KeyCode::Tab => search.project = if search.project.is_some() { None } else { project },
+            KeyCode::Tab => search.project = if search.project.is_some() { None } else { of_selected },
             KeyCode::Char('n') if ctrl => return self.next_match(1).map(|()| Action::None),
             KeyCode::Char('p') if ctrl => return self.next_match(-1).map(|()| Action::None),
             KeyCode::Up => return self.select(self.selected.saturating_sub(1)).map(|()| Action::None),
@@ -745,7 +762,7 @@ impl App {
                 (Some(session), None) => {
                     let command = open::session(&self.claude, session, &agents)?;
                     self.index.restore(session.row)?;
-                    Ok(command)
+                    Ok(open::in_background(&self.claude, session)?.unwrap_or(command))
                 }
                 (None, None) => anyhow::bail!("this agent is no longer there"),
             }

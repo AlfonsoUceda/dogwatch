@@ -4,7 +4,7 @@ use crate::agents::Phase;
 use crate::app::{App, Dialog, Group, Item, chosen};
 use crate::index::terms;
 use crate::theme::theme;
-use crate::transcript::Role;
+use crate::transcript::{Role, without_worktree};
 use crate::usage_ui;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -383,10 +383,10 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
                 1 => "1 hit".into(),
                 n => format!("{n} hits"),
             };
-            Some((folder(&item.cwd), hits))
+            Some((folder(without_worktree(&item.cwd)), hits))
         } else if item.group == Group::NeedsYou {
             let reason = waiting(item).0;
-            let place = item.project.is_none().then(|| format!(" · {}", folder(&item.cwd)));
+            let place = item.project.is_none().then(|| format!(" · {}", folder(without_worktree(&item.cwd))));
             Some((reason + &place.unwrap_or_default(), String::new()))
         } else {
             None
@@ -570,7 +570,7 @@ fn conversation(app: &App, item: &Item, width: usize) -> (Vec<Line<'static>>, Op
         let what = if away {
             ["It is open in another terminal.", "Go there to answer."]
         } else {
-            ["Press enter to open it and answer.", "Detach to come back here."]
+            ["Press enter to open it and answer.", "Then ctrl+z brings you back here."]
         };
         let boxed = Style::new().bg(t.waiting).fg(t.waiting_text);
         let row = |text: String, style: Style| {
@@ -722,6 +722,7 @@ fn help(frame: &mut Frame, area: Rect) {
     let rows = [
         ("↑ ↓  j k", "move, or scroll the conversation"),
         ("enter", "open the agent, or resume"),
+        ("ctrl+z", "in an agent: back to dogwatch"),
         ("p", "group agents by project or state"),
         ("d", "show what an agent changed"),
         ("←→", "next, previous file of a diff"),

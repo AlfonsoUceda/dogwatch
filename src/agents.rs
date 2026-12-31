@@ -4,8 +4,16 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long Claude Code may take. Listing usually takes less than a second.
+pub const LIST_TIMEOUT: Duration = Duration::from_secs(10);
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -80,15 +88,16 @@ impl Agent {
 pub fn parse(json: &[u8]) -> Result<Vec<Agent>> {
     let mut agents: Vec<Agent> =
         serde_json::from_slice(json).context("unexpected output from `claude agents --json`")?;
+    for a in &mut agents {
+        // Claude Code calls a session that was opened again by its id. Its title says more.
+        a.name.take_if(|name| Some(&*name) == a.id.as_ref());
+    }
     agents.sort_by_key(|a| (a.phase(), std::cmp::Reverse(a.started_at)));
     Ok(agents)
 }
 
 pub fn list(claude: &Path) -> Result<Vec<Agent>> {
-    let out = Command::new(claude)
-        .args(["agents", "--json", "--all"])
-        .stdin(Stdio::null())
-        .output()
+    let out = run(Command::new(claude).args(["agents", "--json", "--all"]), LIST_TIMEOUT)
         .with_context(|| format!("could not run {}", claude.display()))?;
     if !out.status.success() {
         bail!("`claude agents` failed: {}", first_line(&out.stderr));
@@ -128,11 +137,48 @@ fn main_checkout(top: &Path) -> Option<PathBuf> {
 }
 
 pub fn stop(claude: &Path, id: &str) -> Result<()> {
-    let out = Command::new(claude).args(["stop", id]).stdin(Stdio::null()).output()?;
+    let out = run(Command::new(claude).args(["stop", id]), STOP_TIMEOUT)?;
     if !out.status.success() {
         bail!("could not stop {id}: {}", first_line(&out.stderr));
     }
     Ok(())
+}
+
+/// Runs a command to its end, or stops it when it takes too long: a Claude Code that hangs
+/// must not freeze the interface.
+pub fn run(command: &mut Command, timeout: Duration) -> Result<Output> {
+    let deadline = Instant::now() + timeout;
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let stdout = read(child.stdout.take());
+    let stderr = read(child.stderr.take());
+    let left = || deadline.saturating_duration_since(Instant::now());
+    if let (Ok(stdout), Ok(stderr)) = (stdout.recv_timeout(left()), stderr.recv_timeout(left())) {
+        // Both ends are closed, so it is ending, unless it closed them itself.
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Output { status, stdout, stderr });
+            }
+            if left().is_zero() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    bail!("it did not answer within {} seconds", timeout.as_secs())
+}
+
+fn read(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut out);
+        }
+        let _ = send.send(out);
+    });
+    receive
 }
 
 fn first_line(bytes: &[u8]) -> String {
@@ -164,6 +210,24 @@ mod tests {
     fn replied_to_session_counts_as_working() {
         let a = Agent { state: Some("done".into()), status: Some("busy".into()), ..Default::default() };
         assert_eq!(a.phase(), Phase::Working);
+    }
+
+    #[test]
+    fn a_name_that_is_only_the_id_is_no_name() {
+        let json = br#"[{"id":"0b194811","name":"0b194811"},{"id":"1","name":"Fix it"}]"#;
+        let agents = parse(json).unwrap();
+        let names: Vec<_> = agents.iter().map(|a| a.name.as_deref()).collect();
+        assert_eq!(names, [None, Some("Fix it")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gives_up_on_a_command_that_hangs() {
+        let began = Instant::now();
+        let e = run(Command::new("sleep").arg("60"), Duration::from_millis(100)).unwrap_err();
+        assert!(e.to_string().contains("did not answer") && began.elapsed() < Duration::from_secs(20));
+        let out = run(Command::new("sh").args(["-c", "echo hi; exit 3"]), LIST_TIMEOUT).unwrap();
+        assert_eq!((out.status.code(), out.stdout.as_slice()), (Some(3), b"hi\n".as_slice()));
     }
 
     #[test]

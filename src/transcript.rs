@@ -124,6 +124,12 @@ pub fn parse_line(line: &str) -> Option<Entry> {
     Some(entry)
 }
 
+/// The directory that a worktree made by Claude Code belongs to, or the directory itself. Goes by
+/// the path alone, because the worktrees of past sessions are often gone.
+pub fn without_worktree(cwd: &str) -> &str {
+    cwd.split_once("/.claude/worktrees/").map_or(cwd, |(project, _)| project)
+}
+
 /// The folder a session was last working in, from the end of its transcript.
 pub fn last_cwd(path: &Path) -> Option<String> {
     const TAIL: u64 = 512 << 10;
@@ -210,6 +216,13 @@ mod tests {
 
     // Shape taken from a transcript written by Claude Code 2.1.358.
     const USER: &str = r#"{"parentUuid":null,"isSidechain":false,"type":"user","message":{"role":"user","content":"Fix the export"},"uuid":"1","timestamp":"2026-12-31T18:19:30.479Z","cwd":"/tmp/sample","sessionId":"s","version":"2.1.358","gitBranch":"master"}"#;
+
+    #[test]
+    fn a_worktree_belongs_to_its_project() {
+        assert_eq!(without_worktree("/code/shop/.claude/worktrees/brave-fox"), "/code/shop");
+        assert_eq!(without_worktree("/code/shop/.claude/worktrees/brave-fox/src"), "/code/shop");
+        assert_eq!(without_worktree("/code/shop"), "/code/shop");
+    }
 
     #[test]
     fn reads_user_prompt() {

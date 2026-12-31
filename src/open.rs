@@ -1,8 +1,8 @@
 //! Decides how to get back into a conversation without opening it twice.
 
-use crate::agents::Agent;
+use crate::agents::{self, Agent};
 use crate::index::Session;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::process::Command;
 
@@ -32,6 +32,21 @@ pub fn session(claude: &Path, session: &Session, agents: &[Agent]) -> Result<Com
     Ok(cmd)
 }
 
+/// Makes a past session a background agent and attaches to it, so that leaving it returns to
+/// dogwatch: `ctrl+z` in `claude --resume` would suspend both. Returns `None` when Claude Code
+/// does not do it, for example in a folder it was not told to trust yet.
+pub fn in_background(claude: &Path, session: &Session) -> Result<Option<Command>> {
+    let mut cmd = Command::new(claude);
+    cmd.args(["--bg", "--resume", &session.id]).current_dir(&session.cwd);
+    if !agents::run(&mut cmd, agents::LIST_TIMEOUT)?.status.success() {
+        return Ok(None);
+    }
+    let agents = agents::list(claude)?;
+    let started = agents.iter().find(|a| a.id.is_some() && a.session_id.as_deref() == Some(&session.id));
+    let agent = started.context("it runs in the background, but is not in the list of agents yet")?;
+    attach(claude, agent).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -49,6 +64,24 @@ mod tests {
 
     fn args(cmd: Command) -> Vec<String> {
         cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reopens_in_the_background_when_claude_code_can() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let stub = |bg: &str| {
+            let list = r#"[{"id":"b1","sessionId":"s1","cwd":"/","kind":"background"}]"#;
+            let script = format!("#!/bin/sh\n[ \"$1\" = agents ] && echo '{list}' && exit\n{bg}\n");
+            std::fs::write(&claude, script).unwrap();
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        stub(r#"[ "$*" = "--bg --resume s1" ]"#);
+        assert_eq!(args(in_background(&claude, &past("/")).unwrap().unwrap()), ["attach", "b1"]);
+        stub("echo 'Workspace not trusted' >&2; exit 1");
+        assert!(in_background(&claude, &past("/")).unwrap().is_none());
     }
 
     #[test]
