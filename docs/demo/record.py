@@ -21,14 +21,16 @@ import subprocess
 import tempfile
 import termios
 import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import pyte
 from PIL import Image, ImageDraw, ImageFont
 
-COLS, ROWS = 100, 28
+COLS, ROWS = 80, 24
 MINUTE, HOUR, DAY = 60, 3600, 86400
 BACKGROUND, TEXT = "10161f", "d5dde8"
+BAR, KEY = "1a2434", "ffc45c"
 UP, DOWN, ESC, NEXT_MATCH = "\x1b[A", "\x1b[B", "\x1b", "\x0e"
 
 # (name, project, started, fields of `claude agents --json`, conversation)
@@ -67,7 +69,7 @@ AGENTS = [
     ("docs-rewrite", "handbook", 65 * MINUTE, {"kind": "interactive", "status": "idle", "pid": 5}, [
         ("user", "Rewrite the onboarding page for people who have never used the API."),
      ]),
-    ("import-csv-orders", "checkout-api", 2 * HOUR, {"state": "failed"}, [
+    ("import-csv-orders", "storefront", 2 * HOUR, {"state": "failed"}, [
         ("user", "Import the orders in fixtures/orders.csv."),
      ]),
     ("rename-env-vars", "infra", 3 * HOUR, {"state": "done"}, [
@@ -106,7 +108,7 @@ HISTORY = [
         ("user", "Draft the release notes for version 4.2."),
         ("assistant", "Here is a draft, with the new login page first."),
      ]),
-    ("Stay logged in for 30 days", "storefront", "long-sessions", 9 * DAY, [
+    ("Stay logged in longer", "storefront", "long-sessions", 9 * DAY, [
         ("user", "Let people stay logged in for 30 days."),
         ("assistant", "I'll make the session cookie last 30 days, and renew it on each visit."),
         ("Edit", "src/auth/session.ts"),
@@ -115,7 +117,7 @@ HISTORY = [
         ("user", "Prices in yen show two decimals."),
         ("assistant", "Fixed: the number of decimals now comes from the currency."),
      ]),
-    ("Try SQLite for the cache", "storefront", "sqlite-cache", 15 * DAY, [
+    ("Try SQLite as a cache", "storefront", "sqlite-cache", 15 * DAY, [
         ("user", "Would SQLite be faster than files for the cache?"),
         ("assistant", "Yes, about four times faster for small entries in this test."),
      ]),
@@ -153,13 +155,14 @@ fn three_payments_add_up() {
 ]
 
 
+def git(folder, *args):
+    subprocess.run(["git", "-c", "user.name=demo", "-c", "user.email=demo@example.com", *args],
+                   cwd=folder, check=True, capture_output=True)
+
+
 def make_changes(folder):
     """Turns a project into a git repository where an agent is at work."""
-    def git(*args):
-        subprocess.run(["git", "-c", "user.name=demo", "-c", "user.email=demo@example.com", *args],
-                       cwd=folder, check=True, capture_output=True)
-
-    git("init", "-b", "main")
+    git(folder, "init", "-b", "main")
     for step in (1, 2):
         for change in REFUND:
             if change[step] is not None:
@@ -167,9 +170,9 @@ def make_changes(folder):
                 path.parent.mkdir(exist_ok=True)
                 path.write_text(change[step])
         if step == 1:
-            git("add", "-A")
-            git("commit", "-m", "Refunds")
-            git("switch", "-c", "fix/refund-rounding")
+            git(folder, "add", "-A")
+            git(folder, "commit", "-m", "Refunds")
+            git(folder, "switch", "-c", "fix/refund-rounding")
 
 
 # Tokens for the usage screen: session -> (millions in all, days it ran, model, part by subagents)
@@ -202,18 +205,58 @@ def answers(session, last):
                     "usage": {name: int(tokens * share) for name, share in used.items()}}}
 
 
-def make_world(root):
-    """Writes the transcripts and the stand-in, and returns the environment to run in."""
-    now = time.time()
-    home = root / "home"
-    projects = home / ".claude" / "projects" / "demo"
-    projects.mkdir(parents=True)
+class World:
+    """A home directory with made-up sessions, and a stand-in for `claude` that lists the agents."""
 
-    def write(session, project, branch, at, title, messages):
-        cwd = home / "code" / project
+    def __init__(self, root):
+        self.root = root
+        self.home = root / "home"
+        self.projects = self.home / ".claude" / "projects" / "demo"
+        self.projects.mkdir(parents=True)
+        now = time.time()
+
+        self.agents = {}
+        for i, (name, project, ago, fields, messages) in enumerate(AGENTS):
+            cwd = self.add_session(f"agent-{i}", project, "main", now - 60 * (i + 1), name, messages)
+            agent = {"sessionId": f"agent-{i}", "name": name, "cwd": cwd, "kind": "background",
+                     "startedAt": int((now - ago) * 1000)} | fields
+            if agent["kind"] == "background":
+                agent["id"] = f"bg{i}"
+            self.agents[name] = agent
+        for i, (title, project, branch, ago, messages) in enumerate(HISTORY):
+            self.add_session(f"past-{i}", project, branch, now - ago, title, messages)
+        self.checkout = self.home / "code" / "checkout-api"
+        make_changes(self.checkout)
+
+        self.update_agent("fix-refund-rounding")
+        claude = root / "claude"
+        claude.write_text(f'#!/bin/sh\n[ "$1" = agents ] && cat "{root}/agents.json"\n')
+        claude.chmod(0o755)
+        self.env = {
+            "PATH": os.environ["PATH"], "HOME": str(self.home), "XDG_CACHE_HOME": str(root / "cache"),
+            "CLAUDE_CONFIG_DIR": str(self.home / ".claude"), "DOGWATCH_CLAUDE": str(claude),
+            "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8"}
+
+    def add_session(self, session, project, branch, at, title, messages):
+        cwd = self.home / "code" / project
         cwd.mkdir(parents=True, exist_ok=True)
+        self.append(session, [{"type": "ai-title", "aiTitle": title}])
+        self.say(session, messages, str(cwd), branch, at)
+        used = list(answers(session, at))
+        self.append(session, [line for subagent, line in used if not subagent])
+        subagents = self.projects / session / "subagents"
+        subagents.mkdir(parents=True)
+        delegated = [line for subagent, line in used if subagent]
+        (subagents / "agent-1.jsonl").write_text("".join(json.dumps(l) + "\n" for l in delegated))
+        return str(cwd)
+
+    def append(self, session, lines):
+        with open(self.projects / f"{session}.jsonl", "a") as file:
+            file.write("".join(json.dumps(line) + "\n" for line in lines))
+
+    def say(self, session, messages, cwd, branch, at):
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
-        lines = [{"type": "ai-title", "aiTitle": title}]
+        lines = []
         for kind, text in messages:
             if kind in ("user", "assistant"):
                 content = [{"type": "text", "text": text}]
@@ -221,36 +264,19 @@ def make_world(root):
                 key = "command" if kind == "Bash" else "file_path"
                 content = [{"type": "tool_use", "name": kind, "input": {key: text}}]
                 kind = "assistant"
-            lines.append({"type": kind, "cwd": str(cwd), "gitBranch": branch, "timestamp": stamp,
+            lines.append({"type": kind, "cwd": cwd, "gitBranch": branch, "timestamp": stamp,
                           "message": {"role": kind, "content": content}})
-        used = list(answers(session, at))
-        lines += [line for subagent, line in used if not subagent]
-        (projects / f"{session}.jsonl").write_text("".join(json.dumps(l) + "\n" for l in lines))
-        subagents = projects / session / "subagents"
-        subagents.mkdir(parents=True)
-        delegated = [line for subagent, line in used if subagent]
-        (subagents / "agent-1.jsonl").write_text("".join(json.dumps(l) + "\n" for l in delegated))
-        return str(cwd)
+        self.append(session, lines)
 
-    agents = []
-    for i, (name, project, ago, fields, messages) in enumerate(AGENTS):
-        cwd = write(f"agent-{i}", project, "main", now - 60 * (i + 1), name, messages)
-        agent = {"sessionId": f"agent-{i}", "name": name, "cwd": cwd, "kind": "background",
-                 "startedAt": int((now - ago) * 1000)} | fields
-        if agent["kind"] == "background":
-            agent["id"] = f"bg{i}"
-        agents.append(agent)
-    for i, (title, project, branch, ago, messages) in enumerate(HISTORY):
-        write(f"past-{i}", project, branch, now - ago, title, messages)
+    def agent_says(self, name, *messages):
+        agent = self.agents[name]
+        self.say(agent["sessionId"], messages, agent["cwd"], "main", time.time())
 
-    make_changes(home / "code" / "checkout-api")
-    (root / "agents.json").write_text(json.dumps(agents))
-    claude = root / "claude"
-    claude.write_text(f'#!/bin/sh\n[ "$1" = agents ] && cat "{root}/agents.json"\n')
-    claude.chmod(0o755)
-    return {"PATH": os.environ["PATH"], "HOME": str(home), "XDG_CACHE_HOME": str(root / "cache"),
-            "CLAUDE_CONFIG_DIR": str(home / ".claude"), "DOGWATCH_CLAUDE": str(claude),
-            "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8"}
+    def update_agent(self, name, **fields):
+        self.agents[name].update(fields)
+        new = self.root / "agents.new"
+        new.write_text(json.dumps(list(self.agents.values())))
+        new.rename(self.root / "agents.json")
 
 
 class Terminal:
@@ -286,10 +312,20 @@ class Painter:
         self.height = round(size * 1.32)
         self.pad = size
 
-    def paint(self, screen):
+    def paint(self, screen, key, note):
+        """The screen, with a bar below it for the key just pressed and what is going on."""
         w, h, pad = self.width, self.height, self.pad
-        image = Image.new("RGB", (COLS * w + 2 * pad, ROWS * h + 2 * pad), f"#{BACKGROUND}")
+        bottom, bar = ROWS * h + 2 * pad, 2 * h
+        image = Image.new("RGB", (COLS * w + 2 * pad, bottom + bar), f"#{BACKGROUND}")
         draw = ImageDraw.Draw(image)
+        draw.rectangle((0, bottom, image.width, image.height), fill=f"#{BAR}")
+        left, middle = pad + w, bottom + bar // 2
+        if key:
+            width = (len(key) + 2) * w
+            draw.rounded_rectangle((left, middle - h * 0.7, left + width, middle + h * 0.7), 8, f"#{KEY}")
+            draw.text((left + width / 2, middle), key, font=self.bold, fill=f"#{BACKGROUND}", anchor="mm")
+            left += width + w
+        draw.text((left, middle), note, font=self.regular, fill=f"#{TEXT}", anchor="lm")
         for y in range(ROWS):
             for x in range(COLS):
                 cell = screen.buffer[y][x]
@@ -322,21 +358,34 @@ class Painter:
 class Clip:
     """Presses keys and films the result, for one looping GIF."""
 
-    def __init__(self, terminal, painter):
+    def __init__(self, terminal, painter, world):
         self.terminal = terminal
         self.painter = painter
+        self.world = world
         self.frames = []
+        self.key = self.note = ""
 
     def hold(self, seconds):
-        self.frames.append((self.painter.paint(self.terminal.screen), int(seconds * 1000)))
+        image = self.painter.paint(self.terminal.screen, self.key, self.note)
+        self.frames.append((image, int(seconds * 1000)))
 
-    def press(self, keys, hold, settle=0.4):
+    def press(self, keys, hold, note=None, settle=0.4):
+        self.key = NAMES.get(keys, keys)
+        self.note = self.note if note is None else note
         self.terminal.press(keys, settle)
         self.hold(hold)
 
     def type(self, text):
+        self.key = ""
         for letter in text:
-            self.press(letter, 0.12, 0.35)
+            self.terminal.press(letter, 0.35)
+            self.hold(0.12)
+
+    def happen(self, hold, note):
+        """Films what dogwatch shows after something changed. Leaves out the wait for its refresh."""
+        self.key, self.note = "", note
+        self.terminal.wait(2.6)
+        self.hold(hold)
 
     def save(self, path):
         # One palette with the colours of all frames, so that they do not flicker.
@@ -350,53 +399,102 @@ class Clip:
 
 
 def tour(clip):
-    clip.hold(0.7)
-    for _ in range(4):
-        clip.press(DOWN, 0.6)
-    for _ in range(3):
-        clip.press(UP, 0.15)
-    clip.press(UP, 0.6)
-    clip.press("d", 1.8, 1.5)
-    clip.press(ESC, 0.6)
-    clip.press("/", 0.4)
+    world = clip.world
+    clip.press(DOWN, 0.5, "look at each agent")
+    clip.press(DOWN, 0.6)
+    for message in [("Bash", "npm run search:rebuild"),
+                    ("assistant", "The new index has all 48,210 products. Comparing results with the old one."),
+                    ("Bash", "npm run search:compare"),
+                    ("assistant", "Both give the same results. Switching the alias now."),
+                    ("Bash", "npm run search:switch")]:
+        world.agent_says("search-index-rebuild", message)
+        clip.happen(0.7, "it keeps working while you watch")
+    world.agent_says("flaky-login-test", ("assistant", "50 runs in a row pass. Can I push the fix?"))
+    world.update_agent("flaky-login-test", state="blocked", status="waiting", waitingFor="permission prompt")
+    clip.happen(1.3, "another agent needs you, so it moves up")
+    clip.press(UP, 0.4, "go to it")
+    clip.press(UP, 1.5)
+    clip.press("/", 0.5, "search every past session")
     clip.type("session cookie")
-    clip.press(NEXT_MATCH, 0.9)
-    clip.press(NEXT_MATCH, 1.4)
-    clip.press(ESC, 0.4, 0.6)
-    clip.press("u", 1.2)
-    clip.press("\t", 0.8)
-    clip.press(DOWN, 1.8)
+    clip.press(NEXT_MATCH, 0.8, "next match")
+    clip.press(NEXT_MATCH, 1.2)
+    clip.press(ESC, 0.4, "back", 0.6)
+    clip.press("u", 1, "see where your tokens go")
+    clip.press("\t", 0.7, "by project")
+    clip.press(DOWN, 0.7)
+    clip.press(DOWN, 1.5)
 
 
 def diff(clip):
-    clip.hold(0.7)
-    clip.press("d", 1.4, 1.5)
-    for _ in range(2):
-        clip.press(DOWN, 0.3)
-    clip.hold(1)
-    clip.press("\t", 2)
-    clip.press("\t", 0.8)
+    world = clip.world
+    source, tests = world.checkout / REFUND[0][0], world.checkout / REFUND[1][0]
+    before, after = REFUND[0][1], REFUND[0][2]
+    # Go back to when the agent had found the mistake and not fixed it yet.
+    source.write_text(before)
+    tests.unlink()
+    transcript = world.projects / "agent-0.jsonl"
+    transcript.write_text("".join(transcript.read_text().splitlines(keepends=True)[:5]))
+    world.update_agent("fix-refund-rounding", state="working", status="busy", waitingFor=None)
+    clip.terminal.wait(2.6)
+    clip.hold(0.5)
+    source.write_text(before.replace("round(total * share)", "total * share"))
+    clip.press("d", 1.2, "see what the agent changed", 1.5)
+    for text in (before.replace("round(total * share)", "total * share")
+                 .replace("    let sum = parts.sum();\n    round(sum)\n", "    round(parts.sum())\n"), after):
+        source.write_text(text)
+        clip.happen(0.9, "the diff follows the agent as it works")
+    lines = REFUND[1][2].splitlines(keepends=True)
+    for count in range(1, len(lines) + 1):
+        tests.write_text("".join(lines[:count]))
+        clip.happen(0.5, "it adds a test")
+        clip.press(DOWN, 0.4)
+    git(world.checkout, "add", "-A")
+    git(world.checkout, "commit", "-m", "Round refunds once")
+    clip.happen(1.5, "the agent commits")
+    clip.press("\t", 1.8, "back to the list, with the diff beside it")
 
 
 def search(clip):
-    clip.hold(0.5)
-    clip.press("/", 0.4)
+    clip.press("/", 0.5, "search every past session")
     clip.type("session cookie")
-    clip.hold(0.6)
+    clip.hold(0.4)
     for _ in range(4):
-        clip.press(NEXT_MATCH, 0.8)
-    clip.press(DOWN, 1.6)
+        clip.press(NEXT_MATCH, 0.7, "next match")
+    clip.press(DOWN, 1, "next session")
+    clip.press("\x15", 0.3, "search for something else")
+    clip.type("rounding")
+    clip.press(DOWN, 1.2, "next session")
 
 
 def usage(clip):
-    clip.press("u", 0.8)
-    clip.press(DOWN, 0.6)
-    clip.press(DOWN, 0.6)
-    clip.press("\t", 0.8)
+    clip.press("u", 0.8, "tokens by session")
     for _ in range(3):
-        clip.press(DOWN, 0.8)
-    clip.press(UP, 0.3)
-    clip.press(UP, 1.6)
+        clip.press(DOWN, 0.5)
+    clip.press("\t", 0.7, "by project")
+    for _ in range(3):
+        clip.press(DOWN, 0.7)
+    clip.press(UP, 0.4)
+    clip.press(UP, 0.5)
+    clip.press("\r", 1, "the sessions of one project")
+    clip.press(DOWN, 0.6)
+    clip.press(DOWN, 1.4)
+
+
+NAMES = {UP: "↑", DOWN: "↓", ESC: "esc", NEXT_MATCH: "ctrl+n", "\t": "tab", "\r": "enter",
+         "\x15": "ctrl+u"}
+
+
+def film(name, scene, binary, painter, out):
+    with tempfile.TemporaryDirectory() as root:
+        world = World(Path(root))
+        terminal = Terminal(binary, world.env)
+        try:
+            terminal.wait(3)
+            clip = Clip(terminal, painter, world)
+            scene(clip)
+            clip.save(out / f"{name}.gif")
+        finally:
+            terminal.close()
 
 
 def main():
@@ -405,17 +503,12 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--fonts", type=Path, default=Path("/usr/share/fonts/truetype/jetbrains-mono"))
     args = parser.parse_args()
-    painter = Painter(args.fonts, 18)
-    for name, scene in {"demo": tour, "diff": diff, "search": search, "usage": usage}.items():
-        with tempfile.TemporaryDirectory() as root:
-            terminal = Terminal(args.binary.resolve(), make_world(Path(root)))
-            try:
-                terminal.wait(3)
-                clip = Clip(terminal, painter)
-                scene(clip)
-                clip.save(args.out / f"{name}.gif")
-            finally:
-                terminal.close()
+    scenes = {"demo": tour, "diff": diff, "search": search, "usage": usage}
+    with ProcessPoolExecutor() as pool:
+        films = [pool.submit(film, name, scene, args.binary.resolve(), Painter(args.fonts, 22), args.out)
+                 for name, scene in scenes.items()]
+        for done in films:
+            done.result()
 
 
 if __name__ == "__main__":
