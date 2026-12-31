@@ -43,7 +43,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `/` | Search every conversation; `ctrl+n` and `ctrl+p` step through matches |
 | `a` | Ask a question about your past sessions |
 | `u` | Show the tokens used, by session or by project |
-| `n` | Start a background agent |
+| `n` | Start a background agent, from a new prompt or a saved one |
 | `p` | Group the agents by project, or by state again |
 | `d` | Show what an agent changed; `←` and `→` step through the files |
 | `l`, `x` | Show an agent's logs, or stop it (asks first) |
@@ -60,6 +60,18 @@ A project is a git repository with all its worktrees, or a folder outside of one
 where an agent needs you come first. dogwatch remembers your choice.
 
 ![Pressing p to group the agents by project, then a project moving up when one of its agents needs an answer](docs/projects.gif)
+
+## Saved prompts
+
+Press `n` and type a task that you repeat, such as "fix the failing tests". `ctrl+s` saves it.
+The next time, press `n` and then `↓` to go through your saved prompts, add details if you
+like, and press `enter` to start. `ctrl+d` forgets the one you are on.
+
+![Saving a prompt and starting an agent with it, then starting another one from the saved prompt in a different project](docs/prompts.gif)
+
+They work in every project. dogwatch keeps them in `prompts.txt`, one on each line, in your
+user data directory: `~/.local/share/dogwatch/` on Linux and
+`~/Library/Application Support/dogwatch/` on macOS.
 
 ## What an agent changed
 
@@ -188,6 +200,7 @@ Unlike the index, the archive can be the only copy of an old session.
 | `src/archive.rs` | Keeps the optional copies of transcripts, and puts one back to resume it |
 | `src/changes.rs` | Asks git what changed in an agent's folder |
 | `src/pulls.rs` | Asks `gh` about the pull request of each agent |
+| `src/prompts.rs` | Keeps the saved prompts |
 | `src/usage.rs`, `src/usage_ui.rs` | Add up and draw the usage screen |
 | `src/app.rs` | What the screen shows and what each key does |
 | `src/ui.rs`, `src/ui_changes.rs`, `src/theme.rs` | Draw it |
