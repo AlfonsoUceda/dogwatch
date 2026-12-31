@@ -304,6 +304,17 @@ fn starts_at_the_top_until_a_key_is_pressed() {
 }
 
 #[test]
+fn pasted_lines_stay_apart() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.press(KeyCode::Char('/'));
+    for pasted in ["currency\rtotals\r", "currency\r\ntotals\r\n", "currency\ntotals"] {
+        s.press_with(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        s.app.paste(pasted).unwrap();
+        assert_eq!(s.app.query(), "currency totals");
+    }
+}
+
+#[test]
 fn a_worktree_counts_as_its_project() {
     let mut s = Screen::new(80, 24, true, true);
     let mut agents = s.app.agents.clone();

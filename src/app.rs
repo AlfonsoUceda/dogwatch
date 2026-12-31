@@ -436,7 +436,9 @@ impl App {
 
     /// Pasted text never counts as keys, so a newline in it cannot start or open anything.
     pub fn paste(&mut self, text: &str) -> Result<()> {
-        let text = crate::transcript::clean(text).replace('\n', " ");
+        // Terminals send the line breaks of a paste as carriage returns.
+        let lines = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = crate::transcript::printable(lines.trim_matches('\n')).replace('\n', " ");
         if let Dialog::NewAgent { prompt, .. } = &mut self.dialog {
             prompt.push_str(&text);
         } else if let (Dialog::None, true) = (&self.dialog, self.asking) {
