@@ -50,6 +50,21 @@ newest first, and opens each one at the match.
 
 ![A search for "session cookie" with two sessions found and the matches highlighted](docs/search.png)
 
+## Alerts
+
+While dogwatch is open and you are in another window, it alerts you when a background
+agent needs you, finishes or fails. It uses the terminal's own notifications in Ghostty,
+kitty and WezTerm, and `osascript` (macOS) or `notify-send` (Linux) elsewhere. Where none
+of these can work, such as most SSH sessions, it rings the terminal bell.
+
+Choose one yourself with `--notify` or `DOGWATCH_NOTIFY`: `terminal`, `desktop`, `bell` or
+`off`. On macOS, allow notifications for your terminal, or for Script Editor when
+`osascript` is used, in System Settings. In tmux, `set -g focus-events on` stops alerts
+while you are looking at dogwatch.
+
+There are no alerts while you are attached to an agent, or for sessions that are open in
+another terminal.
+
 ## From scripts
 
 ```
@@ -80,6 +95,7 @@ keep more history, raise `cleanupPeriodDays` in your Claude Code settings.
 | `src/app.rs` | What the screen shows and what each key does |
 | `src/ui.rs`, `src/theme.rs` | Draw it |
 | `src/tui.rs` | Event loop, and background refresh every two seconds |
+| `src/notify.rs` | Notices when an agent needs you or ends, and picks how to alert you |
 | `src/open.rs` | Chooses between attaching and resuming, so a conversation is never opened twice |
 
 The sessions in the pictures are made up. `docs/demo/record.py` records them again after
