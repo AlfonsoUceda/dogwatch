@@ -1,0 +1,77 @@
+//! Runs the real binary against a stand-in `claude`, which records how it was called.
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+struct World {
+    dir: tempfile::TempDir,
+}
+
+impl World {
+    fn new() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let work = work.canonicalize().unwrap();
+        fs::create_dir_all(root.join("config/projects/p")).unwrap();
+        for (id, text) in [("past", "Fix the flaky login test"), ("live", "Upgrade the database")] {
+            let line = serde_json::json!({"type": "user", "cwd": work, "gitBranch": "main",
+                "timestamp": "2026-12-31T10:00:00Z", "message": {"content": text}});
+            fs::write(root.join(format!("config/projects/p/{id}.jsonl")), format!("{line}\n")).unwrap();
+        }
+        let agents = serde_json::json!([
+            {"id": "bg1", "sessionId": "live", "cwd": work, "kind": "background", "startedAt": 1,
+             "state": "blocked", "waitingFor": "permission prompt", "name": "db-upgrade", "pid": 1}]);
+        let script =
+            format!("#!/bin/sh\nif [ \"$1\" = agents ]; then echo '{agents}'; else echo \"$PWD|$*\"; fi\n");
+        let world = World { dir };
+        fs::write(world.claude(), script).unwrap();
+        fs::set_permissions(world.claude(), fs::Permissions::from_mode(0o755)).unwrap();
+        world
+    }
+
+    fn claude(&self) -> PathBuf {
+        self.dir.path().join("claude")
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_dogwatch"))
+            .args(args)
+            .env("DOGWATCH_CLAUDE", self.claude())
+            .env("CLAUDE_CONFIG_DIR", self.dir.path().join("config"))
+            .env("HOME", self.dir.path())
+            .env("XDG_CACHE_HOME", self.dir.path().join("cache"))
+            .output()
+            .unwrap()
+    }
+
+    fn stdout(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
+#[test]
+fn lists_agents_and_searches_history() {
+    let w = World::new();
+    let agents = w.stdout(&["agents"]);
+    assert!(agents.starts_with("needs input") && agents.contains("permission prompt"));
+    let found = w.stdout(&["history", "flaky", "log"]);
+    assert!(found.contains("past") && !found.contains("Upgrade"));
+    assert!(w.stdout(&["show", "past"]).contains("[user] Fix the flaky login test"));
+}
+
+#[test]
+fn opens_live_sessions_by_attaching_and_past_ones_by_resuming_in_place() {
+    let w = World::new();
+    let work = w.dir.path().join("work").canonicalize().unwrap();
+    assert_eq!(w.stdout(&["open", "past"]), format!("{}|--resume past\n", work.display()));
+    assert!(w.stdout(&["open", "live"]).ends_with("|attach bg1\n"));
+    assert!(w.stdout(&["open", "bg1"]).ends_with("|attach bg1\n"));
+    assert!(!w.run(&["open", "nope"]).status.success());
+}

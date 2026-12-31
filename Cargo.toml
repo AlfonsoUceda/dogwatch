@@ -1,0 +1,20 @@
+[package]
+name = "dogwatch"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Terminal UI for Claude Code agents: live sessions and searchable history"
+repository = "https://github.com/AlfonsoUceda/dogwatch"
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "7"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,163 @@
+mod agents;
+mod index;
+mod open;
+mod transcript;
+
+use agents::Agent;
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use index::Index;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
+
+/// Watch over your Claude Code agents, live and past
+#[derive(Parser)]
+#[command(version, arg_required_else_help = true)]
+struct Cli {
+    /// Claude Code executable to use
+    #[arg(long, env = "DOGWATCH_CLAUDE", default_value = "claude", global = true)]
+    claude: PathBuf,
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List agents, the ones that need you first
+    Agents,
+    /// List past sessions from every project, newest first
+    History {
+        /// Only sessions that contain all of these words
+        query: Vec<String>,
+        /// Most sessions to print
+        #[arg(short, long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Print a past session, starting near the first match when words are given
+    Show { session: String, query: Vec<String> },
+    /// Attach to an agent, or resume a past session
+    Open { id: String },
+    /// Stop a background agent; its conversation is kept
+    Stop { id: String },
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        // The reader went away, as in `dogwatch history | head`.
+        Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) => {
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("dogwatch: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let mut out = io::stdout().lock();
+    match cli.command {
+        Cmd::Agents => {
+            let agents = agents::list(&cli.claude)?;
+            if agents.is_empty() {
+                writeln!(out, "No agents. Start one with: claude --bg \"your prompt\"")?;
+            }
+            for a in agents {
+                let what = a.waiting_for.as_deref().unwrap_or("");
+                writeln!(
+                    out,
+                    "{:<12} {:<10} {:<9} {:<30} {}  {}",
+                    a.phase().label(),
+                    a.id.as_deref().unwrap_or("-"),
+                    age(a.started_at),
+                    one_line(a.name.as_deref().unwrap_or("(unnamed)"), 30),
+                    one_line(&a.cwd, 60),
+                    one_line(what, 40),
+                )?;
+            }
+        }
+        Cmd::History { query, limit } => {
+            for s in history()?.search(&query.join(" "))?.into_iter().take(limit) {
+                writeln!(
+                    out,
+                    "{}  {:<9} {}\n    {} {}",
+                    s.id,
+                    age(s.updated_at),
+                    one_line(&s.title, 70),
+                    s.cwd,
+                    s.branch
+                )?;
+            }
+        }
+        Cmd::Show { session, query } => {
+            let index = history()?;
+            let s = index.by_id(&session)?.with_context(|| format!("no session {session}"))?;
+            let (messages, hit) = index.messages(s.row, &query.join(" "))?;
+            for m in &messages[hit.unwrap_or(0)..] {
+                writeln!(out, "[{}] {}\n", m.role.as_str(), m.text)?;
+            }
+        }
+        Cmd::Open { id } => {
+            let agents = agents::list(&cli.claude)?;
+            let is = |a: &&Agent| a.id.as_deref() == Some(&id);
+            let cmd = match agents.iter().find(is) {
+                Some(agent) => open::attach(&cli.claude, agent)?,
+                None => match history()?.by_id(&id)? {
+                    Some(s) => open::session(&cli.claude, &s, &agents)?,
+                    None => bail!("no agent or session {id}"),
+                },
+            };
+            drop(out);
+            hand_over(cmd)?;
+        }
+        Cmd::Stop { id } => {
+            agents::stop(&cli.claude, &id)?;
+            writeln!(out, "Stopped {id}")?;
+        }
+    }
+    Ok(())
+}
+
+fn history() -> Result<Index> {
+    let config = match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => dirs::home_dir().context("no home directory")?.join(".claude"),
+    };
+    let projects = config.join("projects");
+    let mut index = Index::open(&index::default_path(&projects)?, &projects)?;
+    index.refresh()?;
+    Ok(index)
+}
+
+/// Replaces this process, so that Claude Code gets the terminal and its signals directly.
+#[cfg(unix)]
+fn hand_over(mut cmd: Command) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    Err(cmd.exec()).context("could not start claude")
+}
+
+#[cfg(not(unix))]
+fn hand_over(mut cmd: Command) -> Result<()> {
+    let status = cmd.status().context("could not start claude")?;
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+fn one_line(text: &str, width: usize) -> String {
+    let text = transcript::clean(text).replace('\n', " ");
+    if text.chars().count() <= width {
+        return text;
+    }
+    text.chars().take(width - 1).chain(['…']).collect()
+}
+
+fn age(at_ms: i64) -> String {
+    let minutes = (chrono::Utc::now().timestamp_millis() - at_ms).max(0) / 60_000;
+    match minutes {
+        0 => "now".into(),
+        1..60 => format!("{minutes}m ago"),
+        60..1440 => format!("{}h ago", minutes / 60),
+        _ => format!("{}d ago", minutes / 1440),
+    }
+}
