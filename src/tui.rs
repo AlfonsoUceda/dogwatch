@@ -1,12 +1,13 @@
 //! The event loop: owns the terminal, and keeps the slow work on other threads.
 
 use crate::agents::{self, Agent, Phase};
+use crate::app::line::{self, Line};
 use crate::app::{Action, App, Notice, Task, Tone};
 use crate::archive;
 use crate::ask::{self, Running, Step};
 use crate::changes::{self, Changes, Target};
 use crate::clipboard;
-use crate::index::{self, Index};
+use crate::index::{self, Index, Session};
 use crate::modes::{self, Mode, Switched};
 use crate::notify::{self, Channel, Route, Watch};
 use crate::prompts;
@@ -91,6 +92,7 @@ pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Ind
     let writer = open_index()?;
     let mut app = App::new(claude.clone(), index, home, here.to_string_lossy().into_owned());
     app.prompts = prompts::default_path();
+    app.line = Line::open(line::default_folder());
     app.reload()?;
 
     // While Claude Code has the terminal, ctrl+c there must not end dogwatch. A handler
@@ -154,6 +156,13 @@ pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Ind
     if context.quit.load(Ordering::Relaxed) {
         wait_for(&jobs);
     }
+    let waiting = match context.app.in_line_count() {
+        0 => String::new(),
+        1 => "1 message waits in line. dogwatch sends it once you open it again.\n".into(),
+        n => format!("{n} messages wait in line. dogwatch sends them once you open it again.\n"),
+    };
+    // The terminal can be gone by now.
+    let _ = io::stdout().write_all(waiting.as_bytes());
     result
 }
 
@@ -328,7 +337,13 @@ impl Loop {
                     }
                     Update::Replied(answer, result) => {
                         self.leaving &= result.is_ok();
+                        let alone = answer.is_by_itself() && !self.focused;
                         self.app.replied(answer, result);
+                        if let Some(notice) =
+                            self.app.notice.as_ref().filter(|n| alone && n.tone == Tone::Failed)
+                        {
+                            self.alert(notice.text.clone())?;
+                        }
                     }
                     Update::Started(task, result) => {
                         self.leaving &= result.is_ok();
@@ -388,6 +403,12 @@ impl Loop {
                 self.app.reload()?;
                 last_reload = Instant::now();
                 stale = false;
+                drawn = None;
+            }
+            if !self.leaving
+                && let Action::Reply(answer, past) = self.app.next_in_line()
+            {
+                self.deliver(answer, past);
                 drawn = None;
             }
             self.set_pace();
@@ -473,13 +494,7 @@ impl Loop {
                             Update::Switched(session, done)
                         });
                     }
-                    Action::Reply(answer, past) => {
-                        self.app.notice = Some(Notice::ongoing("Sending…"));
-                        self.change(move |claude| {
-                            let result = answer.send(claude, past.as_ref());
-                            Update::Replied(answer, result)
-                        });
-                    }
+                    Action::Reply(answer, past) => self.reply(answer, past),
                     Action::Ask { question, earlier } => self.ask(&question, &earlier)?,
                     Action::Copy(text) => {
                         let send = self.send.clone();
@@ -512,6 +527,18 @@ impl Loop {
             }
         }
         Ok(())
+    }
+
+    fn reply(&mut self, answer: Answer, past: Option<Session>) {
+        self.app.notice = Some(Notice::ongoing("Sending…"));
+        self.deliver(answer, past);
+    }
+
+    fn deliver(&self, answer: Answer, past: Option<Session>) {
+        self.change(move |claude| {
+            let result = answer.send(claude, past.as_ref());
+            Update::Replied(answer, result)
+        });
     }
 
     /// Lists the agents less often while nobody is here, and right away when somebody is back.
@@ -558,7 +585,7 @@ impl Loop {
         }
         self.listed_at = Some(began);
         if let Ok(agents) = &listed
-            && let Some(text) = self.watch.update(agents)
+            && let Some(text) = self.watch.update(agents, |a| self.app.goes_on(a))
             && alert
         {
             self.alert(text)?;

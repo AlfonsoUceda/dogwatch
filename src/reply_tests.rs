@@ -183,7 +183,6 @@ fn leaves_other_prompts_to_claude_code() {
     let prompt = Agent { waiting_for: Some("sandbox request".into()), ..waiting(None) };
     assert!(refused(&prompt).contains("Press c"));
     assert!(refused(&Agent { id: None, ..waiting(None) }).contains("another terminal"));
-    assert!(refused(&Agent { state: Some("working".into()), ..waiting(None) }).contains("still working"));
 
     let plan = r#"{"session_id":"s1","tool_name":"ExitPlanMode","tool_input":{"plan":"x"}}"#;
     let dir = tempfile::tempdir().unwrap();
