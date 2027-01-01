@@ -918,7 +918,11 @@ fn usage_by_session_and_project() {
     let text = s.text();
     assert!(text.contains("PROJECTS") && text.contains("~/code/checkout-api · 2 sessions\n"), "{text}");
     assert!(matches!(s.press(KeyCode::Enter), Action::None));
-    assert!(s.text().contains("usage · checkout-api"));
+    // Agents that need you are counted here too, also in a narrow window.
+    assert!(s.text().contains("dogwatch   2 need you   usage · checkout-api"));
+    s.terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+    assert!(s.text().contains("2 need you"));
+    s.terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     s.press(KeyCode::Esc);
     assert!(s.text().contains("▌ checkout-api"));
     s.press(KeyCode::Esc);
@@ -947,7 +951,8 @@ fn frames_the_side_that_the_keys_go_to() {
     s.press(KeyCode::Tab);
     assert_eq!(look(&mut s), list);
     // What you type goes to the right side, except for a search.
-    for (key, side) in [('n', right), ('?', right), ('x', list)] {
+    let help = (right.0, right.1, right.2, right.3, right.4, t.working);
+    for (key, side) in [('n', right), ('?', help), ('x', list)] {
         s.press(KeyCode::Char(key));
         assert_eq!(look(&mut s), side, "{key}");
         s.press(KeyCode::Esc);
@@ -1055,10 +1060,6 @@ fn shows_the_pull_request_of_an_agent() {
     s.press(KeyCode::Down);
     assert!(matches!(s.press(KeyCode::Char('o')), Action::None));
     assert!(s.text().contains("It has no pull request to open."));
-    // The whole help still fits.
-    s.press(KeyCode::Char('?'));
-    assert!(s.text().contains("- stopped"));
-    s.press(KeyCode::Esc);
     // With an answer to give as well, the keys that matter most stay.
     let mut agents = s.app.agents.clone();
     agents[0].waiting_for = None;
@@ -1094,18 +1095,28 @@ fn answers_a_permission_from_the_list() {
     let expected = r#"
  Answer fix-refund-rounding
 
- Wants to run a command
+ you    Refunds are a cent off on split
+        payments. Find out why and fix it.
 
+ claude Each line is rounded, then the sum is
+        rounded again. I will round once, at
+        the end.
+
+ tool   Edit  src/refund.rs
+ tool   Bash  cargo test refund
+
+ claude Tests pass. Pushing the branch.
+
+  ! Wants to run a command
   git push origin fix/refund
 
  Push the branch
 
- y allow it once
- n say no
+ y allow it once   n say no
 "#
     .trim_start_matches('\n');
     let text = s.text();
-    let pane: Vec<&str> = text.lines().skip(2).take(10).map(|l| l.split('┃').nth(1).unwrap()).collect();
+    let pane: Vec<&str> = text.lines().skip(2).take(20).map(|l| l.split('┃').nth(1).unwrap()).collect();
     let pane: String = pane.iter().map(|l| format!("{}\n", l.trim_end())).collect();
     assert_eq!(pane, expected, "\n{text}");
     assert!(matches!(s.press(KeyCode::Char('y')), Action::Reply(..)));
@@ -1116,6 +1127,11 @@ fn answers_a_permission_from_the_list() {
     s.press(KeyCode::Char('r'));
     let text = s.text();
     assert!(text.contains("more lines") && text.contains("read the rest first"), "{text}");
+    // It starts at the command, and what led to it is above.
+    assert!(text.lines().nth(4).unwrap().contains("! Wants to run a command"), "{text}");
+    s.press(KeyCode::Up);
+    s.press(KeyCode::Up);
+    assert!(s.text().lines().nth(4).unwrap().contains("Pushing the branch."));
     assert!(matches!(s.press(KeyCode::Char('y')), Action::None));
     for _ in 0..5 {
         s.press(KeyCode::PageDown);
@@ -1154,7 +1170,7 @@ fn an_answer_that_was_not_delivered_can_be_sent_again() {
     s.press(KeyCode::Esc);
     s.press(KeyCode::Char('?'));
     let text = s.text();
-    assert!(text.contains("- stopped") && text.contains("answer, or write to continue it"), "{text}");
+    assert!(text.contains("answer, or write to it"), "{text}");
 }
 
 /// The conversation from a line on, without the list beside it.
@@ -1512,7 +1528,7 @@ fn copies_what_the_mouse_was_dragged_over() {
     assert_eq!(text, "Bash  cargo build --release --locked --target x86_64-unknown-linux-musl");
     // A click chooses the message, and copies nothing.
     let text = s.text();
-    let y = text.lines().position(|l| l.contains("It runs.")).unwrap() as u16;
+    let y = text.lines().position(|l| l.contains("claude It runs.")).unwrap() as u16;
     s.mouse(MouseEventKind::Down(MouseButton::Left), (50, y));
     assert!(matches!(s.mouse(MouseEventKind::Up(MouseButton::Left), (50, y)), Action::None));
     assert_eq!(s.app.chosen_message().unwrap().text, "It runs.");
@@ -1918,6 +1934,89 @@ fn nothing_is_allowed_where_there_is_no_room_to_show_it() {
     assert!(!s.text().contains("git push"), "{}", s.text());
     assert!(matches!(s.press(KeyCode::Char('y')), Action::None));
     assert!(matches!(s.app.dialog, crate::app::Dialog::Reply(_)));
+}
+
+#[test]
+fn shows_what_a_working_agent_does_when_there_is_room() {
+    let steps = |s: &mut Screen| s.text().lines().filter(|l| l.starts_with("    Bash  cargo bu")).count();
+    let mut s = Screen::new(80, 24, true, true);
+    let mut agents = s.app.agents.clone();
+    agents[2].session_id = Some("search".into());
+    s.app.set_agents(Ok(agents.clone())).unwrap();
+    s.say("search", &[("user", "Rebuild it"), ("Bash", "cargo build")]);
+    assert_eq!(steps(&mut s), 1, "{}", s.text());
+    // The list would not fit, and the agents matter more.
+    s.terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+    assert_eq!(steps(&mut s), 0, "{}", s.text());
+    // Without the signs of Markdown, and not what you said.
+    s.terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    s.say("search", &[("assistant", "**Done** with `it`")]);
+    assert!(s.text().contains("    Done with it"));
+    s.say("search", &[("user", "Thank you")]);
+    assert!(!s.text().contains("    Thank you"));
+}
+
+#[test]
+fn says_what_is_above_and_below_the_list() {
+    let mut s = Screen::new(80, 12, true, true);
+    let edge = |s: &mut Screen, y: usize| {
+        let text = s.text();
+        text.lines().nth(y).unwrap().split(['┱', '┲', '┹', '┺']).next().unwrap().to_string()
+    };
+    assert_eq!(edge(&mut s, 1), "━".repeat(33));
+    assert!(edge(&mut s, 10).contains(" ↓ 3 more "), "{}", s.text());
+    s.press(KeyCode::End);
+    assert!(edge(&mut s, 1).contains(" ↑ 2 need you "), "{}", s.text());
+    assert_eq!(edge(&mut s, 10), "━".repeat(33));
+}
+
+#[test]
+fn says_that_an_agent_failed() {
+    let mut s = Screen::new(80, 24, true, true);
+    while s.app.current().unwrap().name != "import-csv-orders" {
+        s.press(KeyCode::Down);
+    }
+    let text = s.text();
+    assert!(text.contains("✕ It failed") && text.contains("Press l to read its logs."), "{text}");
+    let keys = text.lines().last().unwrap();
+    assert!(keys.contains("l logs") && !keys.contains("x stop") && keys.contains("? help"), "{keys}");
+}
+
+#[test]
+fn every_key_of_the_help_can_be_read() {
+    for (w, h) in [(80, 24), (80, 12), (40, 10), (120, 36)] {
+        let mut s = Screen::new(w, h, true, true);
+        s.press(KeyCode::Char('?'));
+        let mut seen = s.text();
+        for _ in 0..50 {
+            s.press(KeyCode::Down);
+            seen += &s.text();
+        }
+        for what in ["answer, or write to it", "choose lines", "tokens used", "agents keep", "- stopped", "◇"]
+        {
+            assert!(seen.contains(what), "{what} at {w}x{h}\n{seen}");
+        }
+        s.press(KeyCode::Char('j'));
+        assert!(matches!(s.app.dialog, Dialog::None));
+    }
+}
+
+#[test]
+fn only_what_needs_you_is_yellow_at_the_bottom() {
+    use crate::app::Notice;
+    let mut s = Screen::new(80, 24, true, true);
+    let t = theme();
+    for (notice, sign, color) in [
+        (Notice::done("Copied."), "✓", t.done),
+        (Notice::error("No room."), "✕", t.failed),
+        (Notice::long(Tone::NeedsYou, "Do you trust it?"), "!", t.attention),
+        (Notice::brief("Nothing to do."), "N", t.text),
+    ] {
+        s.app.notice = Some(notice);
+        s.text();
+        let cell = &s.terminal.backend().buffer()[(1, 23)];
+        assert_eq!((cell.symbol(), cell.fg), (sign, color));
+    }
 }
 
 #[test]

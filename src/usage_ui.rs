@@ -2,7 +2,7 @@
 
 use crate::app::App;
 use crate::theme::theme;
-use crate::ui::{bold, dim, ends, fit, folder, hints, plain};
+use crate::ui::{bold, dim, ends, fit, folder, hints, name_and_waiting, plain};
 use crate::usage::{Entry, Key, Period, Summary, percent, short};
 use chrono::{Days, NaiveDate};
 use ratatui::Frame;
@@ -16,7 +16,8 @@ const ENTRY: usize = 3;
 
 pub fn header(frame: &mut Frame, app: &App, area: Rect) {
     let Some(usage) = &app.usage else { return };
-    let mut left = vec![Span::styled("dogwatch", bold(plain())), Span::styled("   usage", plain())];
+    let mut left = name_and_waiting(app);
+    left.push(Span::styled("   usage", plain()));
     if let Some(project) = &usage.project {
         left.push(Span::styled(format!(" · {}", folder(project)), plain()));
     }
@@ -24,7 +25,11 @@ pub fn header(frame: &mut Frame, app: &App, area: Rect) {
         "reading history…".into()
     } else {
         let total = usage.entries(app.now.date_naive())[0].tokens;
-        format!("{} · {} tokens", usage.period.label(), short(total))
+        let tokens = format!("{} tokens", short(total));
+        let all = format!("{} · {tokens}", usage.period.label());
+        // In a narrow window, what needs you matters more than the period.
+        let used: usize = left.iter().take(2).map(Span::width).sum();
+        if used + 1 + Span::raw(&all).width() > area.width as usize { tokens } else { all }
     };
     frame.render_widget(ends(left, vec![Span::styled(right, dim())], area.width as usize), area);
 }
@@ -184,7 +189,10 @@ pub fn detail(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::default());
         lines.extend(models.iter().map(|(name, n)| measure(name, *n, total, width)));
         if summary.subagents > 0 && lines.len() < height {
-            lines.push(measure("by subagents", summary.subagents, total, width));
+            // Without a bar: these tokens are in the ones of the models already.
+            let (tokens, part) = (short(summary.subagents), percent(summary.subagents, total));
+            let text = format!("of these, {tokens} by subagents ({part})");
+            lines.push(Line::from(fit(vec![Span::styled(text, dim())], width)));
         }
     }
     let room = height.saturating_sub(lines.len() + 1);

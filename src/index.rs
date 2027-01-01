@@ -43,6 +43,13 @@ pub struct Message {
     pub text: String,
 }
 
+impl Message {
+    /// Whether it is a call of this tool, whose name comes first in the text.
+    pub fn is_call_of(&self, tool: &str) -> bool {
+        self.role == Role::Tool && self.text.split_whitespace().next() == Some(tool)
+    }
+}
+
 /// A session that `Index::find` returned.
 pub struct Found {
     pub session: Session,
@@ -529,6 +536,15 @@ impl Index {
         let rows =
             q.query_map(params![session, after], |r| Ok((r.get(0)?, Role::parse(&r.get::<_, String>(1)?))))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// What Claude said or did last, unless a message from you came after it.
+    pub fn latest(&self, session: i64) -> Result<Option<(Role, String)>> {
+        let mut q = self
+            .db
+            .prepare_cached("SELECT role, text FROM messages WHERE session = ? ORDER BY id DESC LIMIT 1")?;
+        let last = q.query_row([session], |r| Ok((Role::parse(&r.get::<_, String>(0)?), r.get(1)?)));
+        Ok(last.optional()?.filter(|(role, _)| *role != Role::User))
     }
 
     /// Part of a conversation: the end of it, or the part around one message.
