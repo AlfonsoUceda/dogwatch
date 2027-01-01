@@ -505,7 +505,7 @@ class Clip:
         self.key = "paste"
         text = self.world.clipboard.read_text()
         self.note = text if len(text) < 68 else text[:66] + "…"
-        self.note = self.note.replace("\n", " ↵ ")
+        self.note = self.note.replace("\n", "\\n")
         self.hold(hold)
 
     def happen(self, hold, note, wait=2.6):
