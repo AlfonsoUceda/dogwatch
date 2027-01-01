@@ -5,7 +5,7 @@
 use serde_json::Value;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -166,14 +166,23 @@ pub fn last_cwd(path: &Path) -> Option<String> {
 /// Whether the session belongs to a worktree that Claude Code made, which it goes back to when it
 /// is resumed. `None` if it never entered one.
 pub fn in_worktree(path: &Path) -> Option<bool> {
+    last_worktree(path).map(|session| !session.is_null())
+}
+
+/// The worktree that Claude Code made for the session, if it is still in one.
+pub fn worktree(path: &Path) -> Option<PathBuf> {
+    last_worktree(path)?["worktreePath"].as_str().map(PathBuf::from)
+}
+
+fn last_worktree(path: &Path) -> Option<Value> {
     const MARK: &[u8] = b"\"worktree-state\"";
     let lines = BufReader::new(File::open(path).ok()?).split(b'\n').map_while(Result::ok);
     let states = lines.filter(|line| line.windows(MARK.len()).take(200).any(|w| w == MARK));
-    let inside = states.filter_map(|line| {
-        let v: Value = serde_json::from_slice(&line).ok()?;
-        (v["type"] == "worktree-state").then(|| !v["worktreeSession"].is_null())
+    let sessions = states.filter_map(|line| {
+        let mut v: Value = serde_json::from_slice(&line).ok()?;
+        (v["type"] == "worktree-state").then(|| v["worktreeSession"].take())
     });
-    inside.last()
+    sessions.last()
 }
 
 /// The pull request that Claude Code linked to a session last, looking only at what comes after

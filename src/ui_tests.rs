@@ -343,7 +343,7 @@ fn removing(s: &mut Screen) -> (crate::app::Removal, crate::remove::Loss) {
     let Action::Remove(of, None) = s.press(KeyCode::Char('y')) else { panic!("did not remove") };
     assert_eq!(of.id, "a6");
     let files = (1..30).map(|i| format!("src/part{i}.rs")).collect();
-    (of, crate::remove::Loss::sample(files, vec!["0a8236f Rename the variables".into()]))
+    (of, crate::remove::Loss::sample(files, vec![".env".into()], vec!["0a8236f Rename the variables".into()]))
 }
 
 #[test]
@@ -369,7 +369,7 @@ fn work_is_deleted_only_with_a_key_of_its_own() {
         let (of, loss) = removing(&mut s);
         s.app.removed(of, Ok(Removed::Loses(loss)));
         let text = s.text();
-        for part in ["you lose 29", "src/part1.rs", "and more", "ctrl+x delete for good"] {
+        for part in ["you lose 29", "git ignores", "src/part1.rs", "and more", "ctrl+x delete for good"] {
             assert!(text.contains(part), "{part}: {text}");
         }
         assert!(matches!(s.press(key), Action::None));

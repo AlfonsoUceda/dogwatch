@@ -215,6 +215,7 @@ pub struct Removal {
     /// Its key in the list.
     pub key: String,
     pub name: String,
+    pub transcript: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -1781,7 +1782,8 @@ impl App {
         match item.agent.as_ref().map(|a| (a.id.clone(), item.group)) {
             Some((Some(id), Group::Finished)) => {
                 let name = item.name.replace('\n', " ");
-                self.dialog = Dialog::Remove(Removal { id, key: item.key.clone(), name });
+                let transcript = item.session.as_ref().and_then(|s| self.index.transcript(s.row).ok());
+                self.dialog = Dialog::Remove(Removal { id, key: item.key.clone(), name, transcript });
             }
             None => {
                 self.say("It is not running.".into());

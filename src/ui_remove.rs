@@ -18,7 +18,9 @@ pub fn draw(frame: &mut Frame, dialog: &Dialog, area: Rect) {
     };
     let mut lines = wrap(format!("If you remove {}, you lose {}.", of.name, loss.describe()), attention);
     let mut rows = Vec::new();
-    for (title, entries) in [("Not committed", &loss.files), ("Not pushed", &loss.commits)] {
+    for (title, entries) in
+        [("Not committed", &loss.files), ("Ignored by git", &loss.ignored), ("Not pushed", &loss.commits)]
+    {
         if !entries.is_empty() {
             rows.push(Line::default());
             rows.push(Line::styled(title, dim()));

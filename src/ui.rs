@@ -341,9 +341,10 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             hints(&keys)
         }
         (Dialog::Reply(reply), _) => reply::keys(reply),
-        (Dialog::Discard { of, .. }, _) => {
+        (Dialog::Discard { of, loss }, _) => {
             let mut keys = vec![("ctrl+x", "delete for good"), ("any other key", "keep it")];
-            if app.can_look(of) {
+            // The diff leaves out what git ignores.
+            if app.can_look(of) && !(loss.files.is_empty() && loss.commits.is_empty()) {
                 keys.insert(1, ("d", "see the changes"));
             }
             hints(&keys)

@@ -4,6 +4,7 @@
 
 use crate::transcript;
 use anyhow::{Context, Result, bail};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -140,6 +141,98 @@ pub fn own_branch(target: &Target) -> Option<PathBuf> {
 pub fn is_own_worktree(dir: &Path) -> bool {
     let made = dir.parent().is_some_and(|p| p.ends_with(".claude/worktrees"));
     made && checkout(dir).is_ok_and(|c| c.linked && c.top.canonicalize().is_ok_and(|top| top == dir))
+}
+
+/// The entries that git ignores in a worktree, except for the ones that are the same in the main
+/// checkout, where Claude Code can have copied them from. Ends folders with a slash.
+pub fn ignored(worktree: &Path) -> Result<Vec<String>> {
+    let args = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"];
+    let out = git(worktree, &args)?;
+    // A bare repository has no files to compare with.
+    let common = checkout(worktree)?.repository;
+    let main = common.parent().filter(|_| common.ends_with(".git"));
+    let listed: Vec<PathBuf> = out.split(|b| *b == 0).filter(|p| !p.is_empty()).map(bytes_to_path).collect();
+    // Git can list a folder and also what is in it.
+    let known: HashSet<&Path> = listed.iter().map(PathBuf::as_path).collect();
+    let inside = |path: &Path| path.ancestors().skip(1).any(|p| known.contains(p));
+    let paths = listed.iter().filter(|path| !inside(path));
+    let paths = paths.filter(|path| !can_be_made_again(path));
+    let own = paths.filter(|path| !is_copy(&worktree.join(path), main.map(|m| m.join(path)).as_deref()));
+    Ok(own.map(|path| transcript::clean(&path.to_string_lossy())).collect())
+}
+
+/// Whether a path is what tools leave behind and make again: packages, builds, caches and logs.
+fn can_be_made_again(path: &Path) -> bool {
+    const FOLDERS: &[&str] = &[
+        "target",
+        "node_modules",
+        "bower_components",
+        "vendor",
+        "Pods",
+        "DerivedData",
+        "dist",
+        "build",
+        "out",
+        "coverage",
+        "htmlcov",
+        "venv",
+        ".venv",
+        "__pycache__",
+        ".tox",
+        ".nox",
+        ".gradle",
+        ".next",
+        ".nuxt",
+        ".turbo",
+        ".svelte-kit",
+        ".parcel-cache",
+        ".cache",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".terraform",
+        ".bundle",
+    ];
+    const FILES: &[&str] = &[".DS_Store", "Thumbs.db", ".eslintcache", ".coverage"];
+    const ENDINGS: &[&str] = &["pyc", "log", "tsbuildinfo"];
+    let is = |name: Option<&std::ffi::OsStr>, of: &[&str]| {
+        name.and_then(|n| n.to_str()).is_some_and(|n| of.contains(&n))
+    };
+    // Git ends folders with a slash. A file can have the name of such a folder too.
+    let folder = path.to_string_lossy().ends_with('/');
+    let parents = path.ancestors().skip(usize::from(!folder));
+    parents.into_iter().any(|p| is(p.file_name(), FOLDERS))
+        || !folder && (is(path.file_name(), FILES) || is(path.extension(), ENDINGS))
+}
+
+/// Whether deleting something loses nothing, because `other` is the same or it is only a link.
+fn is_copy(path: &Path, other: Option<&Path>) -> bool {
+    /// Larger files count as different, to be quick.
+    const MOST: u64 = 16 << 20;
+    let Ok(kind) = fs::symlink_metadata(path) else { return false };
+    if kind.is_symlink() {
+        return true;
+    }
+    if kind.is_dir() {
+        let Ok(mut entries) = fs::read_dir(path) else { return false };
+        return entries.all(|entry| {
+            entry.is_ok_and(|e| {
+                let name = e.file_name();
+                let inner = if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    // With the slash that git gives folders.
+                    Path::new(&name).join("")
+                } else {
+                    PathBuf::from(&name)
+                };
+                can_be_made_again(&inner) || is_copy(&e.path(), other.map(|o| o.join(&name)).as_deref())
+            })
+        });
+    }
+    let same_size = |o: &&Path| fs::metadata(o).is_ok_and(|m| m.is_file() && m.len() == kind.len());
+    let Some(other) = other.filter(same_size).filter(|_| kind.is_file() && kind.len() <= MOST) else {
+        return false;
+    };
+    matches!((fs::read(path), fs::read(other)), (Ok(a), Ok(b)) if a == b)
 }
 
 struct Checkout {

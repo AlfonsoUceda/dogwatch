@@ -194,15 +194,16 @@ still has them, until you remove them.
 Claude Code made for it goes with it. The conversation stays in your history, where `r` continues it in
 the project's main folder.
 
-If the worktree has changes that are not committed, or commits that are not pushed, nothing is removed
-yet. dogwatch shows what you would lose. Only `ctrl+x` deletes it then, `d` shows the changes, and
-any other key keeps everything.
+If the worktree has changes that are not committed, commits that are not pushed, or files that git
+ignores, nothing is removed yet. dogwatch shows what you would lose. Only `ctrl+x` deletes it then, `d`
+shows the changes, and any other key keeps everything.
 
 A message that waits for the agent, and comments on its changes that you did not send, go to its
 conversation in your history. `r` brings them back there.
 
-Files that git ignores, such as `.env`, are deleted without a warning when there is nothing else to
-lose. Claude Code does not count them as changes.
+Of the files that git ignores, such as `.env`, dogwatch leaves out copies of files in the main folder
+of the project, and what tools make again: packages, builds, caches and logs, such as `target`
+and `node_modules`.
 
 ## Start an agent in another project
 
