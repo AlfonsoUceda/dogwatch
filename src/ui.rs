@@ -30,6 +30,9 @@ mod skills;
 
 /// Below this width the two panes do not fit side by side, so one is shown at a time.
 const NARROW: u16 = 64;
+/// A project with this many agents shows their states as titles. In smaller ones the symbols
+/// are enough, and titles would take as much room as the agents.
+const STATE_TITLES: usize = 4;
 /// Below this width, reading a diff takes the whole window.
 const DIFF_ALONE: u16 = 140;
 /// Width of the speaker column in the conversation.
@@ -196,7 +199,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
     if let Some(notice) = &app.notice {
-        let line = fit(vec![Span::styled(notice.clone(), attention)], area.width as usize);
+        let line = fit(vec![Span::styled(notice.text.clone(), attention)], area.width as usize);
         frame.render_widget(Line::from(line), area);
         return;
     }
@@ -372,6 +375,25 @@ fn pull_style(pull: &Pull) -> Style {
     })
 }
 
+fn state_title(group: Group) -> (&'static str, Style) {
+    let t = theme();
+    match group {
+        Group::NeedsYou => ("NEEDS YOU", Style::new().fg(t.attention)),
+        Group::Working => ("WORKING", Style::new().fg(t.working)),
+        Group::Idle => ("IDLE", dim()),
+        Group::Elsewhere => ("OPEN IN ANOTHER TERMINAL", dim()),
+        Group::Finished => ("FINISHED", dim()),
+        Group::History => ("HISTORY", dim()),
+    }
+}
+
+/// Whether the project of an agent is large and mixed enough to title the states in it.
+fn has_state_titles(app: &App, item: &Item) -> bool {
+    let Some(project) = &item.project else { return false };
+    let states = || app.items.iter().filter(|i| i.project.as_ref() == Some(project)).map(|i| i.group);
+    states().count() >= STATE_TITLES && states().any(|group| group != item.group)
+}
+
 fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     let t = theme();
     let width = area.width as usize;
@@ -408,6 +430,7 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     }
 
     let mut section = None;
+    let mut state = None;
     for (i, item) in app.items.iter().enumerate() {
         let start = rows.len();
         let day = item.session.as_ref().filter(|_| app.history).map(|s| app.day(s.updated_at));
@@ -415,14 +438,10 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         if app.search.is_none() && !app.asking && section != here {
             let first = section.is_none();
             section = here;
-            let (title, style) = match (&item.project, item.group) {
+            let (title, style) = match (&item.project, &day) {
                 (Some(project), _) => (project.as_str(), plain()),
-                (_, Group::NeedsYou) => ("NEEDS YOU", Style::new().fg(t.attention)),
-                (_, Group::Working) => ("WORKING", Style::new().fg(t.working)),
-                (_, Group::Idle) => ("IDLE", dim()),
-                (_, Group::Elsewhere) => ("OPEN IN ANOTHER TERMINAL", dim()),
-                (_, Group::Finished) => ("FINISHED", dim()),
-                (_, Group::History) => (day.as_deref().unwrap_or("HISTORY"), dim()),
+                (_, Some(day)) => (day.as_str(), dim()),
+                _ => state_title(item.group),
             };
             let hint = match item.group {
                 _ if !first || app.history => "",
@@ -433,6 +452,12 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
             let hint = if title.width() + hint.width() + 3 > width { "" } else { hint };
             let title = Span::styled(title.to_string(), bold(style));
             rows.push(indent(ends(vec![title], vec![Span::styled(hint, dim())], width - 2)));
+            state = None;
+        }
+        if app.search.is_none() && !app.asking && state != Some(item.group) && has_state_titles(app, item) {
+            state = Some(item.group);
+            let (title, style) = state_title(item.group);
+            rows.push(Line::from(vec![Span::raw("  "), Span::styled(title.to_lowercase(), style)]));
         }
 
         let selected = i == app.selected;

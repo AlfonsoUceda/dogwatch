@@ -19,6 +19,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 #[path = "select.rs"]
 pub mod select;
@@ -27,6 +28,29 @@ use select::{Place, Selection, Shown};
 
 /// This file exists next to the index while the agents are grouped by project.
 const BY_PROJECT: &str = "by-project";
+
+/// A line that takes the place of the keys at the bottom, until the next key or its time is up.
+#[derive(Debug)]
+pub struct Notice {
+    pub text: String,
+    /// `None` for something still going on, whose end brings another notice.
+    until: Option<Instant>,
+}
+
+impl Notice {
+    pub fn ongoing(text: &str) -> Notice {
+        Notice { text: text.into(), until: None }
+    }
+
+    pub fn brief(text: impl Into<String>) -> Notice {
+        Notice { text: text.into(), until: Some(Instant::now() + Duration::from_secs(4)) }
+    }
+
+    /// Stays longer, because errors take longer to read.
+    pub fn error(text: impl Into<String>) -> Notice {
+        Notice { text: text.into(), until: Some(Instant::now() + Duration::from_secs(10)) }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
@@ -204,7 +228,7 @@ pub struct App {
     awaited: Option<String>,
     /// Whether the keys go to the conversation in the right pane. Works on every screen.
     pub reading: bool,
-    pub notice: Option<String>,
+    pub notice: Option<Notice>,
 
     pub preview: Preview,
     /// Changes whenever the preview does, so the view knows when to lay it out again.
@@ -222,8 +246,6 @@ pub struct App {
     pub pressed: Option<(Place, Place)>,
     /// Where the mouse was dragged to.
     pointer: (u16, u16),
-    /// A message outside of the usual part of a conversation that was asked for.
-    around: Option<i64>,
 
     /// Whether the right pane shows what an agent changed instead of what it said.
     pub diff: bool,
@@ -279,7 +301,6 @@ impl App {
             shown: Shown::default(),
             pressed: None,
             pointer: (0, 0),
-            around: None,
             diff: false,
             changes: None,
             changes_version: 0,
@@ -493,7 +514,7 @@ impl App {
         };
         if !same {
             self.scroll = None;
-            (self.selection, self.pressed, self.around) = (None, None, None);
+            (self.selection, self.pressed) = (None, None);
         }
         // Stay on the match being looked at while the conversation grows.
         let current =
@@ -510,21 +531,13 @@ impl App {
 
     /// Reads the end of the conversation, or the part around what is being looked at.
     fn load_messages(&mut self) -> Result<()> {
-        let around = self.around.or(self.preview.matches.get(self.preview.current).copied());
+        let around = self.preview.matches.get(self.preview.current).copied();
         self.preview.messages = match self.current().and_then(|i| i.session.as_ref()).map(|s| s.row) {
             Some(row) => self.index.messages(row, around)?,
             None => Vec::new(),
         };
         self.preview_version += 1;
         Ok(())
-    }
-
-    fn scroll_to_end(&mut self) -> Result<Action> {
-        if self.around.take().is_some() {
-            self.load_messages()?;
-        }
-        self.scroll = Some(usize::MAX);
-        Ok(Action::None)
     }
 
     pub fn showing_changes(&self) -> bool {
@@ -620,7 +633,7 @@ impl App {
         if n > 0 {
             self.preview.current = (self.preview.current as isize + step).rem_euclid(n) as usize;
             self.jump = true;
-            (self.selection, self.around) = (None, None);
+            self.selection = None;
             self.load_messages()?;
         }
         Ok(())
@@ -728,7 +741,7 @@ impl App {
             KeyCode::End | KeyCode::Char('G') if self.reading && self.showing_changes() => {
                 self.changes_top = usize::MAX;
             }
-            KeyCode::End | KeyCode::Char('G') if self.reading => return self.scroll_to_end(),
+            KeyCode::End | KeyCode::Char('G') if self.reading => self.scroll = None,
             KeyCode::Up | KeyCode::Char('k') => self.select(self.selected.saturating_sub(1))?,
             KeyCode::Down | KeyCode::Char('j') => self.select(self.selected + 1)?,
             KeyCode::Home | KeyCode::Char('g') => self.select(0)?,
@@ -747,7 +760,7 @@ impl App {
                 );
                 let saved = self.prompts.as_deref().map_or(Ok(Vec::new()), prompts::read);
                 let saved = saved.unwrap_or_else(|e| {
-                    self.notice = Some(format!("{e:#}"));
+                    self.notice = Some(Notice::error(format!("{e:#}")));
                     Vec::new()
                 });
                 let (prompt, draft) = (self.unstarted.take().unwrap_or_default(), String::new());
@@ -770,7 +783,7 @@ impl App {
             KeyCode::PageUp => return Ok(self.scroll_to(top.saturating_sub(page.max(2) - 1))),
             KeyCode::PageDown => return Ok(self.scroll_to(top + page.max(2) - 1)),
             KeyCode::Home | KeyCode::Char('g') => return Ok(self.scroll_to(0)),
-            KeyCode::End | KeyCode::Char('G') => return self.scroll_to_end(),
+            KeyCode::End | KeyCode::Char('G') => return Ok(self.scroll_to(usize::MAX)),
             KeyCode::Char('r') => self.reply(),
             KeyCode::Char('c') => return Ok(self.open()),
             KeyCode::Char('?') => self.dialog = Dialog::Help,
@@ -989,10 +1002,10 @@ impl App {
                     let path = self.prompts.as_deref().context("no data directory for this user");
                     match path.and_then(|path| change(path, prompt.trim())) {
                         Ok(now) => *saved = now,
-                        Err(e) => self.notice = Some(format!("{e:#}")),
+                        Err(e) => self.notice = Some(Notice::error(format!("{e:#}"))),
                     }
                     if is_saved && self.notice.is_none() {
-                        self.notice = Some("Forgotten. Press ctrl+s to save it again.".into());
+                        self.notice = Some(Notice::brief("Forgotten. Press ctrl+s to save it again."));
                     }
                 }
                 _ => {
@@ -1054,7 +1067,7 @@ impl App {
                 self.opened = Some(item.key);
                 Action::Open(command)
             }
-            Err(e) => self.say(format!("Can't open it: {e:#}")),
+            Err(e) => self.fail(format!("Can't open it: {e:#}")),
         }
     }
 
@@ -1086,7 +1099,7 @@ impl App {
             }
             Err(e) => {
                 self.unstarted = Some(prompt);
-                self.say(format!("Not started: {e:#} Press n to try again."));
+                self.fail(format!("Not started: {e:#} Press n to try again."));
             }
         }
     }
@@ -1166,21 +1179,29 @@ impl App {
     }
 
     pub fn replied(&mut self, answer: reply::Answer, result: Result<()>) {
-        let text = match result {
-            Ok(()) => "Sent.".into(),
+        match result {
+            Ok(()) => self.say("Sent.".into()),
             Err(e) => {
                 if !answer.typed.is_empty() {
                     self.unsent = Some((answer.session, answer.typed));
                 }
-                format!("Not sent: {e:#}")
+                self.fail(format!("Not sent: {e:#}"))
             }
         };
-        self.say(text);
     }
 
     fn say(&mut self, text: String) -> Action {
-        self.notice = Some(text);
+        self.notice = Some(Notice::brief(text));
         Action::None
+    }
+
+    fn fail(&mut self, text: String) -> Action {
+        self.notice = Some(Notice::error(text));
+        Action::None
+    }
+
+    pub fn expire_notice(&mut self, now: Instant) {
+        self.notice.take_if(|n| n.until.is_some_and(|until| until <= now));
     }
 
     /// Time since an agent started, short enough for the list.

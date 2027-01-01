@@ -126,7 +126,8 @@ command that the agent left running in the background, such as a dev server, end
 
 Press `p` to list the agents under the project they work in, and `p` again to go back.
 A project is a git repository with all its worktrees, or a folder outside of one. Projects
-where an agent needs you come first. dogwatch remembers your choice.
+where an agent needs you come first. A project with four or more agents also shows their
+states as titles. dogwatch remembers your choice.
 
 ![Pressing p to group the agents by project, then a project moving up when one of its agents needs an answer](docs/projects.gif)
 

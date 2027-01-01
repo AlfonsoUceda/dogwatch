@@ -1,7 +1,7 @@
 //! The event loop: owns the terminal, and keeps the slow work on other threads.
 
 use crate::agents::{self, Agent};
-use crate::app::{Action, App};
+use crate::app::{Action, App, Notice};
 use crate::ask::{self, Running, Step};
 use crate::changes::{self, Changes, Target};
 use crate::clipboard;
@@ -216,14 +216,14 @@ impl Loop {
                         stale |= self.app.indexing || matches!(result, Ok(true));
                         self.app.indexing = false;
                         if let Err(e) = result {
-                            self.app.notice = Some(format!("Can't read the history: {e:#}"));
+                            self.app.notice = Some(Notice::error(format!("Can't read the history: {e:#}")));
                         }
                     }
                     Update::ArchiveFailed(e) => {
-                        self.app.notice = Some(format!("Can't save to the archive: {e:#}"));
+                        self.app.notice = Some(Notice::error(format!("Can't save to the archive: {e:#}")));
                     }
                     Update::Stopped(Ok(())) => {
-                        self.app.notice = Some("Stopped. Its conversation is kept.".into())
+                        self.app.notice = Some(Notice::brief("Stopped. Its conversation is kept."))
                     }
                     Update::Replied(answer, result) => self.app.replied(answer, result),
                     Update::Started(prompt, result) => self.app.launched(prompt, result),
@@ -244,21 +244,23 @@ impl Loop {
                     Update::Skills(folder, result) => {
                         self.app.set_skills(folder, result.map_err(|e| format!("{e:#}")));
                     }
-                    Update::BrowserFailed(e) => self.app.notice = Some(format!("{e:#}")),
+                    Update::BrowserFailed(e) => self.app.notice = Some(Notice::error(format!("{e:#}"))),
                     Update::Copied(text, done) => {
                         let much = match text.chars().count() {
                             1 => "1 character".into(),
                             n => format!("{n} characters"),
                         };
                         self.app.notice = Some(if done {
-                            format!("Copied {much}.")
+                            Notice::brief(format!("Copied {much}."))
                         } else {
                             clipboard::ask_terminal(&mut io::stdout(), &text)?;
-                            format!("Asked your terminal to copy {much}. Some terminals don't allow it.")
+                            Notice::error(format!(
+                                "Asked your terminal to copy {much}. Some terminals don't allow it."
+                            ))
                         });
                     }
                     Update::Pulls(pulls) => self.app.pulls = pulls,
-                    Update::Stopped(Err(e)) => self.app.notice = Some(format!("{e:#}")),
+                    Update::Stopped(Err(e)) => self.app.notice = Some(Notice::error(format!("{e:#}"))),
                 }
             }
             // The first pass over a long history takes a while, so show it as it arrives.
@@ -269,6 +271,7 @@ impl Loop {
                 last_reload = Instant::now();
                 stale = false;
             }
+            self.app.expire_notice(Instant::now());
             self.read_changes();
             self.read_skills();
             terminal.draw(|frame| ui::draw(frame, &mut self.app, &mut self.view))?;
@@ -298,7 +301,7 @@ impl Loop {
                     Action::None => {}
                     Action::Quit => return Ok(()),
                     Action::Stop(id) => {
-                        self.app.notice = Some("Stopping…".into());
+                        self.app.notice = Some(Notice::ongoing("Stopping…"));
                         let (send, claude) = (self.send.clone(), self.app.claude.clone());
                         thread::spawn(move || {
                             let _ = send.send(Update::Stopped(agents::stop(&claude, &id)));
@@ -306,7 +309,7 @@ impl Loop {
                         });
                     }
                     Action::Start(mut command, prompt) => {
-                        self.app.notice = Some("Starting…".into());
+                        self.app.notice = Some(Notice::ongoing("Starting…"));
                         let (send, claude) = (self.send.clone(), self.app.claude.clone());
                         thread::spawn(move || {
                             let result = agents::start(&mut command);
@@ -322,7 +325,7 @@ impl Loop {
                         });
                     }
                     Action::Reply(answer, past) => {
-                        self.app.notice = Some("Sending…".into());
+                        self.app.notice = Some(Notice::ongoing("Sending…"));
                         let (send, claude) = (self.send.clone(), self.app.claude.clone());
                         thread::spawn(move || {
                             let result = answer.send(&claude, past.as_ref());

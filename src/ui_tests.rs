@@ -494,6 +494,48 @@ fn many_saved_prompts_fit_a_small_window() {
 }
 
 #[test]
+fn titles_states_in_large_projects() {
+    let mut s = Screen::new(80, 24, true, true);
+    let mut agents = s.app.agents.clone();
+    for a in &mut agents {
+        let small = a.name.as_deref() == Some("upgrade-postgres-16");
+        a.project = if small { "/home/me/infra" } else { "/home/me/code/shop" }.into();
+    }
+    s.app.set_agents(Ok(agents.clone())).unwrap();
+    s.press(KeyCode::Char('p'));
+    let list = |s: &mut Screen| -> String {
+        let text = s.text();
+        let rows = text.lines().skip(2).map(|l| l.split('│').next().unwrap().trim_end());
+        rows.take_while(|l| !l.is_empty()).map(|l| format!("{l}\n")).collect()
+    };
+    let expected = r#"
+ infra                p by state
+  ! upgrade-postgres-16      41m
+    question
+ shop
+  needs you
+▌ ! fix-refund-rounding      12m
+▌   permission
+  working
+  ● search-index-rebuild      8m
+  open in another terminal
+  ◇ docs-rewrite              1h
+  finished
+  ✕ import-csv-orders         2h
+  ✓ rename-env-vars           3h
+"#
+    .trim_start_matches('\n');
+    let text = list(&mut s);
+    assert_eq!(text, expected, "\n{text}");
+
+    // Below four agents the symbols are enough.
+    agents.retain(|a| !matches!(a.name.as_deref(), Some("import-csv-orders" | "docs-rewrite")));
+    s.app.set_agents(Ok(agents)).unwrap();
+    let text = list(&mut s);
+    assert!(!text.contains("  working\n") && !text.contains("  finished\n"), "{text}");
+}
+
+#[test]
 fn selection_follows_a_conversation_between_groups() {
     let mut s = Screen::new(80, 24, true, true);
     let mut agents = s.app.agents.clone();
@@ -1281,13 +1323,13 @@ fn chooses_messages_and_lines_with_the_keys() {
 #[test]
 fn what_is_chosen_stays_in_place_while_the_conversation_grows() {
     let mut s = Screen::new(80, 24, true, true);
-    let many: Vec<Turn> = (0..1600).map(|i| ("assistant", if i == 3 { "early" } else { "more" })).collect();
+    let many: Vec<Turn> = vec![("assistant", "more"); 100];
     s.say("docs", &[("user", "start")]);
     s.app.show("docs").unwrap();
     s.press(KeyCode::Enter);
     let first = s.press(KeyCode::Left);
     assert!(matches!(first, Action::None));
-    s.say("docs", &many[..100]);
+    s.say("docs", &many);
     assert!(s.text().contains("▌you    start"));
 
     // The wheel scrolls the conversation, and moves the selection elsewhere.
@@ -1312,16 +1354,6 @@ fn what_is_chosen_stays_in_place_while_the_conversation_grows() {
     let text = copied(s.mouse(MouseEventKind::Up(MouseButton::Left), (50, 23)));
     assert!(text.matches("more").count() > 30, "{text}");
 
-    // A message from before the part that is loaded.
-    s.say("docs", &many);
-    let id =
-        s.app.index.messages(s.app.current().unwrap().session.as_ref().unwrap().row, Some(0)).unwrap()[3].id;
-    assert!(!s.app.preview.messages.iter().any(|m| m.id == id));
-    assert!(s.app.choose_message(id).unwrap());
-    assert!(s.text().contains("▌claude more"));
-    s.app.reload().unwrap();
-    assert!(s.text().contains("▌claude more"));
-    assert!(!s.app.choose_message(i64::MAX).unwrap());
     s.press(KeyCode::Esc);
     s.press(KeyCode::Char('G'));
     s.text();
@@ -1373,4 +1405,28 @@ fn copies_the_original_of_drawn_markdown() {
     s.press(KeyCode::End);
     s.press(KeyCode::Right);
     assert_eq!(copied(s.press(KeyCode::Char('y'))), said);
+}
+
+#[test]
+fn notices_go_away_on_their_own() {
+    use crate::app::Notice;
+    use std::time::{Duration, Instant};
+    let mut s = Screen::new(80, 24, true, true);
+    let keys = s.text();
+    let after = |s: &mut Screen, seconds| {
+        s.app.expire_notice(Instant::now() + Duration::from_secs(seconds));
+        s.text()
+    };
+
+    s.app.launched("Fix it".into(), Ok(None));
+    assert!(after(&mut s, 2).contains("Started."));
+    assert_eq!(after(&mut s, 5), keys);
+
+    s.app.launched("Fix it".into(), Err(anyhow::anyhow!("no room.")));
+    assert!(after(&mut s, 8).contains("Not started: no room."));
+    assert_eq!(after(&mut s, 11), keys);
+
+    // This one waits for its end, however long that takes.
+    s.app.notice = Some(Notice::ongoing("Starting…"));
+    assert!(after(&mut s, 3600).contains("Starting…"));
 }

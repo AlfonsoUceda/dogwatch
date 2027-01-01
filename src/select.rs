@@ -116,25 +116,6 @@ impl App {
         })
     }
 
-    /// Chooses a message of the selected conversation and scrolls to it. Returns whether the
-    /// conversation has it.
-    // Opening a pinned message needs this.
-    #[allow(dead_code)]
-    pub fn choose_message(&mut self, id: i64) -> Result<bool> {
-        if self.message(id).is_none() {
-            self.around = Some(id);
-            self.load_messages()?;
-            if self.message(id).is_none() {
-                self.around = None;
-                self.load_messages()?;
-                return Ok(false);
-            }
-        }
-        (self.reading, self.diff, self.jump) = (true, false, false);
-        self.choose(Selection::Message(id));
-        Ok(true)
-    }
-
     fn choose(&mut self, selection: Selection) {
         // Hold the conversation still, also when it grows.
         self.scroll.get_or_insert(self.shown.top);
