@@ -209,14 +209,20 @@ pub fn fit(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
     out
 }
 
-fn header(frame: &mut Frame, app: &App, area: Rect) {
-    let mut left = vec![Span::styled("dogwatch", bold(plain()))];
+/// The start of the top line on every screen, so that an agent that needs you is never missed.
+pub fn name_and_waiting(app: &App) -> Vec<Span<'static>> {
+    let mut out = vec![Span::styled("dogwatch", bold(plain()))];
     let waiting = app.count(Phase::NeedsInput);
     if waiting > 0 {
         let verb = if waiting == 1 { "needs" } else { "need" };
         let style = bold(Style::new().fg(theme().attention));
-        left.push(Span::styled(format!("   {waiting} {verb} you"), style));
+        out.push(Span::styled(format!("   {waiting} {verb} you"), style));
     }
+    out
+}
+
+fn header(frame: &mut Frame, app: &App, area: Rect) {
+    let mut left = name_and_waiting(app);
     let working = app.count(Phase::Working);
     if working > 0 && app.search.is_none() && !app.asking {
         left.push(Span::styled(format!("   {working} working"), Style::new().fg(theme().working)));

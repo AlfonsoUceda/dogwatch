@@ -918,7 +918,11 @@ fn usage_by_session_and_project() {
     let text = s.text();
     assert!(text.contains("PROJECTS") && text.contains("~/code/checkout-api · 2 sessions\n"), "{text}");
     assert!(matches!(s.press(KeyCode::Enter), Action::None));
-    assert!(s.text().contains("usage · checkout-api"));
+    // Agents that need you are counted here too, also in a narrow window.
+    assert!(s.text().contains("dogwatch   2 need you   usage · checkout-api"));
+    s.terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+    assert!(s.text().contains("2 need you"));
+    s.terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     s.press(KeyCode::Esc);
     assert!(s.text().contains("▌ checkout-api"));
     s.press(KeyCode::Esc);
