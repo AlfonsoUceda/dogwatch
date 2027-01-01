@@ -55,6 +55,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `m` | Move an agent to another project, with its conversation |
 | `shift+tab` | Switch an agent's permission mode, such as plan or accept edits |
 | `p` | Group the agents by project, or by state again |
+| `f` | Show the agents that finished more than a day ago, or hide them again |
 | `d` | Show what an agent changed; `←` and `→` step through the files |
 | `o` | Open the agent's pull request in the browser |
 | `l`, `x` | Show an agent's logs, or stop it (asks first) |
@@ -156,6 +157,16 @@ where an agent needs you come first. A project with four or more agents also sho
 states as titles. dogwatch remembers your choice.
 
 ![Pressing p to group the agents by project, then a project moving up when one of its agents needs an answer](docs/projects.gif)
+
+## Agents that finished
+
+An agent that is done, failed or was stopped leaves the list a day after the last message in its
+conversation. The line below the list says how many have left. `f` shows them again, until you press
+it once more or quit.
+
+They stay in your history (`h`), where you can read them, search them and continue them with `r`. An
+agent that you continue returns to the list. dogwatch only hides them: Claude Code's own list of agents
+still has them.
 
 ## Start an agent in another project
 
@@ -261,7 +272,8 @@ that the agent's folder is on. Changes on GitHub take up to a minute to show.
 
 ## History
 
-The list on the left only has agents. Press `h` for your past sessions, the newest first and
+The list on the left only has agents. Press `h` for your past sessions and the
+[agents that finished](#agents-that-finished) more than a day ago, the newest first and
 grouped by day, with the conversation next to them. `/` and `a` work there too, and `esc`
 brings you back to the agents. A past session that you continue moves to the list of agents.
 
@@ -331,7 +343,7 @@ others. dogwatch shows tokens, not money or how much of your plan is left.
 ## From scripts
 
 ```
-dogwatch agents              # agents, the ones that need you first
+dogwatch agents              # all agents, the ones that need you first
 dogwatch history login test  # past sessions containing all of these words
 dogwatch show <session> [words]
 dogwatch ask "how did I fix that login bug?"

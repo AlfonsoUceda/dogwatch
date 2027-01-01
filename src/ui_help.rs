@@ -49,6 +49,7 @@ const MOVE: Keys = (
         ("esc", "back"),
         ("tab", "other side"),
         ("p", "group by project or state"),
+        ("f", "older finished agents"),
         ("q", "quit, agents keep running"),
     ],
 );
