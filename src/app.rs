@@ -5,6 +5,7 @@ use crate::ask::{self, Answer, Step};
 use crate::changes::{Changes, Target};
 use crate::index::{Index, Message, Session};
 use crate::open;
+use crate::projects::{self, Picker, Project};
 use crate::prompts;
 use crate::pulls::{Pull, Wanted};
 use crate::reply::{self, Next, Reply};
@@ -15,9 +16,10 @@ use crate::usage::Screen;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local, TimeZone};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -95,8 +97,10 @@ pub enum Dialog {
     },
     NewAgent {
         prompt: String,
-        dirs: Vec<String>,
-        dir: usize,
+        /// The folder that it starts in.
+        dir: String,
+        /// Set while another folder is being picked.
+        picker: Option<Picker>,
         saved: Vec<String>,
         /// What was typed before going through the saved prompts.
         draft: String,
@@ -157,6 +161,12 @@ impl Ask {
     }
 }
 
+/// What a new agent is to do, and in which folder.
+pub struct Task {
+    pub prompt: String,
+    pub dir: String,
+}
+
 /// Work for the event loop, which owns the terminal.
 pub enum Action {
     None,
@@ -164,8 +174,8 @@ pub enum Action {
     Stop(String),
     /// With the past session that it continues, if it is for one.
     Reply(reply::Answer, Option<Session>),
-    /// Start a background agent, with the prompt to give back if that fails.
-    Start(Command, String),
+    /// Start a background agent, with the task to give back if that fails.
+    Start(Command, Task),
     Logs(String),
     Ask {
         question: String,
@@ -220,8 +230,8 @@ pub struct App {
     pub dialog: Dialog,
     /// An answer that could not be delivered, and the session it was for.
     pub unsent: Option<(String, String)>,
-    /// The prompt of an agent that could not be started.
-    unstarted: Option<String>,
+    /// The task of an agent that could not be started.
+    unstarted: Option<Task>,
     /// Whether to select the agent being started. Any key in the meantime turns it off.
     follow: bool,
     /// The id of that agent, until it is in the list.
@@ -644,7 +654,10 @@ impl App {
         // Terminals send the line breaks of a paste as carriage returns.
         let lines = text.replace("\r\n", "\n").replace('\r', "\n");
         let text = crate::transcript::printable(lines.trim_matches('\n')).replace('\n', " ");
-        if let Dialog::NewAgent { prompt, skill, .. } = &mut self.dialog {
+        if let Dialog::NewAgent { picker: Some(picker), .. } = &mut self.dialog {
+            picker.typed.push_str(&text);
+            picker.at = 0;
+        } else if let Dialog::NewAgent { prompt, skill, .. } = &mut self.dialog {
             prompt.push_str(&text);
             *skill = 0;
         } else if let Dialog::Reply(reply) = &mut self.dialog {
@@ -752,19 +765,15 @@ impl App {
             KeyCode::Char('x') => self.ask_to_stop(),
             KeyCode::Char('r') => self.reply(),
             KeyCode::Char('n') => {
-                let mut dirs = vec![self.launch_dir.clone()];
-                dirs.extend(
-                    self.current()
-                        .map(|i| without_worktree(&i.cwd).to_string())
-                        .filter(|d| *d != self.launch_dir),
-                );
                 let saved = self.prompts.as_deref().map_or(Ok(Vec::new()), prompts::read);
                 let saved = saved.unwrap_or_else(|e| {
                     self.notice = Some(Notice::error(format!("{e:#}")));
                     Vec::new()
                 });
-                let (prompt, draft) = (self.unstarted.take().unwrap_or_default(), String::new());
-                self.dialog = Dialog::NewAgent { prompt, dirs, dir: 0, saved, draft, skill: 0 };
+                let new = || Task { prompt: String::new(), dir: self.launch_dir.clone() };
+                let Task { prompt, dir } = self.unstarted.take().unwrap_or_else(new);
+                let draft = String::new();
+                self.dialog = Dialog::NewAgent { prompt, dir, picker: None, saved, draft, skill: 0 };
             }
             _ => {}
         }
@@ -914,8 +923,87 @@ impl App {
 
     /// The folder whose skills the screen needs, for the event loop to read them.
     pub fn wanted_skills(&self) -> Option<String> {
-        let Dialog::NewAgent { prompt, dirs, dir, .. } = &self.dialog else { return None };
-        prompt.starts_with('/').then(|| dirs[*dir].clone())
+        let Dialog::NewAgent { prompt, dir, .. } = &self.dialog else { return None };
+        prompt.starts_with('/').then(|| dir.clone())
+    }
+
+    /// The projects to pick from: the folder chosen now, the project of what is selected in the
+    /// list and the folder that dogwatch started in, then the others, last used first.
+    fn projects(&self, dir: &str) -> Result<Vec<Project>> {
+        let mut used: HashMap<String, i64> = HashMap::new();
+        let sessions = self.index.search("")?.into_iter().map(|s| (s.cwd, s.updated_at));
+        for (cwd, at) in sessions.chain(self.agents.iter().map(|a| (a.cwd.clone(), a.started_at))) {
+            let last = used.entry(without_worktree(&cwd).to_string()).or_insert(at);
+            *last = at.max(*last);
+        }
+        let mut others: Vec<(&String, &i64)> = used.iter().collect();
+        others.sort_by_key(|(path, at)| (Reverse(**at), *path));
+
+        let selected = self.current().map(|i| without_worktree(&i.cwd));
+        let first = [Some(dir), selected, Some(&self.launch_dir)].into_iter().flatten();
+        let mut out: Vec<Project> = Vec::new();
+        for path in first.chain(others.into_iter().map(|(path, _)| path.as_str())) {
+            // Nothing can start in a folder that is gone.
+            if out.iter().all(|p| p.path != path) && Path::new(path).is_dir() {
+                out.push(self.project(path, used.get(path).copied()));
+            }
+        }
+        Ok(out)
+    }
+
+    fn project(&self, path: &str, used: Option<i64>) -> Project {
+        Project { path: path.into(), short: self.short_path(path), used }
+    }
+
+    /// The projects that fit what is typed, after the folder with exactly the typed path.
+    pub fn found_projects(&self) -> Vec<Project> {
+        let Dialog::NewAgent { picker: Some(picker), .. } = &self.dialog else { return Vec::new() };
+        let exact = projects::typed_folder(&picker.typed, &self.home);
+        let mut found: Vec<Project> =
+            projects::matching(&picker.projects, &picker.typed).into_iter().cloned().collect();
+        if let Some(path) = exact {
+            let known = picker.projects.iter().find(|p| p.path == path).cloned();
+            found.retain(|p| p.path != path);
+            found.insert(0, known.unwrap_or_else(|| self.project(&path, None)));
+        }
+        found
+    }
+
+    /// Keys for the search for a project. Returns whether it is open.
+    fn picker_key(&mut self, code: KeyCode, ctrl: bool) -> bool {
+        let found = self.found_projects();
+        let Dialog::NewAgent { dir, picker: open, skill, .. } = &mut self.dialog else { return false };
+        let Some(picker) = open else { return false };
+        let last = found.len().saturating_sub(1);
+        match code {
+            KeyCode::Esc => *open = None,
+            KeyCode::Down => picker.at = (picker.at + 1).min(last),
+            KeyCode::Up => picker.at = picker.at.saturating_sub(1),
+            KeyCode::Enter => {
+                if let Some(project) = found.get(picker.at.min(last)) {
+                    (*dir, *skill) = (project.path.clone(), 0);
+                    *open = None;
+                }
+            }
+            _ => {
+                if edit(&mut picker.typed, code, ctrl) {
+                    picker.at = 0;
+                }
+            }
+        }
+        true
+    }
+
+    fn pick_project(&mut self) {
+        let Dialog::NewAgent { dir, .. } = &self.dialog else { return };
+        match self.projects(dir) {
+            Ok(projects) => {
+                if let Dialog::NewAgent { picker, .. } = &mut self.dialog {
+                    *picker = Some(Picker { typed: String::new(), at: 0, projects });
+                }
+            }
+            Err(e) => self.notice = Some(Notice::error(format!("{e:#}"))),
+        }
     }
 
     pub fn set_skills(&mut self, folder: String, result: Result<Vec<Skill>, String>) {
@@ -956,7 +1044,7 @@ impl App {
     }
 
     fn dialog_key(&mut self, code: KeyCode, ctrl: bool) -> Action {
-        if self.skill_key(code) {
+        if self.picker_key(code, ctrl) || self.skill_key(code) {
             return Action::None;
         }
         match &mut self.dialog {
@@ -967,21 +1055,22 @@ impl App {
                     return Action::Stop(id);
                 }
             }
-            Dialog::NewAgent { prompt, dirs, dir, saved, draft, skill } => match code {
+            Dialog::NewAgent { prompt, dir, saved, draft, skill, .. } => match code {
                 KeyCode::Esc => self.dialog = Dialog::None,
-                KeyCode::Tab => (*dir, *skill) = ((*dir + 1) % dirs.len(), 0),
+                KeyCode::Tab => self.pick_project(),
                 KeyCode::Enter if !prompt.trim().is_empty() => {
                     let mut command = Command::new(&self.claude);
                     // After `--`, a prompt that starts with a dash is not read as an option.
-                    command.arg("--bg").current_dir(&dirs[*dir]);
+                    command.arg("--bg").current_dir(&*dir);
                     if let Some(settings) = reply::settings() {
                         command.args(["--settings", &settings]);
                     }
                     let prompt = prompt.trim().to_string();
                     command.args(["--", &prompt]);
+                    let task = Task { prompt, dir: std::mem::take(dir) };
                     self.dialog = Dialog::None;
                     self.follow = true;
-                    return Action::Start(command, prompt);
+                    return Action::Start(command, task);
                 }
                 KeyCode::Down => match chosen(saved, prompt) {
                     Some(i) => *prompt = saved[(i + 1).min(saved.len() - 1)].clone(),
@@ -1091,14 +1180,14 @@ impl App {
     }
 
     /// An agent was started, or not.
-    pub fn launched(&mut self, prompt: String, result: Result<Option<String>>) {
+    pub fn launched(&mut self, task: Task, result: Result<Option<String>>) {
         match result {
             Ok(id) => {
                 self.awaited = id.filter(|_| self.follow);
                 self.say("Started.".into());
             }
             Err(e) => {
-                self.unstarted = Some(prompt);
+                self.unstarted = Some(task);
                 self.fail(format!("Not started: {e:#} Press n to try again."));
             }
         }

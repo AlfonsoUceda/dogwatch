@@ -21,6 +21,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[path = "ui_changes.rs"]
 mod changes;
+#[path = "ui_projects.rs"]
+mod projects;
 #[path = "ui_reply.rs"]
 mod reply;
 #[path = "ui_select.rs"]
@@ -204,7 +206,14 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let keys = match (&app.dialog, &app.search) {
-        (Dialog::NewAgent { prompt, dirs, saved, .. }, _) => {
+        (Dialog::NewAgent { picker: Some(_), .. }, _) => {
+            let mut keys = vec![("esc", "back")];
+            if !app.found_projects().is_empty() {
+                keys.splice(0..0, [("enter", "pick"), ("↑↓", "projects")]);
+            }
+            hints(&keys)
+        }
+        (Dialog::NewAgent { prompt, saved, .. }, _) => {
             let picking = !app.suggested().is_empty();
             let mut keys = vec![("enter", if picking { "pick" } else { "start" })];
             if picking {
@@ -217,10 +226,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             } else if !picking && !prompt.trim().is_empty() {
                 keys.push(("ctrl+s", "save"));
             }
-            if dirs.len() > 1 {
-                keys.push(("tab", "other directory"));
-            }
-            keys.push(("esc", "cancel"));
+            keys.extend([("tab", "project"), ("esc", "cancel")]);
             hints(&keys)
         }
         (Dialog::Reply(reply), _) => reply::keys(reply),
@@ -577,8 +583,9 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     match &mut app.dialog {
         Dialog::Help => return help(frame, area),
         Dialog::Reply(reply) => return reply::draw(frame, reply, area),
-        Dialog::NewAgent { prompt, dirs, dir, saved, .. } => {
-            let (prompt, dir, saved) = (prompt.clone(), dirs[*dir].clone(), saved.clone());
+        Dialog::NewAgent { picker: Some(_), .. } => return projects::draw(frame, app, area),
+        Dialog::NewAgent { prompt, dir, saved, .. } => {
+            let (prompt, dir, saved) = (prompt.clone(), dir.clone(), saved.clone());
             let below = new_agent(frame, &prompt, &app.short_path(&dir), &saved, area);
             return skills::draw(frame, app, below);
         }
@@ -953,7 +960,7 @@ fn help(frame: &mut Frame, area: Rect) {
         ("l", "show an agent's logs"),
         ("c", "Claude Code; ctrl+z comes back"),
         ("x", "stop an agent, asks first"),
-        ("n", "new agent; / there lists skills"),
+        ("n", "new agent; tab project, / skills"),
         ("/", "search every conversation"),
         ("h", "past sessions; ←→ by day"),
         ("a", "ask about your past sessions"),

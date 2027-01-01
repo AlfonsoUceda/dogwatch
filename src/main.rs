@@ -9,6 +9,7 @@ mod index;
 mod markdown;
 mod notify;
 mod open;
+mod projects;
 mod prompts;
 mod pulls;
 mod reply;
