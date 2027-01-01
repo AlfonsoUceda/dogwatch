@@ -33,7 +33,7 @@ pub fn keys(app: &App) -> Vec<Span<'static>> {
     let Some(usage) = &app.usage else { return Vec::new() };
     let mut keys = match usage.selected {
         Key::All => Vec::new(),
-        Key::Session(_) => vec![("enter", "open")],
+        Key::Session(_) => vec![("enter", "read")],
         Key::Project(_) => vec![("enter", "its sessions")],
     };
     let other = if usage.project.is_some() || !usage.by_project { "by project" } else { "by session" };

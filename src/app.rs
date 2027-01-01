@@ -75,6 +75,14 @@ pub enum Dialog {
         skill: usize,
     },
     Reply(Box<Reply>),
+    Logs {
+        id: String,
+        name: String,
+        /// `None` until Claude Code has given them.
+        text: Option<Result<String, String>>,
+        /// First visible line. The view keeps it within the text.
+        top: usize,
+    },
 }
 
 #[derive(Default)]
@@ -125,7 +133,11 @@ pub enum Action {
     None,
     Quit,
     Stop(String),
-    Reply(reply::Answer),
+    /// With the past session that it continues, if it is for one.
+    Reply(reply::Answer, Option<Session>),
+    /// Start a background agent, with the prompt to give back if that fails.
+    Start(Command, String),
+    Logs(String),
     Ask {
         question: String,
         earlier: Vec<(String, String)>,
@@ -133,16 +145,8 @@ pub enum Action {
     StopAsking,
     /// Show an address in the browser.
     Browse(String),
-    Run {
-        command: Command,
-        pause: Pause,
-    },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Pause {
-    Always,
-    OnFailure,
+    /// Lend the terminal to Claude Code. Only the key for that leads here.
+    Open(Command),
 }
 
 pub struct App {
@@ -170,7 +174,7 @@ pub struct App {
     pub by_project: bool,
     /// Whether the left pane lists the past sessions instead of the agents.
     pub history: bool,
-    /// The past session opened last. Once it runs, it is found among the agents.
+    /// The past session continued last. Once it runs, it is found among the agents.
     opened: Option<String>,
     /// What was selected on each screen that the current one covers.
     covered: Vec<Option<String>>,
@@ -180,9 +184,19 @@ pub struct App {
     pub ask: Ask,
     /// Set while the usage screen is shown.
     pub usage: Option<Screen>,
+    /// The list below the usage, which can change to show a session: whether it is the
+    /// history, what is selected, and what it covers.
+    below_usage: (bool, Option<String>, Vec<Option<String>>),
     pub dialog: Dialog,
     /// An answer that could not be delivered, and the session it was for.
     pub unsent: Option<(String, String)>,
+    /// The prompt of an agent that could not be started.
+    unstarted: Option<String>,
+    /// Whether to select the agent being started. Any key in the meantime turns it off.
+    follow: bool,
+    /// The id of that agent, until it is in the list.
+    awaited: Option<String>,
+    /// Whether the keys go to the conversation in the right pane. Works on every screen.
     pub reading: bool,
     pub notice: Option<String>,
 
@@ -231,8 +245,12 @@ impl App {
             asking: false,
             ask: Ask::default(),
             usage: None,
+            below_usage: Default::default(),
             dialog: Dialog::None,
             unsent: None,
+            unstarted: None,
+            follow: false,
+            awaited: None,
             reading: false,
             notice: None,
             preview: Preview::default(),
@@ -265,6 +283,15 @@ impl App {
             Ok(agents) => {
                 self.agents = agents;
                 self.agents_error = None;
+                let new = self.agents.iter().find(|a| a.id.is_some() && a.id == self.awaited);
+                if let Some(key) = new.map(Agent::key) {
+                    self.awaited = None;
+                    // It was started from the history, but it is listed with the agents.
+                    if std::mem::take(&mut self.history) {
+                        self.covered.pop();
+                    }
+                    return self.reload_at(Some(key));
+                }
             }
             // Keep the last known agents, and say that they may be out of date.
             Err(e) => self.agents_error = Some(format!("{e:#}")),
@@ -291,7 +318,7 @@ impl App {
             }
         }
 
-        // A past session that was resumed is an agent now, so follow it there.
+        // A past session that was continued is an agent now, so follow it there.
         let browsing = self.history && self.search.is_none() && !self.asking;
         if browsing
             && self.opened.as_ref().is_some_and(|o| key.as_ref() == Some(o) && by_id.contains_key(o.as_str()))
@@ -576,6 +603,8 @@ impl App {
             if reply.typing() {
                 reply.text.push_str(&text);
             }
+        } else if self.reading {
+            // There is no text field next to a conversation.
         } else if let (Dialog::None, true) = (&self.dialog, self.asking) {
             self.ask.input.push_str(&text);
         } else if let (Dialog::None, Some(search)) = (&self.dialog, &mut self.search) {
@@ -588,6 +617,7 @@ impl App {
     /// `page` is how many lines of conversation fit on the screen, `top` the first one shown.
     pub fn key(&mut self, key: KeyEvent, page: usize, top: usize) -> Result<Action> {
         self.notice = None;
+        (self.follow, self.awaited) = (false, None);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             return Ok(Action::Quit);
@@ -596,6 +626,9 @@ impl App {
             return Ok(self.dialog_key(key.code, ctrl));
         }
 
+        if self.reading && (self.asking || self.usage.is_some() || self.search.is_some()) {
+            return self.reading_key(key.code, ctrl, page, top);
+        }
         if self.asking {
             return self.ask_key(key.code, ctrl, page, top);
         }
@@ -607,7 +640,7 @@ impl App {
         match key.code {
             KeyCode::PageUp => return Ok(self.scroll_to(top.saturating_sub(page.max(2) - 1))),
             KeyCode::PageDown => return Ok(self.scroll_to(top + page.max(2) - 1)),
-            KeyCode::Enter => return Ok(self.open()),
+            KeyCode::Enter => return Ok(self.read()),
             _ => {}
         }
         if self.search.is_some() {
@@ -634,6 +667,9 @@ impl App {
                 let mut usage = Screen::default();
                 usage.load(&self.index, &self.agents)?;
                 self.usage = Some(usage);
+                let selected = self.current().map(|i| i.key.clone());
+                self.below_usage = (self.history, selected, self.covered.clone());
+                self.reading = false;
             }
             KeyCode::Char('h') => self.toggle_history()?,
             KeyCode::Tab => self.reading = !self.reading,
@@ -644,8 +680,8 @@ impl App {
             KeyCode::Char('p') if !self.history => self.toggle_projects()?,
             KeyCode::Right if self.showing_changes() => self.file_step = Some(1),
             KeyCode::Left if self.showing_changes() => self.file_step = Some(-1),
-            KeyCode::Right if self.history => self.select_day(true)?,
-            KeyCode::Left if self.history => self.select_day(false)?,
+            KeyCode::Right if self.history && !self.reading => self.select_day(true)?,
+            KeyCode::Left if self.history && !self.reading => self.select_day(false)?,
             KeyCode::Up | KeyCode::Char('k') if self.reading => {
                 return Ok(self.scroll_to(top.saturating_sub(1)));
             }
@@ -660,6 +696,7 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => self.select(0)?,
             KeyCode::End | KeyCode::Char('G') => self.select(usize::MAX)?,
             KeyCode::Char('l') => return Ok(self.logs()),
+            KeyCode::Char('c') => return Ok(self.open()),
             KeyCode::Char('o') => return Ok(self.browse()),
             KeyCode::Char('x') => self.ask_to_stop(),
             KeyCode::Char('r') => self.reply(),
@@ -675,12 +712,42 @@ impl App {
                     self.notice = Some(format!("{e:#}"));
                     Vec::new()
                 });
-                let (prompt, draft) = (String::new(), String::new());
+                let (prompt, draft) = (self.unstarted.take().unwrap_or_default(), String::new());
                 self.dialog = Dialog::NewAgent { prompt, dirs, dir: 0, saved, draft, skill: 0 };
             }
             _ => {}
         }
         Ok(Action::None)
+    }
+
+    /// Keys for a conversation that was opened from a search, an answer or the usage.
+    fn reading_key(&mut self, code: KeyCode, ctrl: bool, page: usize, top: usize) -> Result<Action> {
+        match code {
+            KeyCode::Char('n') if ctrl => self.next_match(1)?,
+            KeyCode::Char('p') if ctrl => self.next_match(-1)?,
+            _ if ctrl => {}
+            KeyCode::Esc | KeyCode::Tab => self.reading = false,
+            KeyCode::Up | KeyCode::Char('k') => return Ok(self.scroll_to(top.saturating_sub(1))),
+            KeyCode::Down | KeyCode::Char('j') => return Ok(self.scroll_to(top + 1)),
+            KeyCode::PageUp => return Ok(self.scroll_to(top.saturating_sub(page.max(2) - 1))),
+            KeyCode::PageDown => return Ok(self.scroll_to(top + page.max(2) - 1)),
+            KeyCode::Home | KeyCode::Char('g') => return Ok(self.scroll_to(0)),
+            KeyCode::End | KeyCode::Char('G') => return Ok(self.scroll_to(usize::MAX)),
+            KeyCode::Char('r') => self.reply(),
+            KeyCode::Char('c') => return Ok(self.open()),
+            KeyCode::Char('?') => self.dialog = Dialog::Help,
+            KeyCode::Char('q') => return Ok(Action::Quit),
+            _ => {}
+        }
+        Ok(Action::None)
+    }
+
+    /// Shows the selected conversation in the right pane, for the keys to scroll it.
+    fn read(&mut self) -> Action {
+        if self.current().is_some() {
+            (self.reading, self.diff) = (true, false);
+        }
+        Action::None
     }
 
     fn usage_key(&mut self, code: KeyCode) -> Result<Action> {
@@ -692,14 +759,19 @@ impl App {
             KeyCode::Esc | KeyCode::Char('u') => {
                 if code == KeyCode::Char('u') || !usage.back() {
                     self.usage = None;
+                    let (history, selected, covered) = std::mem::take(&mut self.below_usage);
+                    if history != self.history {
+                        (self.history, self.covered) = (history, covered);
+                        self.reload_at(selected)?;
+                    }
                 }
             }
             KeyCode::Enter => {
                 let Some(id) = usage.enter(today) else { return Ok(Action::None) };
                 if self.show(&id)? {
-                    return Ok(self.open());
+                    return Ok(self.read());
                 }
-                return Ok(self.say("It has no conversation to open.".into()));
+                return Ok(self.say("It has no conversation to show.".into()));
             }
             _ => usage.key(code, today),
         }
@@ -750,7 +822,7 @@ impl App {
                 self.reload()?;
             }
             KeyCode::Enter if running => return Ok(self.say("Still looking. Press esc to stop.".into())),
-            KeyCode::Enter if self.ask.input.trim().is_empty() => return Ok(self.open()),
+            KeyCode::Enter if self.ask.input.trim().is_empty() => return Ok(self.read()),
             KeyCode::Enter => {
                 let question = std::mem::take(&mut self.ask.input).trim().to_string();
                 let answered = self.ask.talk.iter().filter(|e| matches!(e.answer, Some(Ok(_))));
@@ -854,9 +926,11 @@ impl App {
                     if let Some(settings) = reply::settings() {
                         command.args(["--settings", &settings]);
                     }
-                    command.args(["--", prompt.trim()]);
+                    let prompt = prompt.trim().to_string();
+                    command.args(["--", &prompt]);
                     self.dialog = Dialog::None;
-                    return Action::Run { command, pause: Pause::OnFailure };
+                    self.follow = true;
+                    return Action::Start(command, prompt);
                 }
                 KeyCode::Down => match chosen(saved, prompt) {
                     Some(i) => *prompt = saved[(i + 1).min(saved.len() - 1)].clone(),
@@ -894,8 +968,18 @@ impl App {
                 Next::Close => self.dialog = Dialog::None,
                 Next::Send(answer) => {
                     self.dialog = Dialog::None;
-                    return Action::Reply(answer);
+                    return self.send(answer);
                 }
+            },
+            Dialog::Logs { top, .. } => match code {
+                KeyCode::Up | KeyCode::Char('k') => *top = top.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *top = top.saturating_add(1),
+                KeyCode::PageUp => *top = top.saturating_sub(10),
+                KeyCode::PageDown => *top = top.saturating_add(10),
+                KeyCode::Home | KeyCode::Char('g') => *top = 0,
+                KeyCode::End | KeyCode::Char('G') => *top = usize::MAX,
+                KeyCode::Esc | KeyCode::Char('l' | 'q') => self.dialog = Dialog::None,
+                _ => {}
             },
             Dialog::Help | Dialog::None => self.dialog = Dialog::None,
         }
@@ -911,6 +995,7 @@ impl App {
         Action::None
     }
 
+    /// Hands the terminal to Claude Code, for what only it can show.
     fn open(&mut self) -> Action {
         let Some(item) = self.current().cloned() else { return Action::None };
         // List again right before opening: the list on screen can be seconds old.
@@ -929,20 +1014,42 @@ impl App {
         match command {
             Ok(command) => {
                 self.opened = Some(item.key);
-                Action::Run { command, pause: Pause::OnFailure }
+                Action::Open(command)
             }
             Err(e) => self.say(format!("Can't open it: {e:#}")),
         }
     }
 
     fn logs(&mut self) -> Action {
-        match self.current().and_then(|i| i.agent.as_ref()).and_then(|a| a.id.clone()) {
-            Some(id) => {
-                let mut command = Command::new(&self.claude);
-                command.args(["logs", &id]);
-                Action::Run { command, pause: Pause::Always }
+        let Some(item) = self.current() else { return Action::None };
+        let Some(id) = item.agent.as_ref().and_then(|a| a.id.clone()) else {
+            return self.say("Only background agents have logs.".into());
+        };
+        let name = item.name.replace('\n', " ");
+        // Starts at the end, where the latest output is.
+        self.dialog = Dialog::Logs { id: id.clone(), name, text: None, top: usize::MAX };
+        Action::Logs(id)
+    }
+
+    pub fn set_logs(&mut self, of: &str, result: Result<String, String>) {
+        if let Dialog::Logs { id, text, .. } = &mut self.dialog
+            && id == of
+        {
+            *text = Some(result);
+        }
+    }
+
+    /// An agent was started, or not.
+    pub fn launched(&mut self, prompt: String, result: Result<Option<String>>) {
+        match result {
+            Ok(id) => {
+                self.awaited = id.filter(|_| self.follow);
+                self.say("Started.".into());
             }
-            None => self.say("Only background agents have logs.".into()),
+            Err(e) => {
+                self.unstarted = Some(prompt);
+                self.say(format!("Not started: {e:#} Press n to try again."));
+            }
         }
     }
 
@@ -970,20 +1077,44 @@ impl App {
         }
     }
 
-    /// Whether the selected agent waits for something that can be answered from here.
-    pub fn can_reply(&self) -> bool {
-        self.current().and_then(|i| i.agent.as_ref()).is_some_and(reply::can_answer)
+    /// What `r` does to the selected conversation, if anything.
+    pub fn can_reply(&self) -> Option<&'static str> {
+        match &self.current()?.agent {
+            Some(agent) if reply::can_answer(agent) => Some("answer"),
+            Some(agent) => reply::can_write(agent).then_some("write"),
+            None => Some("continue"),
+        }
+    }
+
+    fn send(&mut self, answer: reply::Answer) -> Action {
+        if !answer.is_past() {
+            return Action::Reply(answer, None);
+        }
+        let session = self.index.by_id(&answer.session).and_then(|s| s.context("the session is gone"));
+        // Claude Code may have deleted it, and the archive still have it.
+        match session.and_then(|s| self.index.restore(s.row).map(|_| s)) {
+            Ok(session) => {
+                self.opened = Some(session.id.clone());
+                Action::Reply(answer, Some(session))
+            }
+            Err(e) => {
+                self.replied(answer, Err(e));
+                Action::None
+            }
+        }
     }
 
     fn reply(&mut self) {
         let Some(item) = self.current() else { return };
-        let Some(agent) = &item.agent else {
-            self.say("It is a past session. Press enter to resume it.".into());
-            return;
-        };
         let said = self.preview.messages.iter().rev().find(|m| m.role == Role::Assistant);
         let said = said.map_or("", |m| m.text.as_str());
-        match Reply::new(&item.name.replace('\n', " "), agent, said) {
+        let name = item.name.replace('\n', " ");
+        let reply = match (&item.agent, &item.session) {
+            (Some(agent), _) => Reply::new(&name, agent, said),
+            (None, Some(session)) => Ok(Reply::past(&name, session, said)),
+            (None, None) => return,
+        };
+        match reply {
             Ok(mut reply) => {
                 if let Some((_, text)) = self.unsent.take_if(|(session, _)| session == reply.session()) {
                     reply.text = text;
@@ -998,7 +1129,7 @@ impl App {
 
     pub fn replied(&mut self, answer: reply::Answer, result: Result<()>) {
         let text = match result {
-            Ok(()) => "Answered.".into(),
+            Ok(()) => "Sent.".into(),
             Err(e) => {
                 if !answer.typed.is_empty() {
                     self.unsent = Some((answer.session, answer.typed));

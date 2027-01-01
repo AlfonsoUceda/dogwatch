@@ -6,11 +6,13 @@
 //! while it waits, and passes on the answer that appears beside it.
 //!
 //! Any other question ended the agent's turn, so the answer is its next prompt: the agent
-//! is stopped and resumed with it.
+//! is stopped and resumed with it. Agents that are done and past sessions are continued in
+//! the same way.
 
 use crate::agents::{self, Agent, Phase};
 use crate::app::edit;
 use crate::archive::{create_private, create_private_dir};
+use crate::index::Session;
 use anyhow::{Context, Result, bail};
 use ratatui::crossterm::event::KeyCode;
 use serde::Deserialize;
@@ -162,7 +164,7 @@ pub enum Kind {
         answers: Vec<String>,
         picked: BTreeSet<usize>,
     },
-    /// A question that ended the agent's turn, with the message it is in.
+    /// A message to an agent that ended its turn, with the last thing it said.
     Open {
         said: String,
     },
@@ -170,11 +172,12 @@ pub enum Kind {
 
 /// The dialog. It keeps what it is about, because the list can move while it is open.
 pub struct Reply {
-    pub name: String,
+    pub title: String,
     pub kind: Kind,
     pub request: Option<Request>,
     pub text: String,
-    id: String,
+    /// The agent, or `None` for a past session.
+    id: Option<String>,
     session: String,
     /// First visible line of a long request, and how many lines are below the visible ones.
     pub top: usize,
@@ -199,6 +202,7 @@ pub struct Answer {
 enum To {
     Hook { request: Request, output: Value },
     Agent { id: String },
+    Past,
 }
 
 /// Whether `Reply::new` can answer this agent.
@@ -214,16 +218,27 @@ fn is_prompt(agent: &Agent) -> bool {
     agent.status.as_deref() == Some("waiting") || agent.waiting_for.is_some()
 }
 
+/// Whether the agent ended its turn, so that a message from you starts the next one.
+pub fn can_write(agent: &Agent) -> bool {
+    agent.id.is_some()
+        && agent.session_id.is_some()
+        && !matches!(agent.phase(), Phase::NeedsInput | Phase::Working)
+}
+
 impl Reply {
     pub fn new(name: &str, agent: &Agent, said: &str) -> Result<Reply> {
-        if agent.phase() != Phase::NeedsInput {
-            bail!("It is not waiting for an answer.");
-        }
-        let (Some(id), Some(session)) = (&agent.id, &agent.session_id) else {
+        let Some(id) = &agent.id else {
             bail!("It is open in another terminal. Answer it there.");
         };
-        if !can_answer(agent) {
-            bail!("This one can only be answered inside the agent. Press enter to open it.");
+        let Some(session) = &agent.session_id else {
+            bail!("It has no conversation to continue.");
+        };
+        if agent.phase() == Phase::Working {
+            bail!("It is still working. Write to it when it is done, or stop it first with x.");
+        }
+        let asked = agent.phase() == Phase::NeedsInput;
+        if asked && !can_answer(agent) {
+            bail!("Only Claude Code can show what it asks. Press c to open it.");
         }
         let request = agent.request.clone().filter(|_| is_prompt(agent));
         let kind = match &request {
@@ -232,7 +247,7 @@ impl Reply {
                 let questions: Vec<Question> =
                     serde_json::from_value(r.tool_input["questions"].clone()).unwrap_or_default();
                 if questions.is_empty() {
-                    bail!("dogwatch can't read this question. Press enter to open the agent.");
+                    bail!("dogwatch can't read this question. Press c to open Claude Code.");
                 }
                 Kind::Choices { questions, answers: Vec::new(), picked: BTreeSet::new() }
             }
@@ -240,17 +255,31 @@ impl Reply {
         };
         let open = request.is_none();
         Ok(Reply {
-            name: name.into(),
+            title: format!("{} {name}", if asked { "Answer" } else { "Write to" }),
             kind,
             request,
             text: String::new(),
-            id: id.clone(),
+            id: Some(id.clone()),
             session: session.clone(),
             // A long message starts at its end, where the question is.
             top: if open { usize::MAX } else { 0 },
             // Not on screen yet, so none of it was seen.
             below: usize::MAX,
         })
+    }
+
+    /// A message that continues a past session in the background.
+    pub fn past(name: &str, session: &Session, said: &str) -> Reply {
+        Reply {
+            title: format!("Continue {name}"),
+            kind: Kind::Open { said: said.into() },
+            request: None,
+            text: String::new(),
+            id: None,
+            session: session.id.clone(),
+            top: usize::MAX,
+            below: usize::MAX,
+        }
     }
 
     pub fn session(&self) -> &str {
@@ -341,7 +370,7 @@ impl Reply {
             }
             Kind::Open { .. } if code == KeyCode::Enter => {
                 if !typed.is_empty() {
-                    let to = To::Agent { id: self.id.clone() };
+                    let to = self.id.clone().map_or(To::Past, |id| To::Agent { id });
                     return Next::Send(Answer { session: self.session.clone(), typed, to });
                 }
             }
@@ -363,41 +392,60 @@ impl Reply {
 
 impl Answer {
     /// Delivers the answer. Takes up to a few seconds.
-    pub fn send(&self, claude: &Path) -> Result<()> {
+    pub fn send(&self, claude: &Path, past: Option<&Session>) -> Result<()> {
         match &self.to {
             To::Hook { request, output } => pass_on(request, output),
             To::Agent { id } => self.prompt(claude, id),
+            To::Past => self.revive(claude, past.context("the session is gone")?),
         }
+    }
+
+    /// Whether it continues a session that is no agent yet.
+    pub fn is_past(&self) -> bool {
+        matches!(self.to, To::Past)
+    }
+
+    fn revive(&self, claude: &Path, session: &Session) -> Result<()> {
+        // It can have been opened since, and two processes must not write to one conversation.
+        let agents = agents::list(claude)?;
+        if agents.iter().any(|a| a.session_id.as_ref() == Some(&session.id)) {
+            bail!("it is an agent again, so write to it in the list of agents");
+        }
+        self.resume(claude, &session.cwd).map(|_| ())
     }
 
     fn prompt(&self, claude: &Path, id: &str) -> Result<()> {
         // The list on screen can be seconds old, and stopping must not interrupt any work.
         let agents = agents::list(claude)?;
         let agent = agents.iter().find(|a| a.id.as_deref() == Some(id)).context("the agent is gone")?;
-        if agent.phase() != Phase::NeedsInput || is_prompt(agent) {
+        if agent.phase() == Phase::Working || is_prompt(agent) {
             bail!("the agent is no longer waiting for it");
         }
-        if !Path::new(&agent.cwd).is_dir() {
-            bail!("its directory no longer exists: {}", agent.cwd);
-        }
+        check_folder(&agent.cwd)?;
         // Claude Code continues a running session in a copy, and a stopped one in place.
         if agent.is_running() {
             agents::stop(claude, id)?;
         }
-        // Any option here would start a copy too. The agent keeps those it was started with.
-        let mut resume = Command::new(claude);
-        resume.args(["--resume", &self.session, "--bg", "--", &self.typed]).current_dir(&agent.cwd);
-        let out = agents::run(&mut resume, Duration::from_secs(30))?;
-        if !out.status.success() {
-            bail!("{}", agents::first_line(&out.stderr));
-        }
-        let said = String::from_utf8_lossy(&out.stdout);
-        let started = said.lines().find_map(|l| l.strip_prefix("backgrounded · "));
-        if let Some(other) = started.and_then(|l| l.split(' ').next()).filter(|other| *other != id) {
+        if let Some(other) = self.resume(claude, &agent.cwd)?.filter(|other| other != id) {
             bail!("Claude Code continued in a copy of the agent, {other}");
         }
         Ok(())
     }
+
+    /// Any option here would start a copy. The session keeps those it was started with.
+    fn resume(&self, claude: &Path, cwd: &str) -> Result<Option<String>> {
+        check_folder(cwd)?;
+        let mut resume = Command::new(claude);
+        resume.args(["--resume", &self.session, "--bg", "--", &self.typed]).current_dir(cwd);
+        agents::start(&mut resume)
+    }
+}
+
+fn check_folder(cwd: &str) -> Result<()> {
+    if !Path::new(cwd).is_dir() {
+        bail!("its directory no longer exists: {cwd}");
+    }
+    Ok(())
 }
 
 fn pass_on(request: &Request, output: &Value) -> Result<()> {

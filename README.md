@@ -11,14 +11,15 @@ past session, searchable across all your projects.
   ones still working, then the finished ones.
 - **Answer from the list.** `r` allows a command, picks an option or sends a reply, without
   opening the agent.
-- **Jump in and out.** `enter` attaches to an agent, and `ctrl+z` brings you back to dogwatch.
+- **Stay in one place.** `enter` shows a conversation next to the list, and `r` continues it, so
+  there is no need to go to Claude Code and back.
 - **See what they changed.** `d` shows the git branch and diff of an agent's folder.
 - **Follow their pull requests.** Each agent shows whether its pull request is open, passing its
   checks or merged.
 - **See where your tokens go.** Usage by session and by project, with subagents, models and days.
 - **Keep the past out of the way.** `h` opens your history on a screen of its own, listed by day.
 - **Find that old conversation.** Search the full text of your past sessions, step through
-  the matches, and resume the one you were looking for.
+  the matches, and continue the one you were looking for.
 - **Ask your history.** "How did I fix that login bug?" gets an answer, with the sessions it
   comes from.
 
@@ -42,8 +43,9 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 
 | Key | Does |
 | - | - |
-| `enter` | Attach to the agent, or resume the past session |
-| `r` | Answer an agent that needs you, without opening it |
+| `enter` | Read the conversation in the right pane; `esc` goes back |
+| `r` | Answer an agent that needs you, or write to one that is done or to a past session |
+| `c` | Open the conversation in Claude Code; `ctrl+z` comes back |
 | `/` | Search every conversation; `ctrl+n` and `ctrl+p` step through matches |
 | `h` | Show your past sessions by day; `←` and `→` go from one day to the next |
 | `a` | Ask a question about your past sessions |
@@ -56,16 +58,30 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `tab` | Switch between the list and the conversation; in a search, keep to one project |
 | `?`, `q` | Help, quit. Agents keep running when you quit |
 
-A past session reopens as a background agent, so `ctrl+z` brings you back from it too. It joins
-the list of agents, under "Needs you" until you write something in it or stop it.
+`enter` works the same on agents, search results, the sources of an answer and the sessions in
+the usage. In those last three, press it first to use `r` and `c` on what you are reading.
 
-Inside an agent, `←` works too, but it stops at Claude Code's own list of agents first. Press
-`esc` there to get back to dogwatch.
+An agent that is open in another terminal can be read but not written to or opened, because
+Claude Code has no way to attach to it.
 
-An agent that is open in another terminal can be read but not opened, because Claude Code
-has no way to attach to it.
+## Write to an agent
 
-## Answer without opening the agent
+`r` on an agent that is done, or on a past session, sends your next message. dogwatch continues
+the conversation as a background agent, which joins the list. While an agent is working, wait
+for it or stop it with `x` first.
+
+## Open Claude Code
+
+Only `c` leaves dogwatch. Inside the agent, `ctrl+z` brings you back. `←` works too, but it
+stops at Claude Code's own list of agents first, where `esc` gets you back to dogwatch. A past
+session that you open this way becomes a background agent, under "Needs you" until you write
+something in it or stop it.
+
+Before the first agent in a folder, Claude Code asks whether you trust it, and it only asks in
+its own screen. Run `claude` there once. dogwatch keeps the prompt that could not start, and
+`n` brings it back.
+
+## Answer an agent that needs you
 
 Press `r` on an agent that needs you:
 
@@ -76,11 +92,11 @@ Press `r` on an agent that needs you:
 
 ![Allowing a push, choosing an option, refusing a command with a reason and replying to a question, all from the list](docs/replies.gif)
 
-You can still open the agent and answer there. The first answer counts.
+You can still answer in Claude Code, with `c`. The first answer counts.
 
 Permissions and questions with choices can be answered from the list when dogwatch started the
 agent, with `n`. It passes that agent a [hook](https://code.claude.com/docs/en/hooks#permissionrequest)
-and leaves your own Claude Code settings alone. Open other agents to answer those, and also
+and leaves your own Claude Code settings alone. Use `c` to answer those of other agents, and also
 to approve a plan, allow network access from the sandbox, or stop being asked about a command.
 
 To deliver a typed reply, dogwatch stops the waiting agent and resumes it with your text. A
@@ -148,7 +164,9 @@ that the agent's folder is on. Changes on GitHub take up to a minute to show.
 
 The list on the left only has agents. Press `h` for your past sessions, the newest first and
 grouped by day, with the conversation next to them. `/` and `a` work there too, and `esc`
-brings you back to the agents. A past session that you resume moves to the list of agents.
+brings you back to the agents. A past session that you continue moves to the list of agents.
+
+![Going through the past sessions by day, reading one, and searching for another](docs/history.gif)
 
 ## Search
 
@@ -176,7 +194,7 @@ another terminal.
 
 Press `a` and ask something like "why did we drop Redis?". Claude Code searches your past
 sessions, reads the parts it needs, and answers with numbered sources. With the question
-field empty, `enter` resumes the selected source. Follow-up questions remember the earlier
+field empty, `enter` shows the selected source. Follow-up questions remember the earlier
 ones.
 
 It runs on your own Claude Code sign-in and counts towards your usage. It can only search and
@@ -191,7 +209,7 @@ dogwatch archive on
 ```
 
 dogwatch then saves a compressed copy of every session that has been idle for ten minutes.
-Once Claude Code deletes a session, you can still search it, read it and resume it. Resuming
+Once Claude Code deletes a session, you can still search it, read it and continue it. That
 puts its transcript back in `~/.claude/projects`.
 
 Copies are made while dogwatch is open, and whenever you search from a script, so use it at
@@ -265,7 +283,7 @@ Unlike the index, the archive can be the only copy of an old session.
 | `src/tui.rs` | Event loop, and background refresh every two seconds |
 | `src/notify.rs` | Notices when an agent needs you or ends, and picks how to alert you |
 | `src/reply.rs`, `src/ui_reply.rs` | Answer an agent: the hook, the dialog and the delivery |
-| `src/open.rs` | Chooses between attaching and resuming, so a conversation is never opened twice |
+| `src/open.rs` | Opens Claude Code, attaching or resuming, so a conversation is never opened twice |
 
 The sessions in the recordings are made up, and the waits are cut short.
 `docs/demo/record.py` records them again after the interface changes.

@@ -74,7 +74,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, view: &mut View) {
     if w < NARROW || (w < DIFF_ALONE && app.reading && app.showing_changes()) {
         let conversation = Rect::new(1, body.y, w - 2, body.height);
         let help = matches!(app.dialog, Dialog::Help);
-        if app.usage.is_some() && !help {
+        if app.usage.is_some() && !help && !app.reading {
             usage_ui::narrow(frame, app, conversation);
         } else if app.reading || app.asking || !matches!(app.dialog, Dialog::None | Dialog::Stop { .. }) {
             right(frame, app, view, conversation);
@@ -215,11 +215,22 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         }
         (Dialog::Reply(reply), _) => reply::keys(reply),
         (Dialog::Help, _) => hints(&[("any key", "close")]),
+        (Dialog::Logs { .. }, _) => hints(&[("↑↓", "scroll"), ("g/G", "start, end"), ("esc", "back")]),
+        _ if app.reading && !app.showing_changes() => {
+            let mut keys = vec![("↑↓", "scroll")];
+            keys.extend(app.can_reply().map(|what| ("r", what)));
+            keys.push(("c", "Claude Code"));
+            if !app.query().is_empty() {
+                keys.push(("ctrl+n/p", "match"));
+            }
+            keys.extend([("esc", "back"), ("g/G", "start, end")]);
+            hints(&keys)
+        }
         _ if app.asking && app.ask.running() => hints(&[("esc", "stop looking")]),
         _ if app.asking => {
             let mut keys = vec![("enter", "ask")];
             if app.ask.input.trim().is_empty() && !app.items.is_empty() {
-                keys = vec![("enter", "resume"), ("↑↓", "sources")];
+                keys = vec![("enter", "read"), ("↑↓", "sources")];
             }
             if !app.ask.talk.is_empty() {
                 keys.extend([("pgup/dn", "scroll"), ("ctrl+n", "new topic")]);
@@ -229,34 +240,27 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         }
         _ if app.usage.is_some() => usage_ui::keys(app),
         (_, Some(s)) => hints(&[
-            ("enter", "resume"),
+            ("enter", "read"),
             ("ctrl+n/p", "next, previous match"),
             ("tab", if s.project.is_some() { "all projects" } else { "this project" }),
             ("esc", "clear"),
         ]),
-        _ if app.reading && app.showing_changes() => hints(&[
-            ("↑↓", "scroll"),
-            ("←→", "file"),
-            ("enter", "open agent"),
-            ("tab", "list"),
-            ("d", "conversation"),
-        ]),
-        _ if app.reading => {
-            hints(&[("↑↓", "scroll"), ("g/G", "start, end"), ("enter", "open"), ("tab", "back to list")])
+        _ if app.reading && app.showing_changes() => {
+            hints(&[("↑↓", "scroll"), ("←→", "file"), ("tab", "list"), ("d", "conversation")])
         }
         _ if app.history => hints(&[
-            ("enter", "resume"),
+            ("enter", "read"),
+            ("r", "continue"),
             ("←→", "day"),
             ("/", "search"),
             ("a", "ask"),
-            ("tab", "pane"),
             ("?", "help"),
             ("esc", "agents"),
         ]),
         _ => {
             let mut keys = vec![
-                ("enter", "open"),
-                ("r", "answer"),
+                ("enter", "read"),
+                ("r", app.can_reply().unwrap_or_default()),
                 ("d", "diff"),
                 ("x", "stop"),
                 ("n", "new"),
@@ -268,12 +272,12 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             if app.current().is_some_and(|i| app.pulls.contains_key(&i.key)) {
                 keys.insert(3, ("o", "browser"));
             }
-            if !app.can_reply() {
+            if app.can_reply().is_none() {
                 keys.remove(1);
             }
-            keys.extend([("l", "logs"), ("tab", "pane"), ("?", "help")]);
+            keys.extend([("l", "logs"), ("c", "Claude Code"), ("tab", "pane"), ("?", "help")]);
             // At 80 columns not every key fits. The help lists these too.
-            for spare in ["tab", "l", "u", "a", "n", "h"] {
+            for spare in ["tab", "c", "l", "u", "a", "n", "h"] {
                 if hints(&keys).iter().map(Span::width).sum::<usize>() > area.width as usize {
                     keys.retain(|(key, _)| *key != spare);
                 }
@@ -522,16 +526,17 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
             let below = new_agent(frame, &prompt, &app.short_path(&dir), &saved, area);
             return skills::draw(frame, app, below);
         }
+        Dialog::Logs { name, text, top, .. } => return logs(frame, name, text.as_ref(), top, area),
         _ => {}
     }
-    if app.asking {
+    if app.asking && !app.reading {
         return questions(frame, app, view, area);
     }
     if app.showing_changes() {
         (view.top, view.page) = changes::draw(frame, app, &mut view.changes, area);
         return;
     }
-    if app.usage.is_some() {
+    if app.usage.is_some() && !app.reading {
         return usage_ui::detail(frame, app, area);
     }
     let Some(item) = app.current() else { return };
@@ -649,9 +654,9 @@ fn conversation(app: &App, item: &Item, width: usize) -> (Vec<Line<'static>>, Op
         let what = if away {
             ["It is open in another terminal.", "Go there to answer."]
         } else if item.agent.as_ref().is_some_and(crate::reply::can_answer) {
-            ["Press r to answer it here,", "or enter to open it."]
+            ["Press r to answer it here.", ""]
         } else {
-            ["Press enter to open it and answer.", "Then ctrl+z brings you back here."]
+            ["Only Claude Code can show what it asks.", "Press c to open it, and ctrl+z to return."]
         };
         let boxed = Style::new().bg(t.waiting).fg(t.waiting_text);
         let row = |text: String, style: Style| {
@@ -663,7 +668,7 @@ fn conversation(app: &App, item: &Item, width: usize) -> (Vec<Line<'static>>, Op
         };
         lines.push(Line::default());
         lines.push(row(format!("! {}", waiting(item).1), bold(boxed.fg(t.attention))));
-        lines.extend(what.map(|w| row(w.into(), boxed)));
+        lines.extend(what.iter().filter(|w| !w.is_empty()).map(|w| row(w.to_string(), boxed)));
     }
     (lines, match_line)
 }
@@ -803,16 +808,39 @@ fn new_agent(frame: &mut Frame, prompt: &str, dir: &str, saved: &[String], area:
     Rect { y: area.y + used, height: area.height - used, ..area }
 }
 
+/// What an agent printed lately.
+fn logs(frame: &mut Frame, name: &str, text: Option<&Result<String, String>>, top: &mut usize, area: Rect) {
+    let width = area.width as usize;
+    let title = fit(vec![Span::styled(format!("Logs of {name}"), bold(plain()))], width);
+    frame.render_widget(Line::from(title), Rect { height: 1, ..area });
+    let loaded = text.is_some();
+    let (text, style) = match text {
+        None => ("Reading the logs…", dim()),
+        Some(Ok(text)) if text.is_empty() => ("It has not printed anything.", dim()),
+        Some(Ok(text)) => (text.as_str(), plain()),
+        Some(Err(why)) => (why.as_str(), Style::new().fg(theme().failed)),
+    };
+    let wrapped = text.split('\n').flat_map(|l| textwrap::wrap(l, width.max(10)));
+    let lines: Vec<Line> = wrapped.map(|l| Line::styled(l.into_owned(), style)).collect();
+    let area = Rect { y: area.y + 2, height: area.height.saturating_sub(2), ..area };
+    let first = (*top).min(lines.len().saturating_sub(area.height as usize));
+    if loaded {
+        *top = first;
+    }
+    let shown: Vec<Line> = lines.into_iter().skip(first).take(area.height as usize).collect();
+    frame.render_widget(Paragraph::new(shown), area);
+}
+
 fn help(frame: &mut Frame, area: Rect) {
     let rows = [
         ("↑ ↓  j k", "move, or scroll the conversation"),
-        ("enter", "open the agent, or resume"),
-        ("ctrl+z", "in an agent: back to dogwatch"),
+        ("enter", "read it on the right; esc back"),
         ("p", "group agents by project or state"),
         ("d", "what an agent changed; ←→ by file"),
         ("o", "open its pull request in a browser"),
-        ("r", "answer an agent that needs you"),
+        ("r", "answer, or write to continue it"),
         ("l", "show an agent's logs"),
+        ("c", "Claude Code; ctrl+z comes back"),
         ("x", "stop an agent, asks first"),
         ("n", "new agent; / there lists skills"),
         ("/", "search every conversation"),
