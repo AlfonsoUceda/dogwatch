@@ -2329,3 +2329,137 @@ fn messages_are_read_again_only_when_the_index_changed() {
     s.app.reload().unwrap();
     assert!(s.text().contains("All done here."));
 }
+
+impl Screen {
+    /// Changes what the first agent is doing, as Claude Code lists it.
+    fn first_is(&mut self, state: &str, status: &str) {
+        let mut agents = self.app.agents.clone();
+        let first = agents.iter_mut().find(|a| a.session_id.as_deref() == Some("refund")).unwrap();
+        (first.state, first.status) = (Some(state.into()), Some(status.into()));
+        (first.waiting_for, first.request) = (None, None);
+        self.app.set_agents(Ok(agents)).unwrap();
+    }
+
+    fn later(&mut self, seconds: i64) -> Action {
+        self.app.now += Duration::seconds(seconds);
+        self.app.next_in_line()
+    }
+
+    /// Writes to the first agent while it works.
+    fn put_in_line(&mut self, text: &str) {
+        self.first_is("working", "busy");
+        self.press(KeyCode::Home);
+        let at = self.app.items.iter().position(|i| i.key == "refund").unwrap();
+        for _ in 0..at {
+            self.press(KeyCode::Down);
+        }
+        self.press(KeyCode::Char('r'));
+        assert!(self.text().contains("It is working."), "{}", self.text());
+        self.write(text);
+        assert!(matches!(self.press(KeyCode::Enter), Action::None));
+    }
+}
+
+#[test]
+fn a_message_to_a_working_agent_waits_until_it_finishes() {
+    let mut s = Screen::new(100, 30, true, true);
+    s.put_in_line("And the docs");
+    let text = s.text();
+    assert!(text.contains("next: And the docs") && text.contains("Sent when Claude finishes."), "{text}");
+    assert!(s.view.spinning);
+    assert!(matches!(s.later(60), Action::None));
+
+    // Done for a moment only: it turns out to ask something, and this is no answer to that.
+    s.first_is("done", "idle");
+    assert!(matches!(s.later(0), Action::None));
+    s.first_is("blocked", "idle");
+    assert!(matches!(s.later(60), Action::None));
+    assert!(s.text().contains("Waits until Claude has your answer"));
+    s.press(KeyCode::Char('r'));
+    assert!(!from_line(&s.text(), "Answer").contains("docs█"));
+    s.write("Yes");
+    let Action::Reply(answer, None) = s.press(KeyCode::Enter) else { panic!("did not answer") };
+    assert_eq!((answer.typed.as_str(), answer.is_reply()), ("Yes", true));
+    s.app.replied(answer, Ok(()));
+    s.first_is("working", "busy");
+    s.later(60);
+
+    s.first_is("done", "idle");
+    assert!(matches!(s.later(0), Action::None));
+    assert!(matches!(s.later(4), Action::None));
+    let Action::Reply(answer, None) = s.later(1) else { panic!("did not send") };
+    assert_eq!((answer.typed.as_str(), answer.is_by_itself()), ("And the docs", true));
+    assert!(!s.text().contains("next:"));
+    assert!(matches!(s.later(60), Action::None));
+    s.app.replied(answer, Ok(()));
+    assert!(s.text().contains("Sent to fix-refund-rounding."));
+    assert_eq!(s.app.in_line_count(), 0);
+}
+
+#[test]
+fn a_message_in_line_can_be_changed_and_taken_out() {
+    let mut s = Screen::new(100, 30, true, true);
+    s.put_in_line("And the docs");
+    assert!(s.text().contains("In line."));
+    s.press(KeyCode::Char('r'));
+    assert!(s.text().contains("And the docs█"));
+    // It does not go out while you change it.
+    s.first_is("done", "idle");
+    s.later(0);
+    assert!(matches!(s.later(60), Action::None));
+    s.first_is("working", "busy");
+    s.write(" too");
+    s.press(KeyCode::Enter);
+    assert!(s.text().contains("next: And the docs too"));
+
+    s.press(KeyCode::Char('r'));
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("It no longer waits."));
+    assert_eq!(s.app.in_line_count(), 0);
+    s.press(KeyCode::Char('r'));
+    assert!(s.text().contains("And the docs too█"));
+}
+
+#[test]
+fn a_message_in_line_stays_with_an_agent_that_did_not_finish() {
+    let mut s = Screen::new(100, 30, true, true);
+    s.put_in_line("And the docs");
+    for (state, status) in [("stopped", ""), ("failed", ""), ("working", "idle")] {
+        s.first_is(state, status);
+        s.later(0);
+        assert!(matches!(s.later(60), Action::None), "{state}");
+        assert!(s.text().contains("Not sent yet. Press r to send it."), "{}", s.text());
+    }
+    s.first_is("stopped", "");
+    s.press(KeyCode::Char('r'));
+    let Action::Reply(answer, None) = s.press(KeyCode::Enter) else { panic!("did not send") };
+    // It stays in line until it has arrived, and is not tried again by itself.
+    s.app.replied(answer, Err(anyhow::anyhow!("no network")));
+    assert!(s.text().contains("Not sent: no network. Press r"), "{}", s.text());
+    s.first_is("done", "idle");
+    s.later(0);
+    assert!(matches!(s.later(60), Action::None));
+}
+
+#[test]
+fn other_features_send_through_the_line_too() {
+    let mut s = Screen::new(100, 30, true, true);
+    s.put_in_line("And the docs");
+    assert!(matches!(s.app.write("refund", "Fix the\nchecks".into()), Action::None));
+    assert_eq!(s.app.in_line("refund"), Some("And the docs\n\nFix the\nchecks"));
+    s.first_is("done", "idle");
+    s.later(0);
+    let Action::Reply(first, None) = s.later(60) else { panic!("did not send") };
+    // What comes while the first is on its way waits for its own turn, whatever happens to that one.
+    assert!(matches!(s.app.write("refund", "Push it".into()), Action::None));
+    s.app.replied(first, Err(anyhow::anyhow!("no network")));
+    assert_eq!(s.app.in_line("refund"), Some("And the docs\n\nFix the\nchecks\n\nPush it"));
+
+    // A free agent gets it now. One that got work in the meantime gets it later.
+    let mut s = Screen::new(100, 30, true, true);
+    s.first_is("done", "idle");
+    let Action::Reply(answer, None) = s.app.write("refund", "Go on".into()) else { panic!("did not send") };
+    s.app.replied(answer, Err(crate::reply::Busy.into()));
+    assert_eq!(s.app.in_line("refund"), Some("Go on"));
+    assert!(matches!(s.app.write("webhook", "Go on".into()), Action::Reply(_, Some(_))));
+}

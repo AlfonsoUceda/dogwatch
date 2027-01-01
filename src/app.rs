@@ -28,11 +28,14 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
+#[path = "line.rs"]
+pub mod line;
 #[path = "select.rs"]
 pub mod select;
 #[path = "sent.rs"]
 mod sent;
 
+use line::Line;
 use select::{Place, Selection, Shown};
 use sent::Sent;
 
@@ -323,6 +326,8 @@ pub struct App {
     /// The agents that are being stopped, moved or switched, by their keys. Each of these can
     /// stop an agent and start it again, so two at once would undo each other.
     busy: Vec<String>,
+    /// What waits for agents that are still at work.
+    pub line: Line,
     /// What was sent and is not in the transcript yet, or has no reaction yet.
     sent: Vec<Sent>,
     /// The tasks of agents that were not started, latest last.
@@ -413,6 +418,7 @@ impl App {
             dialog: Dialog::None,
             drafts: HashMap::new(),
             busy: Vec::new(),
+            line: Line::default(),
             sent: Vec::new(),
             unstarted: Vec::new(),
             follow: false,
@@ -452,10 +458,12 @@ impl App {
 
     pub fn set_agents(&mut self, listed: Result<Vec<Agent>>) -> Result<()> {
         self.listed = true;
+        self.refresh_line();
         match listed {
             Ok(agents) => {
                 self.agents = agents;
                 self.agents_error = None;
+                self.say_why_it_waits();
                 let new = self.agents.iter().find(|a| a.id.is_some() && a.id == self.awaited);
                 if let Some(key) = new.map(Agent::key) {
                     self.awaited = None;
@@ -1426,15 +1434,27 @@ impl App {
                 Next::Stay => {}
                 Next::Close => {
                     let (session, text) = (reply.session().to_string(), std::mem::take(&mut reply.text));
+                    let waited = reply.waited;
                     self.dialog = Dialog::None;
+                    let left = waited && self.leave_line(&session);
                     if !text.trim().is_empty() {
-                        self.drafts.insert(session, text);
-                        return self.say("Kept what you typed. Press r to go on with it.".into());
+                        let mut draft = self.drafts.remove(&session).unwrap_or_default();
+                        line::join(&mut draft, &text);
+                        self.drafts.insert(session, draft);
+                        let kept = "Kept what you typed. Press r to go on with it.";
+                        return self.say(if left {
+                            format!("It no longer waits. {kept}")
+                        } else {
+                            kept.into()
+                        });
+                    }
+                    if left {
+                        return self.say("Deleted the message that waited.".into());
                     }
                 }
                 Next::Send(answer) => {
                     self.dialog = Dialog::None;
-                    return self.send(answer);
+                    return self.send(*answer);
                 }
             },
             Dialog::Logs { top, .. } => match code {
@@ -1658,12 +1678,19 @@ impl App {
         let item = self.current().filter(|i| !self.is_sending(&i.key) && !self.busy.contains(&i.key))?;
         match &item.agent {
             Some(agent) if reply::can_answer(agent) => Some("answer"),
-            Some(agent) => reply::can_write(agent).then_some("write"),
+            Some(agent) if !reply::can_write(agent) => None,
+            Some(agent) if self.in_line(&item.key).is_some() => {
+                Some(if agent.phase() == Phase::Working { "change message" } else { "send message" })
+            }
+            Some(_) => Some("write"),
             None => Some("continue"),
         }
     }
 
-    fn send(&mut self, answer: reply::Answer) -> Action {
+    fn send(&mut self, mut answer: reply::Answer) -> Action {
+        if answer.request().is_none() && !self.line_up(&mut answer) {
+            return Action::None;
+        }
         if !answer.is_past() {
             if let Err(e) = self.show_sent(&answer) {
                 self.replied(answer, Err(e));
@@ -1712,10 +1739,24 @@ impl App {
         };
         match reply {
             Ok(mut reply) => {
-                if let Some(text) = self.drafts.remove(reply.session()) {
+                let session = reply.session().to_string();
+                if reply.is_message() {
+                    match self.take_from_line(&session) {
+                        Ok(Some(text)) => (reply.text, reply.waited) = (text, true),
+                        Ok(None) => {}
+                        Err(e) => {
+                            self.say(e.to_string());
+                            return;
+                        }
+                    }
+                }
+                if !reply.waited
+                    && let Some(text) = self.drafts.remove(&session)
+                {
                     reply.text = text;
                 }
                 self.dialog = Dialog::Reply(Box::new(reply));
+                self.say_why_it_waits();
             }
             Err(e) => {
                 self.say(e.to_string());
@@ -1725,6 +1766,9 @@ impl App {
 
     pub fn replied(&mut self, answer: reply::Answer, result: Result<()>) {
         self.sent_arrived(&answer.session, result.is_ok());
+        if self.line_moved(&answer, &result) {
+            return;
+        }
         match result {
             Ok(()) => self.tell(Notice::done("Sent.")),
             Err(e) => {

@@ -35,7 +35,7 @@ fn press(reply: &mut Reply, keys: &str) -> Option<Answer> {
     for c in keys.chars() {
         let code = if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) };
         if let Next::Send(answer) = reply.key(code, false) {
-            sent = Some(answer);
+            sent = Some(*answer);
         }
     }
     sent
@@ -183,7 +183,6 @@ fn leaves_other_prompts_to_claude_code() {
     let prompt = Agent { waiting_for: Some("sandbox request".into()), ..waiting(None) };
     assert!(refused(&prompt).contains("Press c"));
     assert!(refused(&Agent { id: None, ..waiting(None) }).contains("another terminal"));
-    assert!(refused(&Agent { state: Some("working".into()), ..waiting(None) }).contains("still working"));
 
     let plan = r#"{"session_id":"s1","tool_name":"ExitPlanMode","tool_input":{"plan":"x"}}"#;
     let dir = tempfile::tempdir().unwrap();
@@ -262,4 +261,12 @@ esac
     let agent = agents::list(&claude).unwrap().remove(0);
     let answer = press(&mut Reply::new("x", &agent, vec![]).unwrap(), "go on\n").unwrap();
     answer.send(&claude, None).unwrap();
+
+    // One from the line goes only to an agent that has finished.
+    for (state, free) in [("done", true), ("stopped", false), ("blocked", false), ("working", false)] {
+        let now = list.replace("done", state).replace(r#""pid":1,"#, "");
+        fs::write(dir.path().join("list"), now).unwrap();
+        let sent = Answer::message(&agent, "go on".into()).unwrap().once_done().send(&claude, None);
+        assert_eq!(sent.as_ref().err().map(|e| e.is::<Busy>()), (!free).then_some(true), "{state}");
+    }
 }

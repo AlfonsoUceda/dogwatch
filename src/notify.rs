@@ -30,7 +30,8 @@ pub struct Watch {
 
 impl Watch {
     /// Returns the alert that a new listing calls for, one for all agents that changed.
-    pub fn update(&mut self, agents: &[Agent]) -> Option<String> {
+    /// Agents that go on by themselves need no alert when they finish.
+    pub fn update(&mut self, agents: &[Agent], goes_on: impl Fn(&Agent) -> bool) -> Option<String> {
         let first = self.phases.is_none();
         let phases = self.phases.get_or_insert_default();
         let mut changed = Vec::new();
@@ -39,6 +40,9 @@ impl Watch {
             let before = phases.insert(agent.key(), phase);
             // A session in another terminal is one you are typing in, and Claude Code
             // alerts you there itself.
+            if phase == Phase::Done && goes_on(agent) {
+                continue;
+            }
             if !first && agent.id.is_some() && before != Some(phase) && verb(phase).is_some() {
                 changed.push(agent);
             }
@@ -170,19 +174,19 @@ mod tests {
     #[test]
     fn alerts_once_for_each_change_that_matters() {
         let mut watch = Watch::default();
-        assert_eq!(watch.update(&[agent("a", "blocked"), agent("b", "working")]), None);
+        assert_eq!(watch.update(&[agent("a", "blocked"), agent("b", "working")], |_| false), None);
         let mut asking = agent("b", "blocked");
         asking.waiting_for = Some("permission prompt".into());
         let now = [agent("a", "blocked"), asking];
-        assert_eq!(watch.update(&now).as_deref(), Some("b needs you: permission prompt"));
-        assert_eq!(watch.update(&now), None);
-        assert_eq!(watch.update(&[agent("a", "working"), agent("b", "stopped")]), None);
-        assert_eq!(watch.update(&[agent("a", "done")]).as_deref(), Some("a finished"));
+        assert_eq!(watch.update(&now, |_| false).as_deref(), Some("b needs you: permission prompt"));
+        assert_eq!(watch.update(&now, |_| false), None);
+        assert_eq!(watch.update(&[agent("a", "working"), agent("b", "stopped")], |_| false), None);
+        assert_eq!(watch.update(&[agent("a", "done")], |_| false).as_deref(), Some("a finished"));
         // Leaving the list and coming back unchanged is not news.
-        assert_eq!(watch.update(&[]), None);
-        assert_eq!(watch.update(&[agent("a", "done")]), None);
+        assert_eq!(watch.update(&[], |_| false), None);
+        assert_eq!(watch.update(&[agent("a", "done")], |_| false), None);
         // Started and ended between two listings.
-        let both = watch.update(&[agent("c", "failed"), agent("d", "done")]);
+        let both = watch.update(&[agent("c", "failed"), agent("d", "done")], |_| false);
         assert_eq!(both.as_deref(), Some("c failed, and 1 other agent changed"));
     }
 
@@ -190,8 +194,8 @@ mod tests {
     fn leaves_sessions_in_other_terminals_alone() {
         let session = |status: &str| Agent { id: None, status: Some(status.into()), ..agent("a", "") };
         let mut watch = Watch::default();
-        watch.update(&[session("busy")]);
-        assert_eq!(watch.update(&[session("waiting")]), None);
+        watch.update(&[session("busy")], |_| false);
+        assert_eq!(watch.update(&[session("waiting")], |_| false), None);
     }
 
     #[test]
@@ -214,5 +218,15 @@ mod tests {
         assert_eq!(route(&[("TERM_PROGRAM", "ghostty"), ("TMUX", "x")]), Route::Desktop);
         assert_eq!(route(&[("TERM_PROGRAM", "Apple_Terminal")]), Route::Desktop);
         assert_eq!(route(&[("TERM", "xterm-256color"), ("SSH_CONNECTION", "x")]), Route::Bell);
+    }
+
+    #[test]
+    fn an_agent_that_goes_on_by_itself_needs_no_alert() {
+        let agent =
+            |state: &str| Agent { id: Some("a".into()), state: Some(state.into()), ..Default::default() };
+        let mut watch = Watch::default();
+        watch.update(&[agent("working")], |_| true);
+        assert_eq!(watch.update(&[agent("done")], |_| true), None);
+        assert!(watch.update(&[agent("failed")], |_| true).is_some());
     }
 }
