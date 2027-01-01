@@ -763,18 +763,16 @@ impl App {
     pub fn paste(&mut self, text: &str) -> Result<()> {
         // Terminals send the line breaks of a paste as carriage returns.
         let lines = text.replace("\r\n", "\n").replace('\r', "\n");
-        let text = crate::transcript::printable(lines.trim_matches('\n')).replace('\n', " ");
+        let lines = crate::transcript::printable(lines.trim_matches('\n'));
+        if let Some(message) = self.message_field() {
+            message.push_str(&lines);
+            return Ok(());
+        }
+        let text = lines.replace('\n', " ");
         if let Dialog::NewAgent { picker: Some(picker), .. } | Dialog::Move { picker, .. } = &mut self.dialog
         {
             picker.typed.push_str(&text);
             picker.at = 0;
-        } else if let Dialog::NewAgent { prompt, skill, .. } = &mut self.dialog {
-            prompt.push_str(&text);
-            *skill = 0;
-        } else if let Dialog::Reply(reply) = &mut self.dialog {
-            if reply.typing() {
-                reply.text.push_str(&text);
-            }
         } else if self.reading {
             // There is no text field next to a conversation.
         } else if let (Dialog::None, true) = (&self.dialog, self.asking) {
@@ -786,6 +784,18 @@ impl App {
         Ok(())
     }
 
+    /// The field with a message to an agent, if the keys go to one. It can have several lines.
+    fn message_field(&mut self) -> Option<&mut String> {
+        match &mut self.dialog {
+            Dialog::NewAgent { prompt, skill, picker: None, .. } => {
+                *skill = 0;
+                Some(prompt)
+            }
+            Dialog::Reply(reply) if reply.typing() => Some(&mut reply.text),
+            _ => None,
+        }
+    }
+
     /// `page` is how many lines of conversation fit on the screen, `top` the first one shown.
     pub fn key(&mut self, key: KeyEvent, page: usize, top: usize) -> Result<Action> {
         // Typing must not take away an error that nobody had the time to read.
@@ -795,6 +805,15 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             return Ok(Action::Quit);
+        }
+        // The keys for a new line in Claude Code. Most terminals report shift+enter as enter.
+        let new_line = match key.code {
+            KeyCode::Enter => key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT),
+            code => ctrl && code == KeyCode::Char('j'),
+        };
+        if new_line && let Some(message) = self.message_field() {
+            message.push('\n');
+            return Ok(Action::None);
         }
         if !matches!(self.dialog, Dialog::None) {
             return Ok(self.dialog_key(key.code, ctrl));
@@ -1320,7 +1339,7 @@ impl App {
                     }
                     let change = if is_saved { prompts::forget } else { prompts::save };
                     let path = self.prompts.as_deref().context("no data directory for this user");
-                    match path.and_then(|path| change(path, prompt.trim())) {
+                    match path.and_then(|path| change(path, &one_line(prompt))) {
                         Ok(now) => *saved = now,
                         Err(e) => self.notice = Some(Notice::error(format!("{e:#}"))),
                     }
@@ -1777,10 +1796,15 @@ fn group(agent: &Agent) -> Group {
 
 /// Which saved prompt is in the field. Once it is edited, it is a new prompt.
 pub fn chosen(saved: &[String], prompt: &str) -> Option<usize> {
-    saved.iter().position(|s| s == prompt.trim())
+    saved.iter().position(|s| *s == one_line(prompt))
 }
 
-/// Applies a key to a one-line text field. Returns whether the text changed.
+/// A prompt as it is saved: the file has one on each line.
+fn one_line(prompt: &str) -> String {
+    prompt.trim().replace('\n', " ")
+}
+
+/// Applies a key to the end of a text field. Returns whether the text changed.
 pub fn edit(text: &mut String, code: KeyCode, ctrl: bool) -> bool {
     let before = text.len();
     match code {
@@ -1791,7 +1815,7 @@ pub fn edit(text: &mut String, code: KeyCode, ctrl: bool) -> bool {
         }
         KeyCode::Char('u') if ctrl => text.clear(),
         KeyCode::Char('w') if ctrl => {
-            let kept = text.trim_end().rfind(' ').map_or(0, |i| i + 1);
+            let kept = text.trim_end().rfind([' ', '\n']).map_or(0, |i| i + 1);
             text.truncate(kept);
         }
         KeyCode::Char(c) if !ctrl => text.push(c),

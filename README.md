@@ -82,6 +82,9 @@ While you answer, the end of the conversation stays above the question, and `↑
 the conversation as a background agent, which joins the list. While an agent is working, wait
 for it or stop it with `x` first.
 
+`enter` sends it. For a new line, press `ctrl+j`, or `alt+enter` in terminals that pass it on. Text that
+you paste keeps its lines. The same goes for the prompt of a new agent.
+
 Your message shows up right away, and a spinner below it turns for as long as Claude works. If
 it could not be delivered, it goes away again, and `r` brings back what you typed.
 
@@ -208,6 +211,7 @@ same key there.
 ## Saved prompts
 
 Press `n` and type a task that you repeat, such as "fix the failing tests". `ctrl+s` saves it.
+A prompt with several lines is saved as one.
 The next time, press `n` and then `↓` to go through your saved prompts, add details if you
 like, and press `enter` to start. `ctrl+d` forgets the one you are on.
 

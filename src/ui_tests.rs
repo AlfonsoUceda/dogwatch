@@ -349,7 +349,7 @@ fn new_agent_prompt_is_passed_as_text() {
     let Action::Start(command, _) = s.press(KeyCode::Enter) else { panic!("did not start") };
     let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
     let [first, "--settings", settings, "--", prompt] = args[..] else { panic!("{args:?}") };
-    assert_eq!((first, prompt), ("--bg", "--help two lines"));
+    assert_eq!((first, prompt), ("--bg", "--help two\nlines"));
     let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
     assert_eq!(settings["hooks"]["PermissionRequest"][0]["hooks"][0]["args"][0], "hook");
     assert_eq!(command.get_current_dir().unwrap(), Path::new(&home).join("code/checkout-api"));
@@ -771,6 +771,39 @@ fn pasted_lines_stay_apart() {
         s.app.paste(pasted).unwrap();
         assert_eq!(s.app.query(), "currency totals");
     }
+}
+
+#[test]
+fn a_message_can_have_several_lines() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.app.prompts = Some(s._dir.path().join("prompts.txt"));
+    s.press(KeyCode::Char('n'));
+    s.app.paste("def f():\r    return 1\r").unwrap();
+    s.press_with(KeyCode::Enter, KeyModifiers::ALT);
+    s.write("Fix");
+    s.press_with(KeyCode::Char('j'), KeyModifiers::CONTROL);
+    s.write("it");
+    let text = s.text();
+    for line in ["def f():", "    return 1", "Fix", "it█"] {
+        assert!(text.lines().any(|l| l.ends_with(&format!("┃  {line}"))), "{line}\n{text}");
+    }
+    // A saved prompt takes one line of its file.
+    s.press_with(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let saved = fs::read_to_string(s.app.prompts.as_ref().unwrap()).unwrap();
+    assert_eq!(saved, "def f():     return 1 Fix it\n");
+    let Action::Start(command, _) = s.press(KeyCode::Enter) else { panic!("did not start") };
+    assert_eq!(command.get_args().last().unwrap(), "def f():\n    return 1\nFix\nit");
+
+    // The same in an answer. Elsewhere a new line is the enter key.
+    let mut agents = s.app.agents.clone();
+    agents[0].waiting_for = None;
+    s.app.set_agents(Ok(agents)).unwrap();
+    s.press(KeyCode::Char('r'));
+    s.app.paste("one\ntwo").unwrap();
+    s.press_with(KeyCode::Enter, KeyModifiers::ALT);
+    s.write("three");
+    let Action::Reply(answer, None) = s.press(KeyCode::Enter) else { panic!("did not answer") };
+    assert_eq!(answer.typed, "one\ntwo\nthree");
 }
 
 #[test]
