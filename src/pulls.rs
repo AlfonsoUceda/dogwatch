@@ -82,6 +82,8 @@ struct Known {
     due: Option<Instant>,
     /// Size of the transcript when it was last searched for `link`.
     size: u64,
+    /// Up to where it was searched.
+    searched: u64,
     link: Option<String>,
     pull: Option<Pull>,
 }
@@ -116,9 +118,14 @@ impl Watcher {
         if let Some(path) = &wanted.target.transcript {
             let size = path.metadata().map_or(0, |m| m.len());
             if size != known.size {
+                if size < known.size {
+                    // It was written anew.
+                    (known.searched, known.link, known.due) = (0, None, None);
+                }
                 known.size = size;
-                let link = transcript::last_pull_request(path);
-                if link != known.link {
+                // A long conversation takes a while to read, so each part is read only once.
+                let link = transcript::last_pull_request(path, &mut known.searched);
+                if link.is_some() && link != known.link {
                     (known.link, known.due) = (link, None);
                 }
             }

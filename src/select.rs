@@ -35,12 +35,14 @@ pub enum Selection {
     Text { from: (Place, Place), to: (Place, Place) },
 }
 
-/// The part of a message that one row shows.
+/// The part of a message that one row shows. A long conversation has many of these, so what is
+/// needed only for the rows on screen is not in here.
 #[derive(Debug, Clone)]
 pub struct Row {
     pub message: i64,
+    /// Which of the rows of its message this is.
+    pub line: usize,
     pub text: Range<usize>,
-    pub cells: Vec<Cell>,
     pub tool: bool,
     /// The row was too narrow to show all of it.
     pub cut: bool,
@@ -59,6 +61,8 @@ pub struct Cell {
 pub struct Shown {
     /// One for each line of the conversation; `None` where there is no message.
     pub rows: Vec<Option<Row>>,
+    /// How wide the conversation was laid out.
+    pub width: usize,
     /// Empty while no conversation is on screen.
     pub area: Rect,
     pub top: usize,
@@ -98,6 +102,13 @@ pub fn cells(text: &str, start: usize) -> Vec<Cell> {
 }
 
 impl App {
+    /// The characters of a row. Lays out its message again, which is quick for a single one.
+    pub fn cells(&self, row: &Row) -> Vec<Cell> {
+        let Some(message) = self.message(row.message) else { return Vec::new() };
+        let mut rows = crate::ui::message(message, self.query(), self.shown.width);
+        if row.line < rows.len() { rows.swap_remove(row.line).cells } else { Vec::new() }
+    }
+
     fn message(&self, id: i64) -> Option<&Message> {
         self.preview.messages.iter().find(|m| m.id == id)
     }
@@ -201,7 +212,7 @@ impl App {
 
     /// The last message that starts on screen, or that is on screen at all.
     fn message_on_screen(&self) -> Option<i64> {
-        let Shown { rows, area, top } = &self.shown;
+        let Shown { rows, area, top, .. } = &self.shown;
         let said = |r: &&Row| !r.tool;
         let mut shown = rows.iter().skip(*top).take(area.height.into()).flatten().filter(said).rev();
         let last = shown.clone().next();
@@ -464,7 +475,7 @@ impl App {
     /// Where the character at a point of the screen starts and ends. Next to a row, that is the
     /// closest end of it.
     fn character(&self, x: u16, y: u16) -> Option<(Place, Place)> {
-        let Shown { rows, area, top } = &self.shown;
+        let Shown { rows, area, top, .. } = &self.shown;
         let y = y.clamp(area.y, area.bottom().saturating_sub(1)) - area.y;
         let index = (top + y as usize).min(rows.len().checked_sub(1)?);
         let Some(row) = &rows[index] else {
@@ -484,12 +495,13 @@ impl App {
             return Some((end, end));
         }
         // On a border or the sign of a list, that is the character before it.
-        let after = row.cells.partition_point(|c| c.columns.start <= column);
-        Some(match after.checked_sub(1).map(|i| &row.cells[i]) {
+        let cells = self.cells(row);
+        let after = cells.partition_point(|c| c.columns.start <= column);
+        Some(match after.checked_sub(1).map(|i| &cells[i]) {
             Some(cell) if cell.columns.contains(&column) => {
                 (place(cell.source.start), place(cell.source.end))
             }
-            Some(_) if after == row.cells.len() => (end, end),
+            Some(_) if after == cells.len() => (end, end),
             Some(before) => (place(before.source.end), place(before.source.end)),
             None => (start, start),
         })

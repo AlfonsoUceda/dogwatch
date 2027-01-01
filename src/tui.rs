@@ -1,6 +1,6 @@
 //! The event loop: owns the terminal, and keeps the slow work on other threads.
 
-use crate::agents::{self, Agent};
+use crate::agents::{self, Agent, Phase};
 use crate::app::{Action, App, Notice, Task, Tone};
 use crate::archive;
 use crate::ask::{self, Running, Step};
@@ -29,13 +29,21 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const GH: &str = "gh";
 const REFRESH: Duration = Duration::from_secs(2);
+/// How long dogwatch counts as in use after a key, a click or a change of focus.
+const IN_USE: Duration = Duration::from_secs(60);
+/// How often to list the agents while dogwatch is not in use. Each time starts Claude Code, which
+/// takes far more of the processor than dogwatch itself.
+const REFRESH_WORKING: Duration = Duration::from_secs(5);
+const REFRESH_QUIET: Duration = Duration::from_secs(10);
+/// The longest that the screen stays as it is when nothing happens.
+const REDRAW: Duration = Duration::from_secs(1);
 /// How long changes to agents can go on after dogwatch was told to end.
 const LAST_JOBS: Duration = Duration::from_secs(60);
 /// Asks for clicks, drags and the wheel. Crossterm's own command also asks for every movement,
@@ -102,7 +110,9 @@ pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Ind
 
     let paused = Arc::new(AtomicBool::new(false));
     let (send, updates) = mpsc::channel();
-    watch_agents(claude.clone(), send.clone(), paused.clone());
+    let pace = Arc::new(Mutex::new(REFRESH));
+    let (hurry, hurried) = mpsc::channel();
+    watch_agents(claude.clone(), send.clone(), paused.clone(), pace.clone(), hurried);
     watch_history(writer, send.clone(), paused.clone());
     let wanted_pulls = Arc::new(Mutex::new(Vec::new()));
     watch_pulls(wanted_pulls.clone(), send.clone(), paused.clone());
@@ -134,6 +144,9 @@ pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Ind
         mouse: false,
         jobs: jobs.clone(),
         leaving: false,
+        used: Instant::now(),
+        pace,
+        hurry,
     };
     let result = context.run(&mut terminal);
     let _ = execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange, DisableMouseCapture);
@@ -167,7 +180,24 @@ fn wait_for(jobs: &AtomicUsize) {
     }
 }
 
-fn watch_agents(claude: PathBuf, send: Sender<Update>, paused: Arc<AtomicBool>) {
+/// How long to wait before listing the agents again.
+fn pace(unused: Duration, agents: &[Agent]) -> Duration {
+    if unused < IN_USE {
+        REFRESH
+    } else if agents.iter().any(|a| a.phase() == Phase::Working) {
+        REFRESH_WORKING
+    } else {
+        REFRESH_QUIET
+    }
+}
+
+fn watch_agents(
+    claude: PathBuf,
+    send: Sender<Update>,
+    paused: Arc<AtomicBool>,
+    pace: Arc<Mutex<Duration>>,
+    hurried: Receiver<()>,
+) {
     thread::spawn(move || {
         loop {
             // Claude Code does not start in a folder that is gone, like a removed git worktree.
@@ -177,7 +207,10 @@ fn watch_agents(claude: PathBuf, send: Sender<Update>, paused: Arc<AtomicBool>) 
             if !paused.load(Ordering::Relaxed) && send.send(list_agents(&claude)).is_err() {
                 return;
             }
-            thread::sleep(REFRESH);
+            let wait = pace.lock().map_or(REFRESH, |pace| *pace);
+            if hurried.recv_timeout(wait) == Err(RecvTimeoutError::Disconnected) {
+                return;
+            }
         }
     });
 }
@@ -255,16 +288,24 @@ struct Loop {
     jobs: Arc<AtomicUsize>,
     /// Whether to close once they have ended.
     leaving: bool,
+    /// When you last did something here.
+    used: Instant,
+    /// How long the thread that lists the agents waits between two times.
+    pace: Arc<Mutex<Duration>>,
+    /// Ends that wait early.
+    hurry: Sender<()>,
 }
 
 impl Loop {
     fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         let mut last_reload = Instant::now();
         let mut stale = false;
+        let mut drawn: Option<Instant> = None;
         while !self.quit.load(Ordering::Relaxed) {
             // Asked before taking in the results, so that none of them is missed.
             let idle = self.jobs.load(Ordering::SeqCst) == 0;
             while let Ok(update) = self.updates.try_recv() {
+                drawn = None;
                 match update {
                     Update::Agents(began, listed) => self.set_agents(began, listed, !self.focused)?,
                     Update::Indexed(result) => {
@@ -347,11 +388,19 @@ impl Loop {
                 self.app.reload()?;
                 last_reload = Instant::now();
                 stale = false;
+                drawn = None;
             }
+            self.set_pace();
+            let had_notice = self.app.notice.is_some();
             self.app.expire_notice(Instant::now());
             self.read_changes();
             self.read_skills();
-            terminal.draw(|frame| ui::draw(frame, &mut self.app, &mut self.view))?;
+            // A notice can end at any moment, and a spinner or a drag moves by itself.
+            let moving = self.view.spinning || self.app.notice.is_some() || self.app.is_dragging_outside();
+            if moving || had_notice || drawn.is_none_or(|at| at.elapsed() >= REDRAW) {
+                terminal.draw(|frame| ui::draw(frame, &mut self.app, &mut self.view))?;
+                drawn = Some(Instant::now());
+            }
             self.take_mouse(!self.app.shown.area.is_empty())?;
 
             let wait = match () {
@@ -363,6 +412,8 @@ impl Loop {
                 self.app.keep_dragging();
                 continue;
             }
+            drawn = None;
+            self.used = Instant::now();
             // Take all waiting input before drawing again, so held keys do not lag behind.
             loop {
                 let event = event::read()?;
@@ -463,6 +514,17 @@ impl Loop {
         Ok(())
     }
 
+    /// Lists the agents less often while nobody is here, and right away when somebody is back.
+    fn set_pace(&self) {
+        let new = pace(self.used.elapsed(), &self.app.agents);
+        if let Ok(mut pace) = self.pace.lock() {
+            if new < *pace {
+                let _ = self.hurry.send(());
+            }
+            *pace = new;
+        }
+    }
+
     /// Does something to an agent on another thread, and lists the agents after it.
     fn change(&self, work: impl FnOnce(&Path) -> Update + Send + 'static) {
         self.jobs.fetch_add(1, Ordering::SeqCst);
@@ -546,7 +608,10 @@ impl Loop {
         let due = match &self.changes {
             None => true,
             Some((_, None)) => false,
-            Some((last, Some(at))) => *last != target || at.elapsed() > REFRESH,
+            Some((last, Some(at))) => {
+                // A large diff keeps git busy, so this waits as long as listing the agents does.
+                *last != target || at.elapsed() > pace(self.used.elapsed(), &self.app.agents)
+            }
         };
         if due {
             self.changes = Some((target.clone(), None));
@@ -606,11 +671,26 @@ impl Loop {
         enable_raw_mode()?;
         execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste, EnableFocusChange)?;
         self.focused = false;
+        self.used = Instant::now();
         terminal.clear()?;
         self.paused.store(false, Ordering::Relaxed);
         // You are back at the list, which shows what changed, so no alert.
         let began = Instant::now();
         let listed = agents::list(&self.app.claude);
         self.set_agents(began, listed, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_the_agents_less_often_while_nobody_is_here() {
+        let agent = |status: &str| Agent { status: Some(status.into()), ..Default::default() };
+        let (busy, idle) = ([agent("idle"), agent("busy")], [agent("idle")]);
+        assert_eq!(pace(Duration::from_secs(5), &idle), REFRESH);
+        assert_eq!(pace(IN_USE, &busy), REFRESH_WORKING);
+        assert_eq!(pace(IN_USE, &idle), REFRESH_QUIET);
     }
 }

@@ -1,7 +1,7 @@
 //! Draws the split view: agents or history on the left, the conversation on the right.
 
 use crate::agents::Phase;
-use crate::app::select::{Row, Selection, cells};
+use crate::app::select::{Cell, Row, Selection, cells};
 use crate::app::{App, Dialog, Group, Item, Tone, chosen};
 use crate::index::{Message, terms};
 use crate::markdown;
@@ -17,6 +17,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use unicode_normalization::char::decompose_canonical;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -60,13 +62,39 @@ pub struct View {
     pub top: usize,
     pub page: usize,
     laid_out: Option<(u64, usize)>,
-    lines: Vec<Line<'static>>,
-    match_line: Option<usize>,
+    conversation: Conversation,
     /// Whether the last of these lines has a spinner.
     waiting: bool,
     /// Whether a spinner is on screen, which needs drawing more often.
     pub spinning: bool,
     changes: changes::Layout,
+}
+
+/// The conversation as it was laid out last. Only the messages on screen have their lines here,
+/// because those of a long conversation take a lot of memory.
+#[derive(Default)]
+struct Conversation {
+    /// What the messages were laid out for: their version, the width, the words searched for and
+    /// the match being looked at.
+    made_from: Option<(u64, usize, String, Option<i64>)>,
+    blocks: Vec<Placed>,
+    /// How many lines the messages take.
+    length: usize,
+    /// The lines below the messages, such as what the agent is waiting for.
+    end: Vec<Line<'static>>,
+    match_line: Option<usize>,
+    /// The lines of the messages on screen.
+    drawn: HashMap<i64, Vec<Line<'static>>>,
+}
+
+/// One message of the conversation.
+struct Placed {
+    message: i64,
+    role: Role,
+    /// Of the text, to notice another one with the same id.
+    hash: u64,
+    /// Its first line.
+    start: usize,
 }
 
 /// Entries of the list that are out of sight: how many need you, and how many others.
@@ -841,14 +869,15 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
         above += 1;
     }
 
-    let mut rows = None;
     if view.laid_out != Some((app.preview_version, width)) {
-        let laid_out = conversation(app, item, width);
-        (view.lines, rows, view.match_line) = (laid_out.0, Some(laid_out.1), laid_out.2);
+        let mut rows = std::mem::take(&mut app.shown.rows);
+        view.conversation.lay_out(app, width, &mut rows);
+        app.shown.rows = rows;
+        app.shown.width = width;
         view.waiting = app.progress().is_some();
         view.laid_out = Some((app.preview_version, width));
     }
-    if let Some(pull) = app.pulls.get(&item.key) {
+    if let Some(pull) = app.current().and_then(|item| app.pulls.get(&item.key)) {
         // The title comes first: the list already has the status when there is little room.
         let row = vec![
             Span::styled(format!("#{} ", pull.number), pull_style(pull)),
@@ -862,13 +891,10 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     above += 1;
     let area = Rect { y: area.y + above, height: area.height.saturating_sub(above), ..area };
     app.shown.area = area;
-    if let Some(rows) = rows {
-        app.shown.rows = rows;
-    }
     view.page = area.height as usize;
-    let last = view.lines.len().saturating_sub(view.page);
+    let last = app.shown.rows.len().saturating_sub(view.page);
     if std::mem::take(&mut app.jump)
-        && let Some(line) = view.match_line
+        && let Some(line) = view.conversation.match_line
     {
         app.scroll = Some(line.saturating_sub(view.page / 3));
     }
@@ -886,7 +912,7 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
         app.scroll = None;
     }
     app.shown.top = view.top;
-    let shown: Vec<Line> = view.lines.iter().skip(view.top).take(view.page).cloned().collect();
+    let shown = view.conversation.lines(app, view.top, view.page);
     let end = shown.len();
     frame.render_widget(Paragraph::new(shown), area);
     if view.waiting && view.top == last && end > 0 {
@@ -923,8 +949,16 @@ fn close(one: Role, next: Role) -> bool {
     one == Role::Tool && next == Role::Tool
 }
 
-/// The wrapped lines of a message, and what each shows of it.
-fn message(m: &Message, query: &str, width: usize) -> Vec<(Line<'static>, Row)> {
+/// One line of a message, and what it shows of it.
+pub struct Laid {
+    line: Line<'static>,
+    text: Range<usize>,
+    pub cells: Vec<Cell>,
+    cut: bool,
+}
+
+/// The wrapped lines of a message.
+pub fn message(m: &Message, query: &str, width: usize) -> Vec<Laid> {
     let t = theme();
     let options = textwrap::Options::new(width.saturating_sub(SPEAKER).max(10))
         .wrap_algorithm(textwrap::WrapAlgorithm::FirstFit);
@@ -946,14 +980,14 @@ fn message(m: &Message, query: &str, width: usize) -> Vec<(Line<'static>, Row)> 
         let text = m.text.replace('\n', " ");
         let cut = SPEAKER + text.width() > width;
         let cells = cells(&m.text, 0);
-        return vec![(row(&text, true), Row { message: m.id, text: 0..m.text.len(), cells, tool, cut })];
+        return vec![Laid { line: row(&text, true), text: 0..m.text.len(), cells, cut }];
     }
     if m.role == Role::Assistant {
         let drawn = markdown::rows(&m.text, options.width, style).into_iter().enumerate();
         return drawn
             .map(|(i, row)| {
-                let shows = Row { message: m.id, text: row.source, cells: row.cells, tool, cut: false };
-                (styled_row(row.spans, i == 0), shows)
+                let line = styled_row(row.spans, i == 0);
+                Laid { line, text: row.source, cells: row.cells, cut: false }
             })
             .collect();
     }
@@ -961,59 +995,128 @@ fn message(m: &Message, query: &str, width: usize) -> Vec<(Line<'static>, Row)> 
     lines
         .map(|(i, (text, source))| {
             let cells = cells(&text, source.start);
-            (row(&text, i == 0), Row { message: m.id, text: source, cells, tool, cut: false })
+            Laid { line: row(&text, i == 0), text: source, cells, cut: false }
         })
         .collect()
 }
 
-/// The wrapped conversation, what each line shows of it, and the line where the current match
-/// starts.
-fn conversation(
-    app: &App,
-    item: &Item,
-    width: usize,
-) -> (Vec<Line<'static>>, Vec<Option<Row>>, Option<usize>) {
+impl Conversation {
+    /// Lays out what changed. Fills `rows` with what each line shows of the messages.
+    fn lay_out(&mut self, app: &App, width: usize, rows: &mut Vec<Option<Row>>) {
+        let query = app.query();
+        let current = app.preview.matches.get(app.preview.current).copied();
+        let made_from = (app.messages_version, width, query.to_string(), current);
+        rows.truncate(self.length);
+        if self.made_from.as_ref() != Some(&made_from) {
+            // Most of the time there are only new messages at the end.
+            let same_look = self.made_from.as_ref().is_some_and(|m| m.1 == width && m.2.is_empty());
+            let hashes: Vec<u64> = app.preview.messages.iter().map(|m| hash(&m.text)).collect();
+            if !(same_look && query.is_empty() && self.keep(app, &hashes, rows)) {
+                rows.clear();
+                self.blocks.clear();
+                self.drawn.clear();
+                self.match_line = None;
+            }
+            for (m, hash) in app.preview.messages.iter().zip(hashes).skip(self.blocks.len()) {
+                if self.blocks.last().is_some_and(|b| !close(b.role, m.role)) {
+                    rows.push(None);
+                }
+                let start = rows.len();
+                self.blocks.push(Placed { message: m.id, role: m.role, hash, start });
+                let laid = message(m, query, width);
+                if current == Some(m.id) {
+                    // Point at the line that holds the match, not only at its message.
+                    let marked =
+                        |l: &Laid| l.line.spans.iter().any(|s| s.style.bg == Some(theme().attention));
+                    self.match_line = Some(start + laid.iter().position(marked).unwrap_or(0));
+                }
+                let tool = m.role == Role::Tool;
+                rows.extend(
+                    laid.into_iter()
+                        .enumerate()
+                        .map(|(line, l)| Some(Row { message: m.id, line, text: l.text, tool, cut: l.cut })),
+                );
+            }
+            self.length = rows.len();
+            self.made_from = Some(made_from);
+        }
+        self.end = match app.current() {
+            Some(item) => end(app, item, width, self.blocks.last().map(|b| b.role)),
+            None => Vec::new(),
+        };
+        // These show nothing of a message that could be chosen.
+        rows.resize(self.length + self.end.len(), None);
+    }
+
+    /// Keeps the lines of the messages that are still there, when these only lost some at the
+    /// start and got others at the end. Returns whether that is so.
+    fn keep(&mut self, app: &App, hashes: &[u64], rows: &mut Vec<Option<Row>>) -> bool {
+        let messages = &app.preview.messages;
+        let Some(first) = messages.first() else { return false };
+        let Some(gone) = self.blocks.iter().position(|b| b.message == first.id) else { return false };
+        let kept = &self.blocks[gone..];
+        let same = |(b, (m, hash)): (&Placed, (&Message, &u64))| {
+            b.message == m.id && b.role == m.role && b.hash == *hash
+        };
+        if kept.len() > messages.len() || !kept.iter().zip(messages.iter().zip(hashes)).all(same) {
+            return false;
+        }
+        let lines = kept[0].start;
+        rows.drain(..lines);
+        self.blocks.drain(..gone);
+        self.blocks.iter_mut().for_each(|b| b.start -= lines);
+        true
+    }
+
+    /// The lines on screen.
+    fn lines(&mut self, app: &App, top: usize, page: usize) -> Vec<Line<'static>> {
+        let visible = top..(top + page).min(app.shown.rows.len());
+        let shown = &app.shown.rows[visible.clone()];
+        self.drawn.retain(|id, _| shown.iter().flatten().any(|row| row.message == *id));
+        let lines = shown.iter().zip(visible).map(|(row, at)| {
+            let Some(row) = row else {
+                let end = at.checked_sub(self.length).and_then(|i| self.end.get(i));
+                return end.cloned().unwrap_or_default();
+            };
+            let lines = self.drawn.entry(row.message).or_insert_with(|| {
+                let m = app.preview.messages.iter().find(|m| m.id == row.message);
+                let laid = m.map(|m| message(m, app.query(), app.shown.width)).unwrap_or_default();
+                laid.into_iter().map(|l| l.line).collect()
+            });
+            lines.get(row.line).cloned().unwrap_or_default()
+        });
+        lines.collect()
+    }
+}
+
+fn hash(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What is below the messages, of which the last one is from `previous`.
+fn end(app: &App, item: &Item, width: usize, previous: Option<Role>) -> Vec<Line<'static>> {
     let t = theme();
-    let query = app.query();
-    let current = app.preview.matches.get(app.preview.current);
     let mut lines: Vec<Line> = Vec::new();
-    let mut rows = Vec::new();
-    let mut match_line = None;
-    let mut previous = None;
+    // It has no place in the transcript yet, so it cannot be chosen.
     let unsaved = app.unsaved();
-    for m in app.preview.messages.iter().chain(&unsaved) {
+    if let Some(m) = &unsaved {
         if previous.is_some_and(|p| !close(p, m.role)) {
             lines.push(Line::default());
-            rows.push(None);
         }
-        previous = Some(m.role);
-        let start = lines.len();
-        for (line, row) in message(m, query, width) {
-            lines.push(line);
-            rows.push(Some(row));
-        }
-        if current == Some(&m.id) {
-            // Point at the line that holds the match, not only at its message.
-            match_line = Some(
-                (start..lines.len())
-                    .find(|&i| lines[i].spans.iter().any(|s| s.style.bg == Some(t.attention)))
-                    .unwrap_or(start),
-            );
-        }
+        lines.extend(message(m, app.query(), width).into_iter().map(|l| l.line));
     }
-    if unsaved.is_some() {
-        // It has no place in the transcript yet, so it cannot be chosen.
-        rows.iter_mut().for_each(|row| _ = row.take_if(|r| r.message == i64::MAX));
-    }
+    let empty = previous.is_none() && lines.is_empty();
     let progress = app.progress();
     if let Some(what) = progress {
-        if !lines.is_empty() {
+        if !empty {
             lines.push(Line::default());
         }
         let claude = Span::styled(format!("{:<SPEAKER$}", "claude"), bold(Style::new().fg(t.done)));
         // The view draws the spinner itself in the space before the text.
         lines.push(Line::from(fit(vec![claude, Span::styled(format!("  {what}"), dim())], width)));
-    } else if lines.is_empty() {
+    } else if empty {
         lines.push(Line::styled("No conversation to show yet.", dim()));
     }
 
@@ -1044,8 +1147,7 @@ fn conversation(
             lines.push(filled("Press r to tell it what to do.", width, boxed));
         }
     }
-    rows.resize(lines.len(), None);
-    (lines, rows, match_line)
+    lines
 }
 
 /// The lines of a message, each with the bytes of the message that it shows.

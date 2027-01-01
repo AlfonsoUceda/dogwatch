@@ -5,8 +5,11 @@ use crate::archive::{self, Archive};
 use crate::transcript::{self, Role, Settings, Tokens, Usage};
 use crate::usage::Used;
 use anyhow::{Context, Result};
+use chrono::{Local, NaiveDate, TimeZone};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -22,6 +25,10 @@ const SCHEMA_VERSION: i64 = 3;
 /// Most messages loaded into the preview at once.
 pub const PREVIEW_LIMIT: i64 = 1500;
 
+/// How many messages, or about how much text, are added to the index at once.
+const BATCH: usize = 250;
+const BATCH_BYTES: usize = 1 << 20;
+
 /// Most transcripts compressed at once. The disk would not keep up with more.
 const MOST_SAVERS: usize = 8;
 
@@ -31,6 +38,35 @@ pub struct Index {
     pub folder: PathBuf,
     projects: PathBuf,
     archive: Option<Archive>,
+    searched: Last<String, Vec<Session>>,
+    counted: Last<String, HashMap<i64, usize>>,
+    matched: Last<(i64, String), Vec<i64>>,
+}
+
+/// The last answer to a question about the index. The interface asks the same again and again,
+/// and a short word takes a while to look for in a long history.
+struct Last<Q, A>(RefCell<Option<(Stamp, Q, A)>>);
+
+impl<Q: PartialEq, A: Clone> Last<Q, A> {
+    /// Finds the answer, unless the question and the index are still the same.
+    fn get(&self, index: &Index, question: Q, find: impl FnOnce() -> Result<A>) -> Result<A> {
+        // Asked before finding, so that what comes in between is found next time.
+        let now = index.stamp()?;
+        if let Some((stamp, asked, answer)) = &*self.0.borrow()
+            && (*stamp, asked) == (now, &question)
+        {
+            return Ok(answer.clone());
+        }
+        let answer = find()?;
+        *self.0.borrow_mut() = Some((now, question, answer.clone()));
+        Ok(answer)
+    }
+}
+
+impl<Q, A> Default for Last<Q, A> {
+    fn default() -> Self {
+        Last(RefCell::new(None))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +78,9 @@ pub struct Session {
     pub title: String,
     pub updated_at: i64,
 }
+
+/// Differs after the index changed, by this connection or by another one.
+pub type Stamp = (i64, u64);
 
 #[derive(Debug, Clone)]
 pub struct Message {
@@ -124,7 +163,15 @@ impl Index {
         }
         tx.commit()?;
         let folder = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        Ok(Index { db, folder, projects: projects.to_path_buf(), archive: None })
+        Ok(Index {
+            db,
+            folder,
+            projects: projects.to_path_buf(),
+            archive: None,
+            searched: Last::default(),
+            counted: Last::default(),
+            matched: Last::default(),
+        })
     }
 
     pub fn with_archive(self, archive: Archive) -> Index {
@@ -297,6 +344,8 @@ impl Index {
         let start = offset;
         let mut reader = BufReader::new(from(offset as u64)?);
         let mut line = Vec::new();
+        let mut facts = Facts::read(&tx, row)?;
+        let (mut waiting, mut waiting_bytes) = (Vec::new(), 0);
         loop {
             line.clear();
             let n = reader.read_until(b'\n', &mut line)?;
@@ -305,54 +354,40 @@ impl Index {
                 break;
             }
             offset += n as i64;
-            let Some(entry) = transcript::parse_line(&String::from_utf8_lossy(&line)) else {
-                continue;
-            };
-            if let Some(cwd) = &entry.cwd {
+            let Some(entry) = transcript::parse_line(&text_of(&line)) else { continue };
+            if let Some(cwd) = entry.cwd {
                 // `claude --resume` looks the session up by the folder it was started in,
                 // so prefer the directory that this transcript's folder is named after.
-                tx.execute(
-                    "UPDATE sessions SET cwd = ?1 WHERE row = ?2 AND (cwd = '' OR (?3 AND cwd <> ?1))",
-                    params![cwd, row, folder_name(cwd) == folder],
-                )?;
+                if facts.cwd.is_empty() || facts.cwd != cwd && folder_name(&cwd) == folder {
+                    facts.cwd = cwd;
+                }
             }
-            if let Some(branch) = &entry.branch {
-                tx.execute("UPDATE sessions SET branch = ? WHERE row = ?", params![branch, row])?;
-            }
-            if let Some(title) = &entry.title {
-                tx.execute("UPDATE sessions SET title = ? WHERE row = ?", params![title, row])?;
-            }
-            if entry.settings != Settings::default() {
-                let Settings { model, effort, mode } = &entry.settings;
-                tx.prepare_cached(
-                    "UPDATE sessions SET model = coalesce(?, model), effort = coalesce(?, effort),
-                     mode = coalesce(?, mode) WHERE row = ?",
-                )?
-                .execute(params![model, effort, mode, row])?;
-            }
-            if let Some(at) = entry.at {
-                tx.execute(
-                    "UPDATE sessions SET updated_at = max(updated_at, ?) WHERE row = ?",
-                    params![at, row],
-                )?;
-            }
+            facts.branch = entry.branch.unwrap_or(facts.branch);
+            facts.title = entry.title.unwrap_or(facts.title);
+            let Settings { model, effort, mode } = entry.settings;
+            facts.settings.model = model.or(facts.settings.model);
+            facts.settings.effort = effort.or(facts.settings.effort);
+            facts.settings.mode = mode.or(facts.settings.mode);
+            facts.updated_at = facts.updated_at.max(entry.at.unwrap_or(0));
             if let Some(usage) = &entry.usage {
                 add_usage(&tx, row, entry.at, usage, false)?;
             }
-            for (role, text) in &entry.messages {
-                tx.prepare_cached("INSERT INTO messages(session, role, text) VALUES (?, ?, ?)")?
-                    .execute(params![row, role.as_str(), text])?;
-                if *role == Role::User {
+            for (role, text) in entry.messages {
+                if role == Role::User && facts.prompt.is_empty() {
                     let prompt: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                    let prompt: String = prompt.chars().take(200).collect();
-                    tx.execute(
-                        "UPDATE sessions SET prompt = ? WHERE row = ? AND prompt = ''",
-                        params![prompt, row],
-                    )?;
+                    facts.prompt = prompt.chars().take(200).collect();
                 }
+                waiting_bytes += text.len();
+                waiting.push((role, text));
+            }
+            if waiting.len() >= BATCH || waiting_bytes > BATCH_BYTES {
+                add_messages(&tx, row, &waiting)?;
+                waiting.clear();
+                waiting_bytes = 0;
             }
         }
-        tx.execute("UPDATE sessions SET offset = ? WHERE row = ?", params![offset, row])?;
+        add_messages(&tx, row, &waiting)?;
+        facts.write(&tx, row, offset)?;
         tx.commit()?;
         Ok(offset != start)
     }
@@ -387,7 +422,7 @@ impl Index {
                 break;
             }
             offset += n as i64;
-            let entry = transcript::parse_line(&String::from_utf8_lossy(&line)).unwrap_or_default();
+            let entry = transcript::parse_line(&text_of(&line)).unwrap_or_default();
             if let Some(usage) = &entry.usage {
                 add_usage(&tx, row, entry.at, usage, true)?;
             }
@@ -400,28 +435,44 @@ impl Index {
     /// Tokens per session, day, model, and whether a subagent used them. An answer that was
     /// copied into a fork counts only for the session that was indexed first.
     pub fn usage(&self) -> Result<Vec<Used>> {
+        const QUARTER: i64 = 15 * 60 * 1000;
+        // Adding up here is much faster than in SQL, where finding the day of each row and looking
+        // for its copies take most of the time. In this order, copies follow each other.
         let mut q = self.db.prepare_cached(
-            "SELECT session, date(at / 1000, 'unixepoch', 'localtime') AS day, model, subagent,
-                    sum(input), sum(output), sum(cache_write), sum(cache_read)
-             FROM usage u
-             WHERE NOT EXISTS (SELECT 1 FROM usage o WHERE o.id = u.id AND o.session < u.session)
-             GROUP BY session, day, model, subagent",
+            "SELECT id, session, at, model, subagent, input, output, cache_write, cache_read
+             FROM usage ORDER BY id, session",
         )?;
-        let rows = q.query_map([], |r| {
-            Ok(Used {
-                session: r.get(0)?,
-                day: r.get::<_, String>(1)?.parse().unwrap_or_default(),
-                model: r.get(2)?,
-                subagent: r.get(3)?,
-                tokens: Tokens {
-                    input: r.get(4)?,
-                    output: r.get(5)?,
-                    cache_write: r.get(6)?,
-                    cache_read: r.get(7)?,
-                },
-            })
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut rows = q.query([])?;
+        let mut last = Vec::new();
+        // No time zone changes its day within a quarter of an hour.
+        let mut days: HashMap<i64, NaiveDate> = HashMap::new();
+        let mut models: Vec<String> = Vec::new();
+        let mut sums: BTreeMap<(i64, NaiveDate, usize, bool), Tokens> = BTreeMap::new();
+        while let Some(r) = rows.next()? {
+            let id = r.get_ref(0)?.as_bytes()?;
+            if id == last {
+                continue;
+            }
+            last.clear();
+            last.extend_from_slice(id);
+            let quarter = r.get::<_, i64>(2)?.div_euclid(QUARTER);
+            let day = *days.entry(quarter).or_insert_with(|| {
+                let at = Local.timestamp_millis_opt(quarter * QUARTER).single();
+                at.map(|at| at.date_naive()).unwrap_or_default()
+            });
+            let name = r.get_ref(3)?.as_str()?;
+            let model = models.iter().position(|m| m == name).unwrap_or_else(|| {
+                models.push(name.into());
+                models.len() - 1
+            });
+            *sums.entry((r.get(1)?, day, model, r.get(4)?)).or_default() +=
+                Tokens { input: r.get(5)?, output: r.get(6)?, cache_write: r.get(7)?, cache_read: r.get(8)? };
+        }
+        let used = |((session, day, model, subagent), tokens)| {
+            let model: &String = &models[model];
+            Used { session, day, model: model.clone(), subagent, tokens }
+        };
+        Ok(sums.into_iter().map(used).collect())
     }
 
     /// Every session, also those without a conversation to show.
@@ -436,6 +487,10 @@ impl Index {
 
     /// Sessions where every word of the query appears somewhere, newest first.
     pub fn search(&self, query: &str) -> Result<Vec<Session>> {
+        self.searched.get(self, query.into(), || self.find_sessions(query))
+    }
+
+    fn find_sessions(&self, query: &str) -> Result<Vec<Session>> {
         let mut sql = String::from(
             "SELECT row, id, cwd, branch, CASE WHEN title <> '' THEN title ELSE prompt END, updated_at
              FROM sessions WHERE EXISTS (SELECT 1 FROM messages WHERE session = sessions.row)",
@@ -565,6 +620,10 @@ impl Index {
 
     /// How many messages contain any of the words, per session row.
     pub fn hits(&self, query: &str) -> Result<HashMap<i64, usize>> {
+        self.counted.get(self, query.into(), || self.count_hits(query))
+    }
+
+    fn count_hits(&self, query: &str) -> Result<HashMap<i64, usize>> {
         let Some(any) = any_term(query) else { return Ok(HashMap::new()) };
         let mut q = self.db.prepare_cached(
             "SELECT session, count(*) FROM messages
@@ -576,6 +635,10 @@ impl Index {
 
     /// Ids of the messages in one session that contain any of the words, oldest first.
     pub fn matches(&self, session: i64, query: &str) -> Result<Vec<i64>> {
+        self.matched.get(self, (session, query.into()), || self.find_matches(session, query))
+    }
+
+    fn find_matches(&self, session: i64, query: &str) -> Result<Vec<i64>> {
         let Some(any) = any_term(query) else { return Ok(Vec::new()) };
         let mut q = self.db.prepare_cached(
             "SELECT id FROM messages WHERE session = ?
@@ -608,6 +671,11 @@ impl Index {
             .prepare_cached("SELECT role, text FROM messages WHERE session = ? ORDER BY id DESC LIMIT 1")?;
         let last = q.query_row([session], |r| Ok((Role::parse(&r.get::<_, String>(0)?), r.get(1)?)));
         Ok(last.optional()?.filter(|(role, _)| *role != Role::User))
+    }
+
+    pub fn stamp(&self) -> Result<Stamp> {
+        let others = self.db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        Ok((others, self.db.total_changes()))
     }
 
     /// Part of a conversation: the end of it, or the part around one message.
@@ -674,6 +742,68 @@ fn stored(db: &Connection, path: &Path) -> rusqlite::Result<Option<(i64, i64)>> 
         Ok((r.get(0)?, r.get(1)?))
     })
     .optional()
+}
+
+/// What a row of `sessions` says about a session. Gathered over all the new lines and written
+/// once, because a statement for each line takes longer than reading the line.
+struct Facts {
+    cwd: String,
+    branch: String,
+    title: String,
+    prompt: String,
+    settings: Settings,
+    updated_at: i64,
+}
+
+impl Facts {
+    fn read(db: &Connection, row: i64) -> rusqlite::Result<Facts> {
+        let sql = "SELECT cwd, branch, title, prompt, model, effort, mode, updated_at
+                   FROM sessions WHERE row = ?";
+        db.prepare_cached(sql)?.query_row([row], |r| {
+            Ok(Facts {
+                cwd: r.get(0)?,
+                branch: r.get(1)?,
+                title: r.get(2)?,
+                prompt: r.get(3)?,
+                settings: Settings { model: r.get(4)?, effort: r.get(5)?, mode: r.get(6)? },
+                updated_at: r.get(7)?,
+            })
+        })
+    }
+
+    fn write(&self, db: &Connection, row: i64, offset: i64) -> rusqlite::Result<()> {
+        let Facts { cwd, branch, title, prompt, settings: Settings { model, effort, mode }, updated_at } =
+            self;
+        db.prepare_cached(
+            "UPDATE sessions SET cwd = ?, branch = ?, title = ?, prompt = ?, model = ?, effort = ?,
+             mode = ?, updated_at = ?, offset = ? WHERE row = ?",
+        )?
+        .execute(params![cwd, branch, title, prompt, model, effort, mode, updated_at, offset, row])?;
+        Ok(())
+    }
+}
+
+/// Adds messages to the end of a session with one statement. Each statement makes the full text
+/// index write out what it has gathered, so one for each message is slow.
+fn add_messages(db: &Connection, session: i64, messages: &[(Role, String)]) -> Result<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let rows = vec!["(?, ?, ?)"; messages.len()].join(", ");
+    let sql = format!("INSERT INTO messages(session, role, text) VALUES {rows}");
+    let mut insert = db.prepare(&sql)?;
+    for (i, (role, text)) in messages.iter().enumerate() {
+        insert.raw_bind_parameter(3 * i + 1, session)?;
+        insert.raw_bind_parameter(3 * i + 2, role.as_str())?;
+        insert.raw_bind_parameter(3 * i + 3, text)?;
+    }
+    insert.raw_execute()?;
+    Ok(())
+}
+
+/// Like `String::from_utf8_lossy`, which is slow even when there is nothing to replace.
+fn text_of(line: &[u8]) -> Cow<'_, str> {
+    std::str::from_utf8(line).map_or_else(|_| String::from_utf8_lossy(line), Cow::Borrowed)
 }
 
 /// The lines of one answer can report less than its last line does, so keep the most.
@@ -790,6 +920,44 @@ mod tests {
     fn append(path: &Path, text: &str) {
         let mut f = fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
         f.write_all(text.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_repeated_search_finds_what_another_connection_added() {
+        let (tmp, mut index, dir) = setup();
+        append(&dir.join("s1.jsonl"), &line("user", "refund", 1));
+        index.refresh().unwrap();
+        let found = |index: &Index| {
+            let sessions = index.search("refund").unwrap();
+            let hits: usize = index.hits("refund").unwrap().values().sum();
+            (sessions.len(), hits, index.matches(1, "refund").unwrap().len())
+        };
+        assert_eq!([found(&index), found(&index)], [(1, 1, 1); 2]);
+        append(&dir.join("s1.jsonl"), &line("user", "refund again", 2));
+        append(&dir.join("s2.jsonl"), &line("user", "another refund", 2));
+        let mut other = Index::open(&tmp.path().join("i.db"), &tmp.path().join("projects")).unwrap();
+        other.refresh().unwrap();
+        assert_eq!(found(&index), (2, 3, 2));
+        fs::remove_file(dir.join("s2.jsonl")).unwrap();
+        index.refresh().unwrap();
+        assert_eq!(found(&index), (1, 2, 2));
+    }
+
+    #[test]
+    fn many_messages_keep_their_order() {
+        let (_tmp, mut index, dir) = setup();
+        let count = 2 * BATCH + 3;
+        let text: String = (0..count).map(|i| line("user", &format!("number{i}"), 1)).collect();
+        append(&dir.join("s1.jsonl"), &text);
+        index.refresh().unwrap();
+        let session = index.by_id("s1").unwrap().unwrap();
+        assert_eq!((session.title.as_str(), session.cwd.as_str()), ("number0", "/work/shop"));
+        let messages = index.messages(session.row, None).unwrap();
+        let wanted: Vec<String> = (0..count).map(|i| format!("number{i}")).collect();
+        assert_eq!(messages.into_iter().map(|m| m.text).collect::<Vec<_>>(), wanted);
+        for i in [0, BATCH - 1, BATCH, count - 1] {
+            assert!(!index.matches(session.row, &format!("number{i}")).unwrap().is_empty());
+        }
     }
 
     #[test]
