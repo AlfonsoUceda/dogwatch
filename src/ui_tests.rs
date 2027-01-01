@@ -2014,3 +2014,41 @@ fn only_what_needs_you_is_yellow_at_the_bottom() {
         assert_eq!((cell.symbol(), cell.fg), (sign, color));
     }
 }
+
+#[test]
+fn saved_prompts_do_not_take_away_what_was_typed() {
+    let mut s = Screen::new(80, 24, true, true);
+    let file = s._dir.path().join("saved.txt");
+    std::fs::write(&file, "Saved one\n").unwrap();
+    s.app.prompts = Some(file);
+    s.press(KeyCode::Char('n'));
+    s.write("First");
+    s.press(KeyCode::Down);
+    s.write(" more");
+    s.press(KeyCode::Down);
+    assert!(s.text().contains("Saved one█"), "{}", s.text());
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("Kept what you typed"), "{}", s.text());
+    // The latest comes back first, and each can be started.
+    for text in ["Saved one more█", "First█"] {
+        s.press(KeyCode::Char('n'));
+        assert!(s.text().contains(text), "{}", s.text());
+        assert!(matches!(s.press(KeyCode::Enter), Action::Start(..)));
+    }
+
+    s.press(KeyCode::Char('n'));
+    s.write("Typed");
+    s.press(KeyCode::Down);
+    assert!(matches!(s.press(KeyCode::Enter), Action::Start(_, task) if task.prompt == "Saved one"));
+    s.press(KeyCode::Char('n'));
+    assert!(s.text().contains("Typed█"), "{}", s.text());
+}
+
+#[test]
+fn backspace_takes_a_whole_character() {
+    let mut text = "a👨‍👩‍👧e\u{301}".to_string();
+    for left in ["a👨‍👩‍👧", "a", "", ""] {
+        crate::app::edit(&mut text, KeyCode::Backspace, false);
+        assert_eq!(text, left);
+    }
+}

@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -35,6 +35,8 @@ use std::time::{Duration, Instant};
 
 const GH: &str = "gh";
 const REFRESH: Duration = Duration::from_secs(2);
+/// How long changes to agents can go on after dogwatch was told to end.
+const LAST_JOBS: Duration = Duration::from_secs(60);
 /// Asks for clicks, drags and the wheel. Crossterm's own command also asks for every movement,
 /// which would draw the screen all the time.
 const TAKE_MOUSE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
@@ -84,12 +86,16 @@ pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Ind
     // While Claude Code has the terminal, ctrl+c there must not end dogwatch. A handler
     // is reset to the default in child processes, unlike an ignored signal.
     let quit = Arc::new(AtomicBool::new(false));
+    let jobs = Arc::new(AtomicUsize::new(0));
     #[cfg(unix)]
     {
         use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
         signal_hook::flag::register(SIGINT, Arc::new(AtomicBool::new(false)))?;
         signal_hook::flag::register(SIGTERM, quit.clone())?;
         signal_hook::flag::register(SIGHUP, quit.clone())?;
+        let closed = Arc::new(AtomicBool::new(false));
+        signal_hook::flag::register(SIGHUP, closed.clone())?;
+        end_without_terminal(closed, jobs.clone());
     }
 
     let paused = Arc::new(AtomicBool::new(false));
@@ -124,13 +130,39 @@ pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Ind
         skills: None,
         wanted_pulls,
         mouse: false,
-        jobs: 0,
+        jobs: jobs.clone(),
         leaving: false,
     };
     let result = context.run(&mut terminal);
     let _ = execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange, DisableMouseCapture);
     ratatui::restore();
+    if context.quit.load(Ordering::Relaxed) {
+        wait_for(&jobs);
+    }
     result
+}
+
+/// Ends dogwatch when its terminal was closed. Crossterm never returns from reading a terminal
+/// that is gone, so the event loop would go on for good, with a busy processor.
+#[cfg(unix)]
+fn end_without_terminal(closed: Arc<AtomicBool>, jobs: Arc<AtomicUsize>) {
+    thread::spawn(move || {
+        while !closed.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(250));
+        }
+        wait_for(&jobs);
+        // The event loop ends by itself if it still can.
+        thread::sleep(Duration::from_secs(1));
+        std::process::exit(0);
+    });
+}
+
+/// Lets changes to agents end. One of them can be stopped, to start again with a message.
+fn wait_for(jobs: &AtomicUsize) {
+    let deadline = Instant::now() + LAST_JOBS;
+    while jobs.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn watch_agents(claude: PathBuf, send: Sender<Update>, paused: Arc<AtomicBool>) {
@@ -213,7 +245,7 @@ struct Loop {
     /// Whether the terminal sends the mouse here instead of selecting text by itself.
     mouse: bool,
     /// How many changes to agents are going on.
-    jobs: usize,
+    jobs: Arc<AtomicUsize>,
     /// Whether to close once they have ended.
     leaving: bool,
 }
@@ -223,6 +255,8 @@ impl Loop {
         let mut last_reload = Instant::now();
         let mut stale = false;
         while !self.quit.load(Ordering::Relaxed) {
+            // Asked before taking in the results, so that none of them is missed.
+            let idle = self.jobs.load(Ordering::SeqCst) == 0;
             while let Ok(update) = self.updates.try_recv() {
                 match update {
                     Update::Agents(began, listed) => self.set_agents(began, listed, !self.focused)?,
@@ -237,26 +271,26 @@ impl Loop {
                         self.app.notice = Some(Notice::error(format!("Can't save to the archive: {e:#}")));
                     }
                     Update::Stopped(key, result) => {
-                        self.ended(result.is_ok());
+                        self.leaving &= result.is_ok();
                         self.app.stopped(&key, result);
                     }
                     Update::Replied(answer, result) => {
-                        self.ended(result.is_ok());
+                        self.leaving &= result.is_ok();
                         self.app.replied(answer, result);
                     }
                     Update::Started(task, result) => {
-                        self.ended(result.is_ok());
+                        self.leaving &= result.is_ok();
                         self.app.launched(task, result);
                     }
                     Update::Moved(session, to, result) => {
-                        self.ended(result.is_ok());
+                        self.leaving &= result.is_ok();
                         self.app.moved(&session, &to, result);
                     }
                     Update::Logs(id, result) => {
                         self.app.set_logs(&id, result.map_err(|e| format!("{e:#}")));
                     }
                     Update::Switched(session, done) => {
-                        self.ended(done.result.is_ok());
+                        self.leaving &= done.result.is_ok();
                         self.app.switched(&session, done)?;
                     }
                     Update::SawMode(session, mode) => self.app.saw_mode(&session, mode)?,
@@ -292,7 +326,7 @@ impl Loop {
                     Update::Pulls(pulls) => self.app.pulls = pulls,
                 }
             }
-            if self.leaving && self.jobs == 0 {
+            if self.leaving && idle {
                 return Ok(());
             }
             // The first pass over a long history takes a while, so show it as it arrives.
@@ -339,39 +373,28 @@ impl Loop {
                 match action {
                     Action::None => {}
                     // An agent can be stopped at this moment, to start again with your message.
-                    Action::Quit if self.jobs > 0 && !self.leaving => {
+                    Action::Quit if self.jobs.load(Ordering::SeqCst) > 0 && !self.leaving => {
                         self.leaving = true;
                         let text = "Finishing what you started, then closing. Press again to close now.";
                         self.app.notice = Some(Notice::ongoing(text));
                     }
                     Action::Quit => return Ok(()),
                     Action::Stop(id, key) => {
-                        self.jobs += 1;
                         self.app.notice = Some(Notice::ongoing("Stopping…"));
-                        let (send, claude) = (self.send.clone(), self.app.claude.clone());
-                        thread::spawn(move || {
-                            let _ = send.send(Update::Stopped(key, agents::stop(&claude, &id)));
-                            let _ = send.send(list_agents(&claude));
-                        });
+                        self.change(move |claude| Update::Stopped(key, agents::stop(claude, &id)));
                     }
                     Action::Start(mut command, task) => {
-                        self.jobs += 1;
                         self.app.notice = Some(Notice::ongoing("Starting…"));
-                        let (send, claude) = (self.send.clone(), self.app.claude.clone());
-                        thread::spawn(move || {
+                        self.change(move |_| {
                             let result = agents::start(&mut command);
-                            let _ = send.send(Update::Started(task, result));
-                            let _ = send.send(list_agents(&claude));
+                            Update::Started(task, result)
                         });
                     }
                     Action::Move(moving, to) => {
-                        self.jobs += 1;
                         self.app.notice = Some(Notice::ongoing("Moving…"));
-                        let (send, claude) = (self.send.clone(), self.app.claude.clone());
-                        thread::spawn(move || {
-                            let result = moving.run(&claude, &to);
-                            let _ = send.send(Update::Moved(moving.session().into(), to, result));
-                            let _ = send.send(list_agents(&claude));
+                        self.change(move |claude| {
+                            let result = moving.run(claude, &to);
+                            Update::Moved(moving.session().into(), to, result)
                         });
                     }
                     Action::Logs(id) => {
@@ -382,23 +405,17 @@ impl Loop {
                         });
                     }
                     Action::Switch { id, session, to } => {
-                        self.jobs += 1;
                         self.app.notice = Some(Notice::ongoing(&format!("Switching to {}…", to.label())));
-                        let (send, claude) = (self.send.clone(), self.app.claude.clone());
-                        thread::spawn(move || {
-                            let done = modes::switch(&claude, &id, to);
-                            let _ = send.send(Update::Switched(session, done));
-                            let _ = send.send(list_agents(&claude));
+                        self.change(move |claude| {
+                            let done = modes::switch(claude, &id, to);
+                            Update::Switched(session, done)
                         });
                     }
                     Action::Reply(answer, past) => {
-                        self.jobs += 1;
                         self.app.notice = Some(Notice::ongoing("Sending…"));
-                        let (send, claude) = (self.send.clone(), self.app.claude.clone());
-                        thread::spawn(move || {
-                            let result = answer.send(&claude, past.as_ref());
-                            let _ = send.send(Update::Replied(answer, result));
-                            let _ = send.send(list_agents(&claude));
+                        self.change(move |claude| {
+                            let result = answer.send(claude, past.as_ref());
+                            Update::Replied(answer, result)
                         });
                     }
                     Action::Ask { question, earlier } => self.ask(&question, &earlier)?,
@@ -435,10 +452,15 @@ impl Loop {
         Ok(())
     }
 
-    /// A change to an agent ended. After a failure it stays open, to say so.
-    fn ended(&mut self, well: bool) {
-        self.jobs = self.jobs.saturating_sub(1);
-        self.leaving &= well;
+    /// Does something to an agent on another thread, and lists the agents after it.
+    fn change(&self, work: impl FnOnce(&Path) -> Update + Send + 'static) {
+        self.jobs.fetch_add(1, Ordering::SeqCst);
+        let (send, claude, jobs) = (self.send.clone(), self.app.claude.clone(), self.jobs.clone());
+        thread::spawn(move || {
+            let _ = send.send(work(&claude));
+            jobs.fetch_sub(1, Ordering::SeqCst);
+            let _ = send.send(list_agents(&claude));
+        });
     }
 
     /// Takes the mouse only while a conversation is on screen. Everywhere else the terminal

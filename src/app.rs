@@ -25,6 +25,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[path = "select.rs"]
 pub mod select;
@@ -156,8 +157,8 @@ pub enum Dialog {
         /// Set while another folder is being picked.
         picker: Option<Picker>,
         saved: Vec<String>,
-        /// What was typed before going through the saved prompts.
-        draft: String,
+        /// What was typed before going through the saved prompts, latest last.
+        drafts: Vec<String>,
         /// Position among the suggested skills.
         skill: usize,
     },
@@ -886,8 +887,8 @@ impl App {
                 });
                 let new = || Task { prompt: String::new(), dir: self.launch_dir.clone() };
                 let Task { prompt, dir } = self.unstarted.pop().unwrap_or_else(new);
-                let draft = String::new();
-                self.dialog = Dialog::NewAgent { prompt, dir, picker: None, saved, draft, skill: 0 };
+                self.dialog =
+                    Dialog::NewAgent { prompt, dir, picker: None, saved, drafts: Vec::new(), skill: 0 };
             }
             _ => {}
         }
@@ -1268,13 +1269,16 @@ impl App {
                     return self.start_move(moving, to);
                 }
             }
-            Dialog::NewAgent { prompt, dir, saved, draft, skill, .. } => match code {
+            Dialog::NewAgent { prompt, dir, saved, drafts, skill, .. } => match code {
                 KeyCode::Esc => {
-                    let keep = !prompt.trim().is_empty() && chosen(saved, prompt).is_none();
-                    let task = Task { prompt: std::mem::take(prompt), dir: std::mem::take(dir) };
+                    if !prompt.trim().is_empty() && chosen(saved, prompt).is_none() {
+                        drafts.push(std::mem::take(prompt));
+                    }
+                    let kept = drafts.drain(..).map(|prompt| Task { prompt, dir: dir.clone() });
+                    let before = self.unstarted.len();
+                    self.unstarted.extend(kept);
                     self.dialog = Dialog::None;
-                    if keep {
-                        self.unstarted.push(task);
+                    if self.unstarted.len() > before {
                         return self.say("Kept what you typed. Press n to go on with it.".into());
                     }
                 }
@@ -1288,6 +1292,8 @@ impl App {
                     }
                     let prompt = prompt.trim().to_string();
                     command.args(["--", &prompt]);
+                    // Starting a saved prompt does not take away what was typed before it.
+                    self.unstarted.extend(drafts.drain(..).map(|prompt| Task { prompt, dir: dir.clone() }));
                     let task = Task { prompt, dir: std::mem::take(dir) };
                     self.dialog = Dialog::None;
                     self.follow = true;
@@ -1296,11 +1302,15 @@ impl App {
                 KeyCode::Down => match chosen(saved, prompt) {
                     Some(i) => *prompt = saved[(i + 1).min(saved.len() - 1)].clone(),
                     None if saved.is_empty() => {}
-                    None => *draft = std::mem::replace(prompt, saved[0].clone()),
+                    None => {
+                        let typed = std::mem::replace(prompt, saved[0].clone());
+                        drafts.extend(Some(typed).filter(|t| !t.trim().is_empty()));
+                    }
                 },
                 KeyCode::Up => match chosen(saved, prompt) {
-                    Some(0) => *prompt = std::mem::take(draft),
+                    Some(0) => *prompt = drafts.pop().unwrap_or_default(),
                     Some(i) => *prompt = saved[i - 1].clone(),
+                    None if prompt.is_empty() => *prompt = drafts.pop().unwrap_or_default(),
                     None => {}
                 },
                 KeyCode::Char(key @ ('s' | 'd')) if ctrl => {
@@ -1775,7 +1785,9 @@ pub fn edit(text: &mut String, code: KeyCode, ctrl: bool) -> bool {
     let before = text.len();
     match code {
         KeyCode::Backspace => {
-            text.pop();
+            // What looks like one character can be several, such as an accent after its letter.
+            let last = text.grapheme_indices(true).next_back().map_or(0, |(i, _)| i);
+            text.truncate(last);
         }
         KeyCode::Char('u') if ctrl => text.clear(),
         KeyCode::Char('w') if ctrl => {
