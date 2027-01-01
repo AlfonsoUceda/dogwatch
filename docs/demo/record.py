@@ -157,6 +157,19 @@ fn three_payments_add_up() {
 """),
 ]
 
+# What the agent gets from the scene with comments on its changes.
+REVIEW = """\
+I have some comments on your changes.
+
+src/refund.rs, lines 6 to 7:
+> +     let parts = shares.iter().map(|share| total * share);
+> +     round(parts.sum())
+Can this be one line?
+
+tests/refund.rs, line 2:
+> + fn three_payments_add_up() {
+Test two payments too"""
+
 
 def git(folder, *args):
     subprocess.run(["git", "-c", "user.name=demo", "-c", "user.email=demo@example.com", *args],
@@ -626,6 +639,43 @@ def diff(clip):
     clip.press("\t", 1.8, "back to the list, with the diff beside it")
 
 
+def review(clip):
+    world, name = clip.world, "fix-refund-rounding"
+    source, tests = world.checkout / REFUND[0][0], world.checkout / REFUND[1][0]
+    world.agent_says(name, ("assistant", "Refunds are rounded once now, and a new test covers three payments."))
+    world.update_agent(name, state="done", status="idle", waitingFor=None)
+    clip.terminal.wait(2.6)
+    world.update_agent(name)
+    clip.press("d", 1.8, "an agent is done: look at what it changed", 2)
+    clip.press("v", 1, "choose a line")
+    for _ in range(7):
+        clip.press(DOWN, 0.2)
+    clip.press("v", 0.8, "or several")
+    clip.press(DOWN, 1)
+    clip.press("\r", 0.6, "write what you think of them")
+    clip.type("Can this be one line?")
+    clip.hold(0.8)
+    clip.press("\r", 1)
+    clip.press(RIGHT, 0.8, "comment on as much as you like")
+    clip.press(DOWN, 0.4)
+    clip.press("\r", 0.5)
+    clip.type("Test two payments too")
+    clip.hold(0.8)
+    clip.press("\r", 1.2)
+    clip.press("s", 1.5, "send it all to the agent", 1)
+    world.agent_says(name, ("user", REVIEW), ("assistant", "I'll shorten it and add a test with two payments."))
+    world.update_agent(name, state="working", status="busy")
+    clip.happen(1, "it gets to work")
+    short = "    round(shares.iter().map(|share| total * share).sum())\n"
+    before, _, _ = REFUND[0][2].partition("    let parts")
+    source.write_text(before + short + "}\n")
+    clip.happen(1.5, "it makes the first change")
+    two = REFUND[1][2].replace("three", "two").replace("1.0 / 3.0; 3", "0.5; 2").replace("1000", "999")
+    tests.write_text(REFUND[1][2] + "\n" + two)
+    clip.happen(2, "and the second one")
+    clip.press("d", 3, "the conversation has your comments")
+
+
 def projects(clip):
     world = clip.world
     storefront = world.home / "code" / "storefront"
@@ -875,6 +925,33 @@ def replies(clip):
         hook.wait(timeout=5)
 
 
+def line(clip):
+    world, name = clip.world, "search-index-rebuild"
+    clip.hold(0.8)
+    clip.press(DOWN, 0.3, "go to an agent that is working")
+    clip.press(DOWN, 1.2)
+    clip.press("r", 1.5, "write to an agent that is still working")
+    clip.type("Then update the docs")
+    clip.hold(1)
+    clip.press("\r", 2.5, "your message waits in line", 1)
+    world.agent_says(name, ("Bash", "npm run search:rebuild"))
+    clip.happen(1.5, "the agent works on")
+    clip.press("r", 1.2, "think of something else")
+    clip.type(", and open a pull request")
+    clip.hold(1)
+    clip.press("\r", 1.8, "back in line", 1)
+    world.agent_says(name, ("assistant", "The new index is live, and search never went down."))
+    world.update_agent(name, state="done", status="idle")
+    clip.happen(1.8, "the agent finishes")
+    clip.happen(1.5, "and your message goes out by itself", 5.5)
+    world.agent_says(name, ("user", "Then update the docs, and open a pull request"))
+    world.update_agent(name, state="working", status="busy")
+    clip.happen(1.5, "and your message goes out by itself")
+    world.agent_says(name, ("assistant", "I'll describe the new index, then open the pull request."),
+                     ("Edit", "docs/search.md"))
+    clip.happen(3, "it goes straight on with that")
+
+
 def history(clip):
     clip.hold(1)
     clip.press("h", 1.5, "your past sessions, by day")
@@ -958,8 +1035,9 @@ def main():
     parser.add_argument("--fonts", type=Path, default=Path("/usr/share/fonts/truetype/jetbrains-mono"))
     parser.add_argument("--only", nargs="+", help="names of the GIFs to record, instead of all")
     args = parser.parse_args()
-    scenes = {"copy": copy, "demo": tour, "diff": diff, "folders": folders, "history": history, "modes": modes, "move": move,
-              "projects": projects, "prompts": prompts, "pulls": pulls, "replies": replies, "skills": skills, "search": search, "usage": usage}
+    scenes = {"copy": copy, "demo": tour, "diff": diff, "folders": folders, "history": history, "line": line,
+              "modes": modes, "move": move,
+              "projects": projects, "prompts": prompts, "pulls": pulls, "replies": replies, "review": review, "skills": skills, "search": search, "usage": usage}
     with ProcessPoolExecutor() as pool:
         films = [pool.submit(film, name, scene, args.binary.resolve(), Painter(args.fonts, 22), args.out)
                  for name, scene in scenes.items() if not args.only or name in args.only]

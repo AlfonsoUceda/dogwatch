@@ -53,6 +53,8 @@ const DIFF_ALONE: u16 = 140;
 pub const SPIN: i64 = 100;
 /// Width of the speaker column in the conversation.
 pub const SPEAKER: usize = 7;
+/// How many lines of a message in line show below the conversation.
+const NEXT_LINES: usize = 5;
 
 /// Layout kept between frames.
 #[derive(Default)]
@@ -82,6 +84,8 @@ struct Conversation {
     blocks: Vec<Placed>,
     /// How many lines the messages take.
     length: usize,
+    /// How many of the lines at the end are below the one with the spinner.
+    below_progress: usize,
     /// The lines below the messages, such as what the agent is waiting for.
     end: Vec<Line<'static>>,
     match_line: Option<usize>,
@@ -344,6 +348,10 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             hints(&keys)
         }
+        (Dialog::Comment { comment, before }, _) => {
+            let removes = before.is_some() && comment.text.trim().is_empty();
+            hints(&[("enter", if removes { "remove" } else { "keep" }), ("esc", "cancel")])
+        }
         (Dialog::Mode { .. }, _) => hints(&[("enter", "switch"), ("↑↓", "mode"), ("esc", "cancel")]),
         (Dialog::Help { top: 0, below: 0 }, _) => hints(&[("any key", "close")]),
         (Dialog::Help { .. }, _) => hints(&[("↑↓", "scroll"), ("any other key", "close")]),
@@ -419,9 +427,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             ("tab", if s.project.is_some() { "all projects" } else { "this project" }),
             ("esc", "clear"),
         ]),
-        _ if app.reading && app.showing_changes() => {
-            hints(&[("↑↓", "scroll"), ("←→", "file"), ("tab", "list"), ("d", "conversation")])
-        }
+        _ if app.reading && app.showing_changes() => changes::keys(app),
         _ if app.history => hints(&[
             ("enter", "read"),
             ("r", "continue"),
@@ -732,6 +738,14 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
             lines.push(Line::from(second));
         }
         let live = app.search.is_none() && !app.asking;
+        if let Some(text) = app.in_line(&item.key).filter(|_| live) {
+            let mut row = vec![bar.clone(), Span::raw("   ")];
+            let next = Span::styled("next: ", Style::new().fg(t.working));
+            row.extend(ends(vec![next, Span::styled(text.replace('\n', " "), faint)], vec![], inner).spans);
+            row.push(Span::raw(" "));
+            steps.push(rows.len() + lines.len());
+            lines.push(Line::from(row));
+        }
         if let Some(pull) = app.pulls.get(&item.key).filter(|_| live) {
             let mut row = vec![bar, Span::raw("   ")];
             row.extend(ends(vec![Span::styled(pull.label(), pull_style(pull))], vec![], inner).spans);
@@ -934,9 +948,10 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     let shown = view.conversation.lines(app, view.top, view.page);
     let end = shown.len();
     frame.render_widget(Paragraph::new(shown), area);
-    if view.waiting && view.top == last && end > 0 {
+    let below = view.conversation.below_progress + 1;
+    if view.waiting && view.top == last && end >= below {
         view.spinning = true;
-        let place = Rect::new(area.x + SPEAKER as u16, area.y + end as u16 - 1, 1, 1);
+        let place = Rect::new(area.x + SPEAKER as u16, area.y + (end - below) as u16, 1, 1);
         frame.render_widget(Span::styled(spinner(app), Style::new().fg(theme().working)), place);
     }
     select::draw(frame, app);
@@ -1063,6 +1078,9 @@ impl Conversation {
             Some(item) => end(app, item, width, self.blocks.last().map(|b| b.role)),
             None => Vec::new(),
         };
+        let next = app.next_here().map(|(m, why)| next(&m, &why, width)).unwrap_or_default();
+        self.below_progress = next.len();
+        self.end.extend(next);
         // These show nothing of a message that could be chosen.
         rows.resize(self.length + self.end.len(), None);
     }
@@ -1112,6 +1130,22 @@ fn hash(text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Your message that waits in line, with the reason.
+fn next(m: &Message, why: &str, width: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::default()];
+    let all = message(m, "", width);
+    // A long one leaves room for the conversation. `r` shows all of it.
+    let cut = all.len() > NEXT_LINES;
+    lines.extend(all.into_iter().take(NEXT_LINES).map(|l| l.line));
+    let space = " ".repeat(SPEAKER);
+    if cut {
+        lines.push(Line::styled(format!("{space}…"), dim()));
+    }
+    let room = width.saturating_sub(SPEAKER).max(10);
+    lines.extend(textwrap::wrap(why, room).iter().map(|l| Line::styled(format!("{space}{l}"), dim())));
+    lines
 }
 
 /// What is below the messages, of which the last one is from `previous`.

@@ -174,6 +174,12 @@ pub struct Reply {
     pub kind: Kind,
     pub request: Option<Request>,
     pub text: String,
+    /// Whether the text waited in line before this opened.
+    pub waited: bool,
+    /// Why it would wait in line now, if it would.
+    pub waits: Option<&'static str>,
+    /// Whether it answers what the agent asked.
+    asked: bool,
     /// The agent, or `None` for a past session.
     id: Option<String>,
     session: String,
@@ -193,7 +199,7 @@ pub struct Reply {
 pub enum Next {
     Stay,
     Close,
-    Send(Answer),
+    Send(Box<Answer>),
 }
 
 /// An answer on its way to an agent.
@@ -202,7 +208,31 @@ pub struct Answer {
     /// What you typed, to give it back if it cannot be delivered.
     pub typed: String,
     to: To,
+    when: When,
 }
+
+/// What an agent has to be doing for a message to go to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum When {
+    /// Anything but working: it asked for this.
+    Asked,
+    /// Nothing, and waiting for nothing.
+    Free,
+    /// It came to the end of its work by itself.
+    Done,
+}
+
+/// The agent cannot take a message at this moment.
+#[derive(Debug)]
+pub struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the agent is no longer waiting for it")
+    }
+}
+
+impl std::error::Error for Busy {}
 
 enum To {
     Hook { request: Request, output: Value },
@@ -223,11 +253,14 @@ pub fn is_prompt(agent: &Agent) -> bool {
     agent.status.as_deref() == Some("waiting") || agent.waiting_for.is_some()
 }
 
-/// Whether the agent ended its turn, so that a message from you starts the next one.
+/// Whether an agent can get messages from here, now or when it has finished.
+pub fn can_take(agent: &Agent) -> bool {
+    agent.id.is_some() && agent.session_id.is_some()
+}
+
+/// Whether `r` writes to the agent, instead of answering it.
 pub fn can_write(agent: &Agent) -> bool {
-    agent.id.is_some()
-        && agent.session_id.is_some()
-        && !matches!(agent.phase(), Phase::NeedsInput | Phase::Working)
+    can_take(agent) && agent.phase() != Phase::NeedsInput
 }
 
 impl Reply {
@@ -238,9 +271,6 @@ impl Reply {
         let Some(session) = &agent.session_id else {
             bail!("It has no conversation to continue.");
         };
-        if agent.phase() == Phase::Working {
-            bail!("It is still working. Write to it when it is done, or stop it first with x.");
-        }
         let asked = agent.phase() == Phase::NeedsInput;
         if asked && !can_answer(agent) {
             bail!("Only Claude Code can show what it asks. Press c to open it.");
@@ -268,6 +298,9 @@ impl Reply {
             kind,
             request,
             text: String::new(),
+            waited: false,
+            waits: None,
+            asked,
             id: Some(id.clone()),
             session: session.clone(),
             earlier,
@@ -287,6 +320,9 @@ impl Reply {
             kind: Kind::Open,
             request: None,
             text: String::new(),
+            waited: false,
+            waits: None,
+            asked: false,
             id: None,
             session: session.id.clone(),
             earlier,
@@ -300,6 +336,11 @@ impl Reply {
 
     pub fn session(&self) -> &str {
         &self.session
+    }
+
+    /// Whether what you type is a message of its own, and not an answer.
+    pub fn is_message(&self) -> bool {
+        matches!(self.kind, Kind::Open) && !self.asked
     }
 
     /// Whether letters go into the text field.
@@ -387,7 +428,9 @@ impl Reply {
             Kind::Open if code == KeyCode::Enter => {
                 if !typed.is_empty() {
                     let to = self.id.clone().map_or(To::Past, |id| To::Agent { id });
-                    return Next::Send(Answer { session: self.session.clone(), typed, to });
+                    let when = if self.asked { When::Asked } else { When::Free };
+                    let session = self.session.clone();
+                    return Next::Send(Box::new(Answer { session, typed, to, when }));
                 }
             }
             _ => {
@@ -402,11 +445,38 @@ impl Reply {
         let output =
             json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}});
         let to = To::Hook { request, output };
-        Next::Send(Answer { session: self.session.clone(), typed: self.text.clone(), to })
+        let (session, typed) = (self.session.clone(), self.text.clone());
+        Next::Send(Box::new(Answer { session, typed, to, when: When::Asked }))
     }
 }
 
 impl Answer {
+    /// A message of its own, or `None` if the agent cannot get one from here.
+    pub fn message(agent: &Agent, typed: String) -> Option<Answer> {
+        let (id, session) = (agent.id.clone()?, agent.session_id.clone()?);
+        Some(Answer { session, typed, to: To::Agent { id }, when: When::Free })
+    }
+
+    /// A message that continues a past session.
+    pub fn past(session: String, typed: String) -> Answer {
+        Answer { session, typed, to: To::Past, when: When::Free }
+    }
+
+    /// The same message, to be sent only if the agent has finished.
+    pub fn once_done(self) -> Answer {
+        Answer { when: When::Done, ..self }
+    }
+
+    /// Whether it goes out because its agent has finished, and not because of a key.
+    pub fn is_by_itself(&self) -> bool {
+        self.when == When::Done
+    }
+
+    /// Whether it answers what the agent asked. Later it would mean something else.
+    pub fn is_reply(&self) -> bool {
+        self.when == When::Asked
+    }
+
     /// Delivers the answer. Takes up to a few seconds.
     pub fn send(&self, claude: &Path, past: Option<&Session>) -> Result<()> {
         match &self.to {
@@ -442,8 +512,13 @@ impl Answer {
         // The list on screen can be seconds old, and stopping must not interrupt any work.
         let agents = agents::list(claude)?;
         let agent = agents.iter().find(|a| a.id.as_deref() == Some(id)).context("the agent is gone")?;
-        if agent.phase() == Phase::Working || is_prompt(agent) {
-            bail!("the agent is no longer waiting for it");
+        let ready = match self.when {
+            When::Asked => agent.phase() != Phase::Working,
+            When::Free => !matches!(agent.phase(), Phase::Working | Phase::NeedsInput),
+            When::Done => agent.phase() == Phase::Done,
+        };
+        if !ready || is_prompt(agent) {
+            bail!(Busy);
         }
         check_folder(&agent.cwd)?;
         // Claude Code continues a running session in a copy, and a stopped one in place.

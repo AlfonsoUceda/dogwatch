@@ -29,11 +29,17 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
+#[path = "line.rs"]
+pub mod line;
+#[path = "review.rs"]
+pub mod review;
 #[path = "select.rs"]
 pub mod select;
 #[path = "sent.rs"]
 mod sent;
 
+use line::Line;
+use review::{Choice, Comment};
 use select::{Place, Selection, Shown};
 use sent::Sent;
 
@@ -175,6 +181,12 @@ pub enum Dialog {
         skill: usize,
     },
     Reply(Box<Reply>),
+    /// Writes a comment on some lines of the diff, below them.
+    Comment {
+        comment: Box<Comment>,
+        /// What it was before, if it is not a new one.
+        before: Option<Box<Comment>>,
+    },
     /// Picks the project that an agent moves to.
     Move {
         moving: Move,
@@ -342,6 +354,8 @@ pub struct App {
     /// The agents that are being stopped, moved or switched, by their keys. Each of these can
     /// stop an agent and start it again, so two at once would undo each other.
     busy: Vec<String>,
+    /// What waits for agents that are still at work.
+    pub line: Line,
     /// What was sent and is not in the transcript yet, or has no reaction yet.
     sent: Vec<Sent>,
     /// The tasks of agents that were not started, latest last.
@@ -385,6 +399,16 @@ pub struct App {
     pub changes_top: usize,
     /// Set to make the view go to the next or the previous file.
     pub file_step: Option<isize>,
+    /// The first line of code on screen: the position of its file, and its own in there.
+    pub first_line: (usize, usize),
+    /// What is chosen in the changes, to comment on it.
+    choice: Option<Choice>,
+    /// Set to make the view scroll to it.
+    pub show_choice: bool,
+    /// The comments that were not sent yet, for all agents.
+    comments: Vec<Comment>,
+    /// Whether quitting was held back once because of them.
+    warned: bool,
 }
 
 /// The first words of a message, for one row of the list.
@@ -434,6 +458,7 @@ impl App {
             dialog: Dialog::None,
             drafts: HashMap::new(),
             busy: Vec::new(),
+            line: Line::default(),
             sent: Vec::new(),
             unstarted: Vec::new(),
             follow: false,
@@ -457,6 +482,11 @@ impl App {
             changes_version: 0,
             changes_top: 0,
             file_step: None,
+            first_line: (0, 0),
+            choice: None,
+            show_choice: false,
+            comments: Vec::new(),
+            warned: false,
         }
     }
 
@@ -474,10 +504,12 @@ impl App {
 
     pub fn set_agents(&mut self, listed: Result<Vec<Agent>>) -> Result<()> {
         self.listed = true;
+        self.refresh_line();
         match listed {
             Ok(agents) => {
                 self.agents = agents;
                 self.agents_error = None;
+                self.say_why_it_waits();
                 let new = self.agents.iter().find(|a| a.id.is_some() && a.id == self.awaited);
                 if let Some(key) = new.map(Agent::key) {
                     self.awaited = None;
@@ -772,6 +804,7 @@ impl App {
         if self.changes != new {
             self.changes = new;
             self.changes_version += 1;
+            self.follow_changes();
         }
     }
 
@@ -795,6 +828,9 @@ impl App {
         if self.history || self.current().is_some_and(|i| i.agent.is_none()) {
             self.say("Only agents have changes to show, not past sessions.".into());
             return;
+        }
+        if self.diff {
+            self.leave_review();
         }
         self.diff = !self.diff;
         self.reading = self.diff;
@@ -881,6 +917,7 @@ impl App {
                 Some(prompt)
             }
             Dialog::Reply(reply) if reply.typing() => Some(&mut reply.text),
+            Dialog::Comment { comment, .. } => Some(&mut comment.text),
             _ => None,
         }
     }
@@ -891,6 +928,7 @@ impl App {
         let typing = self.typing();
         self.notice.take_if(|n| !(typing && n.matters()));
         (self.follow, self.removing, self.awaited) = (false, false, None);
+        self.warned &= key.code == KeyCode::Char('q');
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             return Ok(Action::Quit);
@@ -908,7 +946,7 @@ impl App {
             return Ok(self.dialog_key(key.code, ctrl));
         }
 
-        if let Some(action) = self.select_key(key, page) {
+        if let Some(action) = self.select_key(key, page).or_else(|| self.review_key(key, page)) {
             return Ok(action);
         }
         if self.reading && (self.asking || self.usage.is_some() || self.search.is_some()) {
@@ -936,7 +974,7 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Char('q') => return Ok(Action::Quit),
+            KeyCode::Char('q') => return Ok(self.quit()),
             KeyCode::Char('?') => self.dialog = Dialog::Help { top: 0, below: 0 },
             KeyCode::Char('/') => {
                 self.cover();
@@ -961,7 +999,12 @@ impl App {
             KeyCode::BackTab => self.choose_mode(),
             KeyCode::Esc if self.history && !self.reading => self.toggle_history()?,
             KeyCode::Esc if self.history => self.reading = false,
-            KeyCode::Esc => (self.reading, self.diff) = (false, false),
+            KeyCode::Esc => {
+                if self.diff {
+                    self.leave_review();
+                }
+                (self.reading, self.diff) = (false, false);
+            }
             KeyCode::Char('d') => self.toggle_changes(),
             KeyCode::Char('p') if !self.history => self.toggle_projects()?,
             KeyCode::Char('f') if !self.history => self.toggle_older()?,
@@ -1021,7 +1064,7 @@ impl App {
             KeyCode::BackTab => self.choose_mode(),
             KeyCode::Char('c') => return Ok(self.open()),
             KeyCode::Char('?') => self.dialog = Dialog::Help { top: 0, below: 0 },
-            KeyCode::Char('q') => return Ok(Action::Quit),
+            KeyCode::Char('q') => return Ok(self.quit()),
             _ => {}
         }
         Ok(Action::None)
@@ -1039,7 +1082,7 @@ impl App {
         let today = self.now.date_naive();
         let Some(usage) = &mut self.usage else { return Ok(Action::None) };
         match code {
-            KeyCode::Char('q') => return Ok(Action::Quit),
+            KeyCode::Char('q') => return Ok(self.quit()),
             KeyCode::Char('?') => self.dialog = Dialog::Help { top: 0, below: 0 },
             KeyCode::Esc | KeyCode::Char('u') => {
                 if code == KeyCode::Char('u') || !usage.back() {
@@ -1466,17 +1509,30 @@ impl App {
                 Next::Stay => {}
                 Next::Close => {
                     let (session, text) = (reply.session().to_string(), std::mem::take(&mut reply.text));
+                    let waited = reply.waited;
                     self.dialog = Dialog::None;
+                    let left = waited && self.leave_line(&session);
                     if !text.trim().is_empty() {
-                        self.drafts.insert(session, text);
-                        return self.say("Kept what you typed. Press r to go on with it.".into());
+                        let mut draft = self.drafts.remove(&session).unwrap_or_default();
+                        line::join(&mut draft, &text);
+                        self.drafts.insert(session, draft);
+                        let kept = "Kept what you typed. Press r to go on with it.";
+                        return self.say(if left {
+                            format!("It no longer waits. {kept}")
+                        } else {
+                            kept.into()
+                        });
+                    }
+                    if left {
+                        return self.say("Deleted the message that waited.".into());
                     }
                 }
                 Next::Send(answer) => {
                     self.dialog = Dialog::None;
-                    return self.send(answer);
+                    return self.send(*answer);
                 }
             },
+            Dialog::Comment { .. } => return self.comment_key(code, ctrl),
             Dialog::Logs { top, .. } => match code {
                 KeyCode::Up | KeyCode::Char('k') => *top = top.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *top = top.saturating_add(1),
@@ -1649,6 +1705,10 @@ impl App {
     }
 
     fn start_removal(&mut self, of: Removal, loss: Option<Loss>) -> Action {
+        // A message that waited for it can have gone out while the question was open.
+        if self.busy.contains(&of.key) || self.is_sending(&of.key) {
+            return self.say("Not removed: it is getting a message.".into());
+        }
         self.busy.push(of.key.clone());
         self.removing = true;
         Action::Remove(of, loss)
@@ -1668,7 +1728,18 @@ impl App {
                     // The keys would go to the conversation of another agent.
                     self.reading = false;
                 }
-                self.tell(Notice::done("Removed. Its conversation stays in your history."));
+                let comments = self.take_comments(&of.key);
+                let text = if comments.is_some() {
+                    "Removed. Your comments are in its conversation in the history: press r."
+                } else if self.in_line(&of.key).is_some() {
+                    "Removed. Your message still waits in the history: press r on it."
+                } else {
+                    "Removed. Its conversation stays in your history."
+                };
+                if let Some(comments) = comments {
+                    line::join(self.drafts.entry(of.key).or_default(), &comments);
+                }
+                self.tell(Notice::done(text));
             }
             Ok(Removed::Loses(loss)) if self.removing && matches!(self.dialog, Dialog::None) => {
                 self.notice.take_if(|n| !n.matters());
@@ -1735,12 +1806,19 @@ impl App {
         let item = self.current().filter(|i| !self.is_sending(&i.key) && !self.busy.contains(&i.key))?;
         match &item.agent {
             Some(agent) if reply::can_answer(agent) => Some("answer"),
-            Some(agent) => reply::can_write(agent).then_some("write"),
+            Some(agent) if !reply::can_write(agent) => None,
+            Some(agent) if self.in_line(&item.key).is_some() => {
+                Some(if agent.phase() == Phase::Working { "change message" } else { "send message" })
+            }
+            Some(_) => Some("write"),
             None => Some("continue"),
         }
     }
 
-    fn send(&mut self, answer: reply::Answer) -> Action {
+    fn send(&mut self, mut answer: reply::Answer) -> Action {
+        if answer.request().is_none() && !self.line_up(&mut answer) {
+            return Action::None;
+        }
         if !answer.is_past() {
             if let Err(e) = self.show_sent(&answer) {
                 self.replied(answer, Err(e));
@@ -1789,10 +1867,24 @@ impl App {
         };
         match reply {
             Ok(mut reply) => {
-                if let Some(text) = self.drafts.remove(reply.session()) {
+                let session = reply.session().to_string();
+                if reply.is_message() {
+                    match self.take_from_line(&session) {
+                        Ok(Some(text)) => (reply.text, reply.waited) = (text, true),
+                        Ok(None) => {}
+                        Err(e) => {
+                            self.say(e.to_string());
+                            return;
+                        }
+                    }
+                }
+                if !reply.waited
+                    && let Some(text) = self.drafts.remove(&session)
+                {
                     reply.text = text;
                 }
                 self.dialog = Dialog::Reply(Box::new(reply));
+                self.say_why_it_waits();
             }
             Err(e) => {
                 self.say(e.to_string());
@@ -1802,6 +1894,9 @@ impl App {
 
     pub fn replied(&mut self, answer: reply::Answer, result: Result<()>) {
         self.sent_arrived(&answer.session, result.is_ok());
+        if self.line_moved(&answer, &result) {
+            return;
+        }
         match result {
             Ok(()) => self.tell(Notice::done("Sent.")),
             Err(e) => {
@@ -1833,7 +1928,7 @@ impl App {
     /// Whether the keys go into a text field.
     fn typing(&self) -> bool {
         match &self.dialog {
-            Dialog::NewAgent { .. } | Dialog::Move { .. } => true,
+            Dialog::NewAgent { .. } | Dialog::Move { .. } | Dialog::Comment { .. } => true,
             Dialog::Reply(reply) => reply.typing(),
             Dialog::None => !self.reading && (self.asking || self.search.is_some()),
             _ => false,

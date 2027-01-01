@@ -2387,3 +2387,356 @@ fn messages_are_read_again_only_when_the_index_changed() {
     s.app.reload().unwrap();
     assert!(s.text().contains("All done here."));
 }
+
+impl Screen {
+    /// Changes what the first agent is doing, as Claude Code lists it.
+    fn first_is(&mut self, state: &str, status: &str) {
+        let mut agents = self.app.agents.clone();
+        let first = agents.iter_mut().find(|a| a.session_id.as_deref() == Some("refund")).unwrap();
+        (first.state, first.status) = (Some(state.into()), Some(status.into()));
+        (first.waiting_for, first.request) = (None, None);
+        self.app.set_agents(Ok(agents)).unwrap();
+    }
+
+    fn later(&mut self, seconds: i64) -> Action {
+        self.app.now += Duration::seconds(seconds);
+        self.app.next_in_line()
+    }
+
+    /// Writes to the first agent while it works.
+    fn put_in_line(&mut self, text: &str) {
+        self.first_is("working", "busy");
+        self.press(KeyCode::Home);
+        let at = self.app.items.iter().position(|i| i.key == "refund").unwrap();
+        for _ in 0..at {
+            self.press(KeyCode::Down);
+        }
+        self.press(KeyCode::Char('r'));
+        assert!(self.text().contains("It is working."), "{}", self.text());
+        self.write(text);
+        assert!(matches!(self.press(KeyCode::Enter), Action::None));
+    }
+}
+
+#[test]
+fn a_message_to_a_working_agent_waits_until_it_finishes() {
+    let mut s = Screen::new(100, 30, true, true);
+    s.put_in_line("And the docs");
+    let text = s.text();
+    assert!(text.contains("next: And the docs") && text.contains("Sent when Claude finishes."), "{text}");
+    assert!(s.view.spinning);
+    assert!(matches!(s.later(60), Action::None));
+
+    // Done for a moment only: it turns out to ask something, and this is no answer to that.
+    s.first_is("done", "idle");
+    assert!(matches!(s.later(0), Action::None));
+    s.first_is("blocked", "idle");
+    assert!(matches!(s.later(60), Action::None));
+    assert!(s.text().contains("Waits until Claude has your answer"));
+    s.press(KeyCode::Char('r'));
+    assert!(!from_line(&s.text(), "Answer").contains("docs█"));
+    s.write("Yes");
+    let Action::Reply(answer, None) = s.press(KeyCode::Enter) else { panic!("did not answer") };
+    assert_eq!((answer.typed.as_str(), answer.is_reply()), ("Yes", true));
+    s.app.replied(answer, Ok(()));
+    s.first_is("working", "busy");
+    s.later(60);
+
+    s.first_is("done", "idle");
+    assert!(matches!(s.later(0), Action::None));
+    assert!(matches!(s.later(4), Action::None));
+    let Action::Reply(answer, None) = s.later(1) else { panic!("did not send") };
+    assert_eq!((answer.typed.as_str(), answer.is_by_itself()), ("And the docs", true));
+    assert!(!s.text().contains("next:"));
+    assert!(matches!(s.later(60), Action::None));
+    s.app.replied(answer, Ok(()));
+    assert!(s.text().contains("Sent to fix-refund-rounding."));
+    assert_eq!(s.app.in_line_count(), 0);
+}
+
+#[test]
+fn a_message_in_line_can_be_changed_and_taken_out() {
+    let mut s = Screen::new(100, 30, true, true);
+    s.put_in_line("And the docs");
+    assert!(s.text().contains("In line."));
+    s.press(KeyCode::Char('r'));
+    assert!(s.text().contains("And the docs█"));
+    // It does not go out while you change it.
+    s.first_is("done", "idle");
+    s.later(0);
+    assert!(matches!(s.later(60), Action::None));
+    s.first_is("working", "busy");
+    s.write(" too");
+    s.press(KeyCode::Enter);
+    assert!(s.text().contains("next: And the docs too"));
+
+    s.press(KeyCode::Char('r'));
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("It no longer waits."));
+    assert_eq!(s.app.in_line_count(), 0);
+    s.press(KeyCode::Char('r'));
+    assert!(s.text().contains("And the docs too█"));
+}
+
+#[test]
+fn a_message_in_line_stays_with_an_agent_that_did_not_finish() {
+    let mut s = Screen::new(100, 30, true, true);
+    s.put_in_line("And the docs");
+    for (state, status) in [("stopped", ""), ("failed", ""), ("working", "idle")] {
+        s.first_is(state, status);
+        s.later(0);
+        assert!(matches!(s.later(60), Action::None), "{state}");
+        assert!(s.text().contains("Not sent yet. Press r to send it."), "{}", s.text());
+    }
+    s.first_is("stopped", "");
+    s.press(KeyCode::Char('r'));
+    let Action::Reply(answer, None) = s.press(KeyCode::Enter) else { panic!("did not send") };
+    // It stays in line until it has arrived, and is not tried again by itself.
+    s.app.replied(answer, Err(anyhow::anyhow!("no network")));
+    assert!(s.text().contains("Not sent: no network. Press r"), "{}", s.text());
+    s.first_is("done", "idle");
+    s.later(0);
+    assert!(matches!(s.later(60), Action::None));
+}
+
+#[test]
+fn other_features_send_through_the_line_too() {
+    let mut s = Screen::new(100, 30, true, true);
+    s.put_in_line("And the docs");
+    assert!(matches!(s.app.write("refund", "Fix the\nchecks".into()), Action::None));
+    assert_eq!(s.app.in_line("refund"), Some("And the docs\n\nFix the\nchecks"));
+    s.first_is("done", "idle");
+    s.later(0);
+    let Action::Reply(first, None) = s.later(60) else { panic!("did not send") };
+    // What comes while the first is on its way waits for its own turn, whatever happens to that one.
+    assert!(matches!(s.app.write("refund", "Push it".into()), Action::None));
+    s.app.replied(first, Err(anyhow::anyhow!("no network")));
+    assert_eq!(s.app.in_line("refund"), Some("And the docs\n\nFix the\nchecks\n\nPush it"));
+
+    // A free agent gets it now. One that got work in the meantime gets it later.
+    let mut s = Screen::new(100, 30, true, true);
+    s.first_is("done", "idle");
+    let Action::Reply(answer, None) = s.app.write("refund", "Go on".into()) else { panic!("did not send") };
+    s.app.replied(answer, Err(crate::reply::Busy.into()));
+    assert_eq!(s.app.in_line("refund"), Some("Go on"));
+    assert!(matches!(s.app.write("webhook", "Go on".into()), Action::Reply(_, Some(_))));
+}
+
+impl Screen {
+    /// The changes of the selected agent, which is done so that it can get a message.
+    fn with_changes(width: u16, height: u16) -> Screen {
+        let mut s = Screen::new(width, height, true, true);
+        let mut agents = s.app.agents.clone();
+        let agent = agents.iter_mut().find(|a| a.session_id.as_deref() == Some("refund")).unwrap();
+        (agent.state, agent.status, agent.waiting_for) = (Some("done".into()), None, None);
+        s.app.set_agents(Ok(agents)).unwrap();
+        assert!(s.app.show("refund").unwrap());
+        s.press(KeyCode::Char('d'));
+        let target = s.app.wanted_changes().unwrap();
+        s.app.set_changes(target, Ok(sample_changes()));
+        s
+    }
+
+    fn change(&mut self, change: impl Fn(&mut Changes)) {
+        let mut changes = sample_changes();
+        change(&mut changes);
+        let target = self.app.wanted_changes().unwrap();
+        self.app.set_changes(target, Ok(changes));
+    }
+
+    fn last_row(&mut self) -> String {
+        self.text().lines().last().unwrap().trim().to_string()
+    }
+}
+
+#[test]
+fn comments_on_lines_of_the_diff_and_sends_them() {
+    let mut s = Screen::with_changes(80, 24);
+    assert!(s.last_row().contains("v comment"));
+    s.press(KeyCode::Char('v'));
+    s.press(KeyCode::Down);
+    assert!(s.last_row().starts_with("enter comment   ↑↓ line   v mark from here"));
+    s.press_with(KeyCode::Down, KeyModifiers::SHIFT);
+    s.press(KeyCode::Enter);
+    s.write("Why q");
+    s.app.paste("?\r\nSay").unwrap();
+    let text = s.text();
+    let at = text.lines().position(|l| l.contains("round(parts.sum())")).unwrap();
+    assert!(text.lines().nth(at + 1).unwrap().contains("▌ Why q?"), "{text}");
+    assert!(text.lines().nth(at + 2).unwrap().contains("▌ Say█"), "{text}");
+    s.press(KeyCode::Enter);
+    assert!(s.last_row().ends_with("enter edit   ↑↓ line   v mark from here   esc let go"));
+    assert!(s.last_row().starts_with("1 comment   s send"));
+
+    // One comment is about one file. The next one is further down.
+    s.press(KeyCode::Right);
+    s.press(KeyCode::Char('G'));
+    assert!(s.text().contains("line 40"));
+    s.press(KeyCode::Enter);
+    s.write("Too many");
+    assert!(s.text().contains("Too many█"));
+    s.press(KeyCode::Enter);
+
+    let Action::Reply(answer, None) = s.press(KeyCode::Char('s')) else { panic!("{}", s.text()) };
+    let expected = "I have some comments on your changes.\n\n\
+        src/refund.rs, line 9:\n> -     parts.map(round).sum()\n> +     round(parts.sum())\nWhy q?\nSay\n\n\
+        tests/refund.rs, line 40:\n> + line 40\nToo many";
+    assert_eq!((answer.session.as_str(), answer.typed.as_str()), ("refund", expected));
+    assert!(!s.text().contains("Too many") && s.app.comments_here().is_empty());
+}
+
+#[test]
+fn a_comment_can_be_edited_removed_and_left_for_later() {
+    let mut s = Screen::with_changes(80, 24);
+    s.press(KeyCode::Char('v'));
+    s.press(KeyCode::Enter);
+    s.write("First");
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("Kept what you typed"));
+    assert!(s.text().contains("Not finished"));
+    assert!(matches!(s.press(KeyCode::Char('s')), Action::None));
+    assert!(s.last_row().contains("Finish your comment first"));
+    s.press(KeyCode::Enter);
+    s.write(" one");
+    s.press(KeyCode::Enter);
+    assert!(s.text().contains("First one") && !s.text().contains("Not finished"));
+
+    // Leaving and quitting keep it.
+    s.press(KeyCode::Char('d'));
+    assert!(s.last_row().contains("Kept 1 comment"));
+    assert!(matches!(s.press(KeyCode::Char('q')), Action::None));
+    assert!(s.last_row().contains("You did not send 1 comment"));
+    s.press(KeyCode::Char('d'));
+    assert!(matches!(s.press(KeyCode::Char('q')), Action::None));
+    assert!(matches!(s.press(KeyCode::Char('q')), Action::Quit));
+
+    s.press(KeyCode::Char('v'));
+    s.press(KeyCode::Enter);
+    s.press_with(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    assert!(s.last_row().starts_with("enter remove"));
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("First one"));
+    s.press(KeyCode::Enter);
+    s.press_with(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    s.press(KeyCode::Enter);
+    assert!(s.app.comments_here().is_empty());
+    assert!(matches!(s.press(KeyCode::Char('q')), Action::Quit));
+}
+
+#[test]
+fn comments_follow_the_code_while_the_agent_works() {
+    let mut s = Screen::with_changes(80, 30);
+    s.press(KeyCode::Char('v'));
+    s.press(KeyCode::Down);
+    s.press(KeyCode::Down);
+    s.press(KeyCode::Enter);
+    s.write("Here");
+    s.change(|c| c.files[0].lines.insert(1, DiffLine::Added(7, "// new".into())));
+    let text = s.text();
+    let at = text.lines().position(|l| l.contains("Here█")).unwrap();
+    assert!(text.lines().nth(at - 1).unwrap().contains("round(parts.sum())"), "{text}");
+    s.press(KeyCode::Enter);
+
+    s.change(|c| c.files[0].lines.truncate(2));
+    assert!(s.text().contains("The code of this comment changed since:"), "{}", s.text());
+    s.press(KeyCode::Esc);
+    s.change(|c| drop(c.files.remove(0)));
+    let text = s.text();
+    assert!(text.contains("On src/refund.rs, which has no changes any more:"), "{text}");
+    assert!(s.last_row().contains("enter edit"));
+    s.press(KeyCode::Enter);
+    s.write("!");
+    s.press(KeyCode::Enter);
+    let Action::Reply(answer, _) = s.press(KeyCode::Char('s')) else { panic!() };
+    assert!(answer.typed.contains("line 9 before you changed it again:"), "{}", answer.typed);
+    assert!(answer.typed.ends_with("Here!"));
+}
+
+#[test]
+fn a_long_comment_stays_in_view_in_a_small_window() {
+    for (w, h) in [(60, 14), (30, 8), (120, 36)] {
+        let mut s = Screen::with_changes(w, h);
+        s.press(KeyCode::Char('v'));
+        for _ in 0..12 {
+            s.press(KeyCode::Down);
+        }
+        s.press(KeyCode::Enter);
+        s.write(&"word ".repeat(60));
+        assert!(s.text().contains('█'), "{}", s.text());
+    }
+}
+
+#[test]
+fn comments_for_a_working_agent_wait_in_line() {
+    let mut s = Screen::with_changes(100, 30);
+    let mut agents = s.app.agents.clone();
+    let agent = agents.iter_mut().find(|a| a.session_id.as_deref() == Some("refund")).unwrap();
+    (agent.state, agent.status) = (Some("working".into()), Some("busy".into()));
+    s.app.set_agents(Ok(agents)).unwrap();
+    s.press(KeyCode::Char('v'));
+    s.press(KeyCode::Enter);
+    s.write("Later");
+    s.press(KeyCode::Enter);
+    assert!(matches!(s.press(KeyCode::Char('s')), Action::None));
+    assert!(s.app.comments_here().is_empty());
+    s.press(KeyCode::Char('d'));
+    let text = s.text();
+    assert!(text.contains("src/refund.rs, line 8:") && text.contains("Later"), "{text}");
+}
+
+/// Removes the first agent, which is done, and looks at its conversation in the history.
+fn remove_first(s: &mut Screen) -> String {
+    s.press(KeyCode::Char('x'));
+    let Action::Remove(of, None) = s.press(KeyCode::Char('y')) else { panic!("{}", s.text()) };
+    s.app.removed(of, Ok(crate::remove::Removed::Gone));
+    let said = s.last_row();
+    let agents = s.app.agents.iter().filter(|a| a.session_id.as_deref() != Some("refund")).cloned();
+    let agents = agents.collect();
+    s.app.set_agents(Ok(agents)).unwrap();
+    assert!(s.app.show("refund").unwrap() && s.app.history);
+    said
+}
+
+#[test]
+fn comments_on_a_removed_agent_are_kept_for_its_conversation() {
+    let mut s = Screen::with_changes(100, 30);
+    for (text, end) in [("Why?", KeyCode::Enter), ("Not done", KeyCode::Esc)] {
+        s.press(KeyCode::Char('v'));
+        s.press(KeyCode::Down);
+        s.press(KeyCode::Enter);
+        s.write(text);
+        s.press(end);
+        s.press(KeyCode::Right);
+    }
+    assert!(remove_first(&mut s).contains("Your comments are in its conversation"));
+    s.press(KeyCode::Char('r'));
+    let Action::Reply(answer, Some(_)) = s.press(KeyCode::Enter) else { panic!("{}", s.text()) };
+    assert!(answer.typed.contains("Why?") && answer.typed.contains("Not done"), "{}", answer.typed);
+}
+
+#[test]
+fn a_message_in_line_outlives_its_agent() {
+    let mut s = Screen::new(100, 30, true, true);
+    s.put_in_line("And the docs");
+    s.first_is("stopped", "");
+    assert!(s.app.show("refund").unwrap());
+    assert!(remove_first(&mut s).contains("Your message still waits"));
+    assert!(s.text().contains("And the docs") && s.text().contains("Press r to send it"));
+    assert!(matches!(s.later(60), Action::None));
+    s.press(KeyCode::Char('r'));
+    let Action::Reply(answer, Some(_)) = s.press(KeyCode::Enter) else { panic!("{}", s.text()) };
+    assert_eq!(answer.typed, "And the docs");
+}
+
+#[test]
+fn an_agent_that_gets_a_message_is_not_removed() {
+    let mut s = Screen::new(100, 30, true, true);
+    s.put_in_line("And the docs");
+    s.first_is("done", "idle");
+    assert!(s.app.show("refund").unwrap());
+    s.press(KeyCode::Char('x'));
+    assert!(matches!(s.later(0), Action::None));
+    assert!(matches!(s.later(6), Action::Reply(..)));
+    assert!(matches!(s.press(KeyCode::Char('y')), Action::None));
+    assert!(s.text().contains("it is getting a message"));
+}

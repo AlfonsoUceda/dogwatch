@@ -22,7 +22,7 @@ import record
 
 SPECIAL = ["\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D", "\x1b[5~", "\x1b[6~", "\x1b[H", "\x1b[F", "\r", "\t", "\x1b[Z",
            "\x1b", "\x7f", "\x15", "\x17", "\x0e", "\x0a", "\x1b[3~", "\x1b[1;5C", " "]
-LETTERS = "jkpdorlmfx/hautvyzgG?nN123 é日👩"  # not q, which quits
+LETTERS = "jkpdorlmfx/hautvyzgG?nN123s é日👩"  # not q, which quits
 PASTES = ["hello\nworld", "x" * 3000, "日本語\t\x07\r\n", "👩‍🚀" * 50]
 SIZES = [(1, 1), (20, 5), (40, 10), (60, 14), (80, 24), (200, 60), (5, 40), (300, 3)]
 
