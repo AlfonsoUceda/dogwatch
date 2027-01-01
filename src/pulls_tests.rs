@@ -187,6 +187,20 @@ fn prefers_the_pull_request_that_the_transcript_names() {
     assert_eq!(watcher.check(&wanted), Ok(true));
     let calls = desk.calls();
     assert!(calls.len() == 1 && calls[0].ends_with(&format!("pr view {url} --json {FIELDS}")), "{calls:?}");
+
+    // The conversation goes on, and a later link wins. Half a line is left for the next time.
+    let later = link.replace("pull/7", "pull/8");
+    let (half, rest) = later.split_at(30);
+    let write = |text: &str| {
+        let mut file = fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+        std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+    };
+    write(half);
+    assert_eq!(watcher.check(&wanted), Ok(false));
+    write(&format!("{rest}\n"));
+    watcher.check(&wanted).unwrap();
+    let calls = desk.calls();
+    assert!(calls.len() == 1 && calls[0].contains("/pull/8 "), "{calls:?}");
 }
 
 #[test]

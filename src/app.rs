@@ -4,7 +4,7 @@ use crate::agents::{self, Agent, Phase};
 use crate::archive;
 use crate::ask::{self, Answer, Step};
 use crate::changes::{Changes, Target};
-use crate::index::{Index, Message, PREVIEW_LIMIT, Session};
+use crate::index::{Index, Message, PREVIEW_LIMIT, Session, Stamp};
 use crate::modes::{self, Mode, Switched};
 use crate::open;
 use crate::projects::{self, Picker, Project};
@@ -199,6 +199,8 @@ pub struct Preview {
     pub settings: Settings,
     /// Whether the messages go on to the end of the conversation.
     pub to_end: bool,
+    /// What the messages were read for: the session, the match, and the state of the index.
+    read: Option<(i64, Option<i64>, Stamp)>,
 }
 
 /// One question and what came of it.
@@ -336,6 +338,8 @@ pub struct App {
     pub preview: Preview,
     /// Changes whenever the preview does, so the view knows when to lay it out again.
     pub preview_version: u64,
+    /// Changes only when its messages were read again.
+    pub messages_version: u64,
     /// First visible line; `None` follows the end of the conversation.
     pub scroll: Option<usize>,
     /// Set to make the view scroll to the current match.
@@ -417,6 +421,7 @@ impl App {
             notice: None,
             preview: Preview::default(),
             preview_version: 0,
+            messages_version: 0,
             scroll: None,
             jump: false,
             selection: None,
@@ -682,17 +687,29 @@ impl App {
             };
         let archived = row.map_or(Ok(false), |row| self.index.is_archived(row))?;
         let settings = row.map_or(Ok(Settings::default()), |row| self.index.settings(row))?;
-        self.preview = Preview { messages: Vec::new(), matches, current, archived, to_end: true, settings };
+        // These stay if the index has nothing new.
+        let Preview { messages, read, .. } = std::mem::take(&mut self.preview);
+        self.preview = Preview { messages, matches, current, archived, to_end: true, settings, read };
         self.load_messages()
     }
 
     /// Reads the end of the conversation, or the part around what is being looked at.
     fn load_messages(&mut self) -> Result<()> {
         let around = self.preview.matches.get(self.preview.current).copied();
-        self.preview.messages = match self.current().and_then(|i| i.session.as_ref()).map(|s| s.row) {
-            Some(row) => self.index.messages(row, around)?,
-            None => Vec::new(),
+        let row = self.current().and_then(|i| i.session.as_ref()).map(|s| s.row);
+        // Asked before reading, so that what comes in between is read next time.
+        let wanted = match row {
+            Some(row) => Some((row, around, self.index.stamp()?)),
+            None => None,
         };
+        if wanted.is_none() || self.preview.read != wanted {
+            self.preview.messages = match row {
+                Some(row) => self.index.messages(row, around)?,
+                None => Vec::new(),
+            };
+            self.preview.read = wanted;
+            self.messages_version += 1;
+        }
         self.preview.to_end = around.is_none() || self.preview.messages.len() < PREVIEW_LIMIT as usize;
         self.preview_version += 1;
         Ok(())

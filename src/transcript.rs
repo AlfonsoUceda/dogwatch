@@ -176,9 +176,18 @@ pub fn in_worktree(path: &Path) -> Option<bool> {
     inside.last()
 }
 
-/// The pull request that Claude Code linked to a session last.
-pub fn last_pull_request(path: &Path) -> Option<String> {
-    let lines = BufReader::new(File::open(path).ok()?).split(b'\n').map_while(Result::ok);
+/// The pull request that Claude Code linked to a session last, looking only at what comes after
+/// `start`. Moves that to the end of the last complete line.
+pub fn last_pull_request(path: &Path, start: &mut u64) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(*start)).ok()?;
+    let mut reader = BufReader::new(file);
+    let lines = std::iter::from_fn(|| {
+        let mut line = Vec::new();
+        reader.read_until(b'\n', &mut line).ok()?;
+        line.ends_with(b"\n").then(|| *start += line.len() as u64)?;
+        Some(line)
+    });
     // Reading every line as JSON would be slow in a long session.
     let links = lines.filter(|line| line.windows(9).take(200).any(|w| w == b"\"pr-link\""));
     let urls = links.filter_map(|line| {

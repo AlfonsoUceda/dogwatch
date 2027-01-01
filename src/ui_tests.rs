@@ -1626,6 +1626,7 @@ fn draws_markdown_and_finds_words_in_it() {
         text: "The **re**fund is `rounded`:\n\n```\nround(sum)\n```".into(),
     }];
     s.app.preview_version += 1;
+    s.app.messages_version += 1;
     let text = s.text();
     assert!(text.contains("claude The refund is rounded:") && !text.contains("```"), "{text}");
     let spans = markdown::rows("The **re**fund", 40, plain()).remove(0).spans;
@@ -2254,4 +2255,77 @@ fn backspace_takes_a_whole_character() {
         crate::app::edit(&mut text, KeyCode::Backspace, false);
         assert_eq!(text, left);
     }
+}
+
+#[test]
+fn a_growing_conversation_looks_as_if_it_was_laid_out_at_once() {
+    let message = |id: i64| {
+        let (role, text) = match id % 4 {
+            0 => (Role::User, format!("Question {id}, which is long enough to need more than one line")),
+            1 => (Role::Assistant, format!("Answer **{id}**:\n\n- one\n- two")),
+            _ => (Role::Tool, format!("Bash  echo {id}")),
+        };
+        crate::index::Message { id, role, text }
+    };
+    let mut s = Screen::new(80, 24, true, true);
+    let mut show = |messages: Vec<crate::index::Message>, fresh: bool| {
+        s.app.preview.messages = messages;
+        (s.app.preview_version, s.app.messages_version) =
+            (s.app.preview_version + 1, s.app.messages_version + 1);
+        if fresh {
+            s.view = View::default();
+        }
+        let text = s.text();
+        let rows: Vec<_> = s.app.shown.rows.iter().map(|r| r.as_ref().map(|r| (r.message, r.line))).collect();
+        (text, rows)
+    };
+    show((1..20).map(message).collect(), false);
+    let mut rewritten: Vec<_> = (5..30).map(message).collect();
+    rewritten[3].text = "Something else".into();
+    // Grows, loses its start, starts right after a tool, is written anew, and gets shorter.
+    for messages in [
+        (1..24).map(message).collect(),
+        (5..30).map(message).collect(),
+        (7..31).map(message).collect(),
+        rewritten,
+        (5..12).map(message).collect(),
+        (40..45).map(message).collect(),
+        Vec::new(),
+    ] {
+        let grown = show(messages.clone(), false);
+        assert_eq!(grown, show(messages, true));
+    }
+}
+
+#[test]
+fn only_the_messages_on_screen_keep_their_lines() {
+    let mut s = Screen::new(80, 24, true, true);
+    let text = |id| format!("Answer {id}");
+    let messages = (1..500).map(|id| crate::index::Message { id, role: Role::Assistant, text: text(id) });
+    s.app.preview.messages = messages.collect();
+    (s.app.preview_version, s.app.messages_version) = (100, 100);
+    assert!(s.text().contains("Answer 499"));
+    assert!(s.view.conversation.drawn.len() < 24);
+    s.app.scroll = Some(0);
+    let text = s.text();
+    assert!(text.contains("Answer 1\n") && !text.contains("Answer 499"), "{text}");
+    assert!(s.view.conversation.drawn.len() < 24);
+}
+
+#[test]
+fn messages_are_read_again_only_when_the_index_changed() {
+    let mut s = Screen::new(80, 24, true, true);
+    let before = s.app.messages_version;
+    s.app.reload().unwrap();
+    assert_eq!(s.app.messages_version, before);
+
+    let path = s._dir.path().join("projects/p/refund.jsonl");
+    let line = serde_json::json!({"type": "assistant", "message": {"content": "All done here."}});
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
+    // As the background thread does it, with a connection of its own.
+    let projects = s._dir.path().join("projects");
+    Index::open(&s._dir.path().join("i.db"), &projects).unwrap().refresh().unwrap();
+    s.app.reload().unwrap();
+    assert!(s.text().contains("All done here."));
 }

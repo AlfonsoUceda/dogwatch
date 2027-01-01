@@ -399,7 +399,7 @@ script, everything stays. `dogwatch archive` prints the folder, where you can de
 | `src/usage.rs`, `src/usage_ui.rs` | Add up and draw the usage screen |
 | `src/app.rs` | What the screen shows and what each key does |
 | `src/ui.rs`, `src/ui_changes.rs`, `src/ui_help.rs`, `src/ui_projects.rs`, `src/ui_skills.rs`, `src/theme.rs` | Draw it |
-| `src/tui.rs` | Event loop, and background refresh every two seconds |
+| `src/tui.rs` | Event loop, and background refresh every two seconds, or less often while nobody uses it |
 | `src/notify.rs` | Notices when an agent needs you or ends, and picks how to alert you |
 | `src/markdown.rs` | Draws Claude's Markdown, and keeps track of the text it came from |
 | `src/select.rs`, `src/ui_select.rs`, `src/clipboard.rs` | Choose text in a conversation, with the keys or the mouse, and copy it |

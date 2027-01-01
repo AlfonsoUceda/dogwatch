@@ -1,6 +1,8 @@
 //! Colours of the split view design.
 
 use ratatui::style::{Color, Modifier};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 pub struct Theme {
@@ -72,7 +74,13 @@ pub fn fade(color: Color, percent: u32) -> Color {
             Color::from_u32(mix([r, g, b], [to_r, to_g, to_b]))
         }
         (Color::Indexed(from), Color::Indexed(to)) if from >= 16 && to >= 16 => {
-            Color::Indexed(nearest(mix(indexed(from), indexed(to))))
+            // Searching the palette for every character of every frame would keep a processor busy.
+            thread_local! {
+                static FADED: RefCell<HashMap<(u8, u8, u32), u8>> = RefCell::default();
+            }
+            let find = || nearest(mix(indexed(from), indexed(to)));
+            let faded = FADED.with_borrow_mut(|known| *known.entry((from, to, percent)).or_insert_with(find));
+            Color::Indexed(faded)
         }
         _ => color,
     }

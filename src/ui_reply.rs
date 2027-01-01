@@ -25,7 +25,7 @@ pub fn draw(frame: &mut Frame, reply: &mut Reply, area: Rect) {
         if i > 0 && !close(reply.earlier[i - 1].role, m.role) {
             body.push(Line::default());
         }
-        body.extend(message(m, "", width).into_iter().map(|(line, _)| line));
+        body.extend(message(m, "", width).into_iter().map(|l| l.line));
     }
     if !body.is_empty() && !matches!(reply.kind, Kind::Open) {
         body.push(Line::default());

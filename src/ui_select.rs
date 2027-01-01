@@ -43,7 +43,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
             frame.render_widget(Span::styled("▌", Style::new().fg(t.working).bg(t.selected)), bar);
         }
         let Some(part) = message.filter(|_| marked).and_then(|m| app.chosen_part(m)) else { continue };
-        let mut cells = row.cells.iter().filter(|c| c.source.start < part.end && c.source.end > part.start);
+        let cells = app.cells(row);
+        let mut cells = cells.iter().filter(|c| c.source.start < part.end && c.source.end > part.start);
         if let Some(first) = cells.next() {
             let last = cells.next_back().unwrap_or(first);
             let room = area.width as usize;
