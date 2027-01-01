@@ -1,7 +1,7 @@
 //! The event loop: owns the terminal, and keeps the slow work on other threads.
 
 use crate::agents::{self, Agent};
-use crate::app::{Action, App, Pause};
+use crate::app::{Action, App};
 use crate::ask::{self, Running, Step};
 use crate::changes::{self, Changes, Target};
 use crate::index::Index;
@@ -41,6 +41,9 @@ enum Update {
     ArchiveFailed(anyhow::Error),
     Stopped(Result<()>),
     Replied(Answer, Result<()>),
+    /// An agent was started with this prompt, or not.
+    Started(String, Result<Option<String>>),
+    Logs(String, Result<String>),
     /// The desktop could not show an alert.
     AlertFailed,
     /// News about a question, with its number.
@@ -208,6 +211,10 @@ impl Loop {
                         self.app.notice = Some("Stopped. Its conversation is kept.".into())
                     }
                     Update::Replied(answer, result) => self.app.replied(answer, result),
+                    Update::Started(prompt, result) => self.app.launched(prompt, result),
+                    Update::Logs(id, result) => {
+                        self.app.set_logs(&id, result.map_err(|e| format!("{e:#}")));
+                    }
                     Update::AlertFailed => Route::Bell.write(&mut io::stdout(), "")?,
                     Update::AskStep(n, step) if n == self.question => self.app.asking_step(&step),
                     Update::Answered(n, answer) if n == self.question => {
@@ -267,11 +274,27 @@ impl Loop {
                             let _ = send.send(list_agents(&claude));
                         });
                     }
-                    Action::Reply(answer) => {
+                    Action::Start(mut command, prompt) => {
+                        self.app.notice = Some("Starting…".into());
+                        let (send, claude) = (self.send.clone(), self.app.claude.clone());
+                        thread::spawn(move || {
+                            let result = agents::start(&mut command);
+                            let _ = send.send(Update::Started(prompt, result));
+                            let _ = send.send(list_agents(&claude));
+                        });
+                    }
+                    Action::Logs(id) => {
+                        let (send, claude) = (self.send.clone(), self.app.claude.clone());
+                        thread::spawn(move || {
+                            let result = agents::logs(&claude, &id);
+                            let _ = send.send(Update::Logs(id, result));
+                        });
+                    }
+                    Action::Reply(answer, past) => {
                         self.app.notice = Some("Sending…".into());
                         let (send, claude) = (self.send.clone(), self.app.claude.clone());
                         thread::spawn(move || {
-                            let result = answer.send(&claude);
+                            let result = answer.send(&claude, past.as_ref());
                             let _ = send.send(Update::Replied(answer, result));
                             let _ = send.send(list_agents(&claude));
                         });
@@ -289,8 +312,8 @@ impl Loop {
                         self.question += 1;
                         self.running = None;
                     }
-                    Action::Run { command, pause } => {
-                        self.hand_over(terminal, command, pause)?;
+                    Action::Open(command) => {
+                        self.hand_over(terminal, command)?;
                         break;
                     }
                 }
@@ -388,12 +411,7 @@ impl Loop {
     }
 
     /// Lends the terminal to a command, and takes it back when the command ends.
-    fn hand_over(
-        &mut self,
-        terminal: &mut DefaultTerminal,
-        mut command: Command,
-        pause: Pause,
-    ) -> Result<()> {
+    fn hand_over(&mut self, terminal: &mut DefaultTerminal, mut command: Command) -> Result<()> {
         self.paused.store(true, Ordering::Relaxed);
         let _ = execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
         ratatui::restore();
@@ -402,7 +420,7 @@ impl Loop {
         if let Err(e) = &status {
             println!("Could not start {}: {e}", self.app.claude.display());
         }
-        if (failed || pause == Pause::Always) && !self.quit.load(Ordering::Relaxed) {
+        if failed && !self.quit.load(Ordering::Relaxed) {
             print!("\r\nPress enter to go back to dogwatch ");
             io::stdout().flush()?;
             io::stdin().read_line(&mut String::new())?;

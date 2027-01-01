@@ -5,15 +5,18 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::fs;
 use std::io::{Read, Write};
+use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// How long Claude Code may take. Listing usually takes less than a second.
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Starting can include starting Claude Code's background service.
+pub const START_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -149,6 +152,46 @@ pub fn stop(claude: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Runs a command that starts a background agent. Returns the id of the agent.
+pub fn start(command: &mut Command) -> Result<Option<String>> {
+    let out = run(command, START_TIMEOUT)?;
+    if !out.status.success() {
+        let why = first_line(&out.stderr);
+        // It asks about this in a terminal of its own only.
+        if why.contains("not trusted") {
+            bail!("Claude Code does not trust this folder yet. Run `claude` there once to allow it.");
+        }
+        bail!(why);
+    }
+    let said = String::from_utf8_lossy(&out.stdout);
+    let id = said.lines().find_map(|l| l.strip_prefix("backgrounded · "));
+    Ok(id.and_then(|l| l.split(' ').next()).map(Into::into))
+}
+
+/// What an agent printed lately, as it would look in a terminal.
+pub fn logs(claude: &Path, id: &str) -> Result<String> {
+    let out = run(Command::new(claude).args(["logs", id]), LIST_TIMEOUT)?;
+    if !out.status.success() {
+        bail!("{}", first_line(&out.stderr));
+    }
+    Ok(rendered(&out.stdout))
+}
+
+/// The output can move the cursor around, so that leaving out the codes would garble it.
+fn rendered(output: &[u8]) -> String {
+    const ROWS: NonZero<u16> = NonZero::new(2000).unwrap();
+    const COLUMNS: NonZero<u16> = NonZero::new(200).unwrap();
+    let mut screen = vt100::Parser::new(ROWS, COLUMNS, 0);
+    for line in output.split_inclusive(|b| *b == b'\n') {
+        screen.process(line);
+        if line.ends_with(b"\n") {
+            screen.process(b"\r");
+        }
+    }
+    let text = screen.screen().contents();
+    text.trim_matches('\n').trim_end().to_string()
+}
+
 /// Runs a command to its end, or stops it when it takes too long: a Claude Code that hangs
 /// must not freeze the interface.
 pub fn run(command: &mut Command, timeout: Duration) -> Result<Output> {
@@ -165,34 +208,51 @@ pub fn run_with(command: &mut Command, input: &str, timeout: Duration) -> Result
     }
     let stdout = read(child.stdout.take());
     let stderr = read(child.stderr.take());
-    let left = || deadline.saturating_duration_since(Instant::now());
-    if let (Ok(stdout), Ok(stderr)) = (stdout.recv_timeout(left()), stderr.recv_timeout(left())) {
-        // Both ends are closed, so it is ending, unless it closed them itself.
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return Ok(Output { status, stdout, stderr });
-            }
-            if left().is_zero() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
         }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    bail!("it did not answer within {} seconds", timeout.as_secs())
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("it did not answer within {} seconds", timeout.as_secs());
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    Ok(Output { status, stdout: stdout.finish(), stderr: stderr.finish() })
 }
 
-fn read(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
-    let (send, receive) = mpsc::channel();
+/// Output that is collected while the command runs.
+struct Pipe {
+    text: Arc<Mutex<Vec<u8>>>,
+    ended: mpsc::Receiver<()>,
+}
+
+impl Pipe {
+    /// The output of a command that ended. A service that it left running can hold the pipe
+    /// open for hours, so this does not wait for the end of the pipe for long.
+    fn finish(self) -> Vec<u8> {
+        let _ = self.ended.recv_timeout(Duration::from_millis(500));
+        self.text.lock().map(|mut text| std::mem::take(&mut *text)).unwrap_or_default()
+    }
+}
+
+fn read(pipe: Option<impl Read + Send + 'static>) -> Pipe {
+    let (send, ended) = mpsc::channel();
+    let text = Arc::new(Mutex::new(Vec::new()));
+    let all = text.clone();
     thread::spawn(move || {
-        let mut out = Vec::new();
+        let mut part = [0; 8192];
         if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut out);
+            while let Ok(n @ 1..) = pipe.read(&mut part) {
+                if let Ok(mut all) = all.lock() {
+                    all.extend_from_slice(&part[..n]);
+                }
+            }
         }
-        let _ = send.send(out);
+        let _ = send.send(());
     });
-    receive
+    Pipe { text, ended }
 }
 
 pub fn first_line(bytes: &[u8]) -> String {
@@ -242,6 +302,24 @@ mod tests {
         assert!(e.to_string().contains("did not answer") && began.elapsed() < Duration::from_secs(20));
         let out = run(Command::new("sh").args(["-c", "echo hi; exit 3"]), LIST_TIMEOUT).unwrap();
         assert_eq!((out.status.code(), out.stdout.as_slice()), (Some(3), b"hi\n".as_slice()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn does_not_wait_for_a_service_that_was_left_running() {
+        let began = Instant::now();
+        let script = "sleep 30 & echo 'backgrounded · 7c5dcf5d · fix-it'";
+        let id = start(Command::new("sh").args(["-c", script])).unwrap();
+        assert_eq!(id.as_deref(), Some("7c5dcf5d"));
+        assert!(began.elapsed() < Duration::from_secs(15));
+        let e = start(Command::new("sh").args(["-c", "echo 'Workspace not trusted' >&2; exit 1"]));
+        assert!(e.unwrap_err().to_string().contains("Run `claude` there once"));
+    }
+
+    #[test]
+    fn logs_look_as_in_a_terminal() {
+        assert_eq!(rendered(b"one\ntwo\n"), "one\ntwo");
+        assert_eq!(rendered(b"\x1b[1mrun\x1b[2Ctests\x1b[0m\r\nold\r\x1b[2Knew\r\n\n"), "run  tests\nnew");
     }
 
     #[test]

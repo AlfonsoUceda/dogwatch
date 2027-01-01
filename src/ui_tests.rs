@@ -173,10 +173,10 @@ fn live_screen_matches_the_design() {
     Fix currency totals   Dec 22 │ tool   Bash  git push origin fix/refund
                                  │
                                  │  ! Waiting for permission
-                                 │  Press enter to open it and answer.
-                                 │  Then ctrl+z brings you back here.
+                                 │  Only Claude Code can show what it asks.
+                                 │  Press c to open it, and ctrl+z to return.
 ─────────────────────────────────┴──────────────────────────────────────────────
- enter open   d diff   x stop   n new   / search   a ask   u usage   ? help
+ enter read   d diff   x stop   n new   / search   a ask   u usage   ? help
 "#
     .trim_start_matches('\n');
     let text = s.text();
@@ -319,7 +319,7 @@ fn new_agent_prompt_is_passed_as_text() {
     s.app.paste("two\nlines").unwrap();
     s.press(KeyCode::Tab);
     assert!(s.text().contains("in ~/code/checkout-api"));
-    let Action::Run { command, .. } = s.press(KeyCode::Enter) else { panic!("did not start") };
+    let Action::Start(command, _) = s.press(KeyCode::Enter) else { panic!("did not start") };
     let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
     let [first, "--settings", settings, "--", prompt] = args[..] else { panic!("{args:?}") };
     assert_eq!((first, prompt), ("--bg", "--help two lines"));
@@ -358,7 +358,7 @@ fn starts_an_agent_from_a_saved_prompt() {
     s.press(KeyCode::Down);
     s.write(" in billing");
     assert!(!s.text().contains("▌ Fix"), "{}", s.text());
-    let Action::Run { command, .. } = s.press(KeyCode::Enter) else { panic!("did not start") };
+    let Action::Start(command, _) = s.press(KeyCode::Enter) else { panic!("did not start") };
     assert_eq!(command.get_args().last().unwrap(), "Fix the failing tests in billing");
 
     // What is forgotten stays in the field, so it can be saved again.
@@ -423,14 +423,14 @@ fn starts_an_agent_with_a_skill() {
         s.text()
     );
     s.write("42");
-    let Action::Run { command, .. } = s.press(KeyCode::Enter) else { panic!("did not start") };
+    let Action::Start(command, _) = s.press(KeyCode::Enter) else { panic!("did not start") };
     assert_eq!(command.get_args().last().unwrap(), "/fix-issue 42");
 
     // A name typed in full starts at once, and so does something that is no skill.
     for prompt in ["/deploy", "/etc/hosts is wrong"] {
         s.press(KeyCode::Char('n'));
         s.write(prompt);
-        let Action::Run { command, .. } = s.press(KeyCode::Enter) else { panic!("did not start") };
+        let Action::Start(command, _) = s.press(KeyCode::Enter) else { panic!("did not start") };
         assert_eq!(command.get_args().last().unwrap(), prompt);
     }
 
@@ -780,7 +780,7 @@ fn shows_the_pull_request_of_an_agent() {
     s.app.set_agents(Ok(agents)).unwrap();
     s.press(KeyCode::Home);
     let text = s.text();
-    let keys = " enter open   r answer   d diff   o browser   x stop   / search   ? help";
+    let keys = " enter read   r answer   d diff   o browser   x stop   / search   ? help";
     assert_eq!(text.lines().last().unwrap(), keys, "\n{text}");
     // Search results stay about the search.
     s.press(KeyCode::Char('/'));
@@ -791,7 +791,7 @@ fn shows_the_pull_request_of_an_agent() {
 fn answers_a_permission_from_the_list() {
     let mut s = Screen::new(80, 24, true, true);
     s.press(KeyCode::Char('r'));
-    assert!(s.text().contains("This one can only be answered inside the agent."));
+    assert!(s.text().contains("Only Claude Code can show what it asks."));
 
     let ask = |command: String| {
         let request = serde_json::json!({"session_id": "refund", "tool_name": "Bash",
@@ -803,7 +803,7 @@ fn answers_a_permission_from_the_list() {
     s.app.set_agents(Ok(agents.clone())).unwrap();
     s.press(KeyCode::Home);
     let text = s.text();
-    assert!(text.contains("Press r to answer it here,") && text.contains("r answer"), "{text}");
+    assert!(text.contains("Press r to answer it here.") && text.contains("r answer"), "{text}");
     assert!(text.contains("? help"), "{text}");
     s.press(KeyCode::Char('r'));
     let expected = r#"
@@ -823,7 +823,7 @@ fn answers_a_permission_from_the_list() {
     let pane: Vec<&str> = text.lines().skip(2).take(10).map(|l| l.split('│').nth(1).unwrap()).collect();
     let pane: String = pane.iter().map(|l| format!("{}\n", l.trim_end())).collect();
     assert_eq!(pane, expected, "\n{text}");
-    assert!(matches!(s.press(KeyCode::Char('y')), Action::Reply(_)));
+    assert!(matches!(s.press(KeyCode::Char('y')), Action::Reply(..)));
 
     // A long command has to be scrolled through before it can be allowed.
     agents[0].request = ask((1..40).map(|i| format!("echo {i}\n")).collect());
@@ -836,7 +836,7 @@ fn answers_a_permission_from_the_list() {
         s.press(KeyCode::PageDown);
     }
     assert!(s.text().contains("echo 39"));
-    assert!(matches!(s.press(KeyCode::Char('y')), Action::Reply(_)));
+    assert!(matches!(s.press(KeyCode::Char('y')), Action::Reply(..)));
 }
 
 #[test]
@@ -849,8 +849,8 @@ fn an_answer_that_was_not_delivered_can_be_sent_again() {
     // The question stays in view while you type.
     assert!(s.text().contains("Tests pass. Pushing the branch."));
     s.write("Keep q and y");
-    let Action::Reply(answer) = s.press(KeyCode::Enter) else { panic!("did not answer") };
-    let result = answer.send(&s.app.claude);
+    let Action::Reply(answer, None) = s.press(KeyCode::Enter) else { panic!("did not answer") };
+    let result = answer.send(&s.app.claude, None);
     s.app.replied(answer, result);
     assert!(s.text().contains("Not sent: "));
     s.press(KeyCode::Char('r'));
@@ -858,5 +858,131 @@ fn an_answer_that_was_not_delivered_can_be_sent_again() {
     s.press(KeyCode::Esc);
     s.press(KeyCode::Char('?'));
     let text = s.text();
-    assert!(text.contains("- stopped") && text.contains("answer an agent that needs you"), "{text}");
+    assert!(text.contains("- stopped") && text.contains("answer, or write to continue it"), "{text}");
+}
+
+#[test]
+fn enter_reads_on_the_right_and_only_c_opens_claude_code() {
+    let mut s = Screen::new(80, 24, true, true);
+    let stays = |s: &mut Screen| {
+        assert!(matches!(s.press(KeyCode::Enter), Action::None));
+        let text = s.text();
+        assert!(s.app.reading && s.app.notice.is_none() && text.contains("c Claude Code"), "{text}");
+        text
+    };
+    // An agent, and a past session.
+    assert!(stays(&mut s).contains("Refunds are a cent off"));
+    s.press(KeyCode::Esc);
+    assert!(!s.app.reading);
+    s.press(KeyCode::Char('G'));
+    assert!(stays(&mut s).contains("r continue"));
+    s.press(KeyCode::Esc);
+
+    // A search result. Letters are keys while reading, and text again after that.
+    s.press(KeyCode::Char('/'));
+    s.write("round");
+    s.press(KeyCode::Down);
+    assert!(stays(&mut s).contains("match 1 of 3"));
+    s.press_with(KeyCode::Char('n'), KeyModifiers::CONTROL);
+    s.press(KeyCode::Char('j'));
+    s.app.paste("x").unwrap();
+    assert!(s.text().contains("match 2 of 3") && s.app.query() == "round");
+    s.press(KeyCode::Esc);
+    assert_eq!((s.app.query(), s.app.selected), ("round", 1));
+    s.press(KeyCode::Esc);
+
+    // A source of an answer. The answer is still there afterwards.
+    s.press(KeyCode::Char('a'));
+    s.write("Why?");
+    s.press(KeyCode::Enter);
+    s.app.finish_asking(Ok("Because [session:refund], [session:currency].".into())).unwrap();
+    s.press(KeyCode::Down);
+    let text = stays(&mut s);
+    assert!(text.contains("I moved Rounding") && !text.contains("Because"), "{text}");
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("Because [1], [2]."));
+    s.press(KeyCode::Esc);
+
+    // A session in the usage.
+    s.press(KeyCode::Char('u'));
+    s.press(KeyCode::Down);
+    assert!(stays(&mut s).contains("Tests pass. Pushing"));
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("tokens per day"));
+    s.press(KeyCode::Esc);
+
+    // There is no Claude Code here, and only this key looks for it.
+    s.press(KeyCode::Char('c'));
+    assert!(s.text().contains("Can't open it"));
+}
+
+#[test]
+fn a_new_agent_is_selected_and_a_failed_one_keeps_its_prompt() {
+    let mut s = Screen::new(80, 24, true, true);
+    let start = |s: &mut Screen| {
+        s.press(KeyCode::Char('n'));
+        s.write("Do it");
+        let Action::Start(_, prompt) = s.press(KeyCode::Enter) else { panic!("did not start") };
+        prompt
+    };
+    let prompt = start(&mut s);
+    s.app.launched(prompt, Err(anyhow::anyhow!("no room.")));
+    assert!(s.text().contains("Not started: no room. Press n to try again."));
+    s.press(KeyCode::Char('n'));
+    assert!(s.text().contains("Do it█"));
+    s.press(KeyCode::Esc);
+
+    let listed = |s: &Screen, id: &str| {
+        let mut agents = s.app.agents.clone();
+        agents.push(Agent { id: Some(id.into()), state: Some("working".into()), ..Default::default() });
+        agents
+    };
+    let prompt = start(&mut s);
+    s.app.launched(prompt, Ok(Some("new1".into())));
+    let agents = listed(&s, "new1");
+    s.app.set_agents(Ok(agents)).unwrap();
+    assert_eq!(s.app.current().unwrap().key, "new1");
+
+    // Whoever moved on in the meantime stays where they are.
+    let prompt = start(&mut s);
+    s.press(KeyCode::Home);
+    s.app.launched(prompt, Ok(Some("new2".into())));
+    let agents = listed(&s, "new2");
+    s.app.set_agents(Ok(agents)).unwrap();
+    assert_eq!(s.app.current().unwrap().key, "refund");
+}
+
+#[test]
+fn shows_logs_in_the_right_pane() {
+    let mut s = Screen::new(80, 24, true, true);
+    assert!(matches!(s.press(KeyCode::Char('l')), Action::Logs(id) if id == "a1"));
+    assert!(s.text().contains("Reading the logs"));
+    s.app.set_logs("a2", Ok("of another agent".into()));
+    assert!(!s.text().contains("of another"));
+    s.app.set_logs("a1", Ok((1..=50).map(|n| format!("line {n}\n")).collect()));
+    assert!(s.text().contains("line 50"));
+    s.press(KeyCode::Char('g'));
+    assert!(s.text().contains("line 1\n") && !s.text().contains("line 50"));
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("Waiting for permission"));
+}
+
+#[test]
+fn writes_to_finished_agents_and_past_sessions() {
+    let mut s = Screen::new(80, 24, true, true);
+    let agents: Vec<Agent> = s.app.agents.clone();
+    let done = Agent { state: Some("done".into()), waiting_for: None, ..agents[0].clone() };
+    s.app.set_agents(Ok(vec![done])).unwrap();
+    assert!(s.text().contains("r write"));
+    s.press(KeyCode::Char('r'));
+    assert!(s.text().contains("Write to fix-refund-rounding"));
+    s.write("And the docs");
+    assert!(matches!(s.press(KeyCode::Enter), Action::Reply(_, None)));
+
+    s.press(KeyCode::Down);
+    s.press(KeyCode::Char('r'));
+    assert!(s.text().contains("Continue Add webhook retries"));
+    s.write("Go on");
+    let Action::Reply(_, Some(past)) = s.press(KeyCode::Enter) else { panic!("did not continue") };
+    assert_eq!(past.id, "webhook");
 }

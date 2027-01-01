@@ -81,7 +81,7 @@ pub fn draw(frame: &mut Frame, reply: &mut Reply, area: Rect) {
         bottom.extend(typed.iter().skip(typed.len().saturating_sub(rows)).map(|l| filled(l, width, field)));
     }
 
-    let title = fit(vec![Span::styled(format!("Answer {}", reply.name), bold(plain()))], width);
+    let title = fit(vec![Span::styled(reply.title.clone(), bold(plain()))], width);
     frame.render_widget(Line::from(title), Rect { height: 1, ..area });
     let below = (bottom.len() as u16).min(area.height.saturating_sub(3));
     let room = Rect { y: area.y + 2, height: area.height.saturating_sub(below + 3), ..area };
