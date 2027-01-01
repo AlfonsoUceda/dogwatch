@@ -118,6 +118,31 @@ impl Archive {
         replace(transcript, |to| io::copy(&mut copy, to).map(|_| ()))
     }
 
+    /// How many of its sessions Claude Code no longer has.
+    pub fn only_copies(&self) -> Result<usize> {
+        Ok(self.list()?.iter().filter(|transcript| !transcript.exists()).count())
+    }
+
+    /// Deletes every copy. Takes away the folders too, unless they hold something else.
+    pub fn delete_copies(&self) -> Result<()> {
+        // A dogwatch that was stopped while it saved can have left part of a copy.
+        for extension in ["gz", "tmp"] {
+            for copy in crate::index::files(&self.root, extension)? {
+                match fs::remove_file(&copy) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                        return Err(e).with_context(|| format!("could not delete {}", copy.display()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for folder in fs::read_dir(&self.root).into_iter().flatten().flatten() {
+            let _ = fs::remove_dir(folder.path());
+        }
+        let _ = fs::remove_dir(&self.root);
+        Ok(())
+    }
+
     /// How many sessions it holds, and their size in bytes.
     pub fn size(&self) -> Result<(usize, u64)> {
         let copies = crate::index::files(&self.root, "gz")?;

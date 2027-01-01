@@ -88,7 +88,7 @@ pub fn bold(style: Style) -> Style {
 
 /// A dot that runs around in a circle. Goes by the clock, so keys do not make it faster.
 fn spinner(app: &App) -> &'static str {
-    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    use crate::progress::FRAMES;
     FRAMES[app.now.timestamp_millis().div_euclid(SPIN).rem_euclid(FRAMES.len() as i64) as usize]
 }
 

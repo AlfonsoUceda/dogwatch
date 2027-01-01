@@ -10,6 +10,7 @@ mod markdown;
 mod modes;
 mod notify;
 mod open;
+mod progress;
 mod projects;
 mod prompts;
 mod pulls;
@@ -28,8 +29,9 @@ use anyhow::{Context, Result};
 use archive::Archive;
 use clap::{Parser, Subcommand, ValueEnum};
 use index::Index;
-use std::io::{self, Write};
-use std::path::PathBuf;
+use progress::Progress;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 /// Watch over your Claude Code agents, live and past
@@ -68,6 +70,8 @@ enum Cmd {
     /// Print a past session, starting near the first match when words are given
     Show { session: String, query: Vec<String> },
     /// Keep sessions after Claude Code deletes them; without on or off, say what is kept
+    ///
+    /// Turning it off keeps what was saved, unless you say that it can be deleted.
     Archive { switch: Option<Switch> },
     /// Attach to an agent, or resume a past session
     Open { id: String },
@@ -117,7 +121,7 @@ fn run(cli: Cli) -> Result<()> {
     let mut out = io::stdout().lock();
     match command {
         Cmd::Agents => {
-            let agents = agents::list(&cli.claude)?;
+            let agents = list_agents(&cli.claude)?;
             if agents.is_empty() {
                 writeln!(out, "No agents. Start one with: claude --bg \"your prompt\"")?;
             }
@@ -152,7 +156,10 @@ fn run(cli: Cli) -> Result<()> {
             let index = history()?;
             let (_running, output) = ask::start(&cli.claude, &index.folder, &question.join(" "), &[])?;
             // On the error stream, so that a pipe gets the answer only.
-            let raw = output.answer(|step| eprintln!("{}…", one_line(&step.describe(&index), 100)))?;
+            let progress = Progress::start("Looking for an answer");
+            let raw =
+                output.answer(|step| progress.say(&format!("{}…", one_line(&step.describe(&index), 100))))?;
+            drop(progress);
             let answer = ask::number_sources(&raw, |id| matches!(index.by_id(id), Ok(Some(_))));
             writeln!(out, "{}", answer.text)?;
             for (i, id) in answer.sources.iter().enumerate() {
@@ -191,7 +198,8 @@ fn run(cli: Cli) -> Result<()> {
             match switch {
                 Some(Switch::On) => {
                     archive.turn_on()?;
-                    open_index()?.save_transcripts()?;
+                    let progress = Progress::start("Saving your sessions");
+                    open_index()?.save_transcripts_with(|done, total| progress.count(done, total))?;
                 }
                 Some(Switch::Off) => archive.turn_off()?,
                 None => {}
@@ -204,9 +212,28 @@ fn run(cli: Cli) -> Result<()> {
             if archive.root.exists() {
                 writeln!(out, "{}", archive.root.display())?;
             }
+            // A script has nobody to ask, so there they stay.
+            let asks = io::stdin().is_terminal() && io::stdout().is_terminal();
+            if matches!(switch, Some(Switch::Off)) && sessions > 0 && asks {
+                let lost = match archive.only_copies()? {
+                    0 => "The originals of all of them are still there.".into(),
+                    1 => "1 of them is the only copy left, and would be lost for good.".into(),
+                    n => format!("{n} of them are the only copies left, and would be lost for good."),
+                };
+                write!(out, "\nDelete the saved session{plural}? {lost} [y/N] ")?;
+                out.flush()?;
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer)?;
+                if matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+                    archive.delete_copies()?;
+                    writeln!(out, "Deleted {sessions} saved session{plural}.")?;
+                } else {
+                    writeln!(out, "Nothing was deleted.")?;
+                }
+            }
         }
         Cmd::Open { id } => {
-            let agents = agents::list(&cli.claude)?;
+            let agents = list_agents(&cli.claude)?;
             let is = |a: &&Agent| a.id.as_deref() == Some(&id);
             let cmd = match agents.iter().find(is) {
                 Some(agent) => open::attach(&cli.claude, agent)?,
@@ -222,22 +249,35 @@ fn run(cli: Cli) -> Result<()> {
             hand_over(cmd)?;
         }
         Cmd::Stop { id } => {
+            let progress = Progress::start(format!("Stopping {id}"));
             agents::stop(&cli.claude, &id)?;
+            drop(progress);
             writeln!(out, "Stopped {id}")?;
         }
     }
     Ok(())
 }
 
+fn list_agents(claude: &Path) -> Result<Vec<Agent>> {
+    let _progress = Progress::start("Looking for agents");
+    agents::list(claude)
+}
+
 fn history() -> Result<Index> {
     let mut index = open_index()?;
+    let progress = Progress::start("Reading your history");
+    let read = index.refresh_with(|done, total| progress.count(done, total));
+    drop(progress);
     // A full disk should not get in the way of reading the history.
-    match index.refresh() {
+    match read {
         Err(e) if index::is_damaged(&e) => return Err(e),
         Err(e) => eprintln!("dogwatch: could not bring the history up to date: {e:#}"),
         Ok(_) => {}
     }
-    if let Err(e) = index.save_transcripts() {
+    let progress = Progress::start("Saving to the archive");
+    let saved = index.save_transcripts_with(|done, total| progress.count(done, total));
+    drop(progress);
+    if let Err(e) = saved {
         eprintln!("dogwatch: could not save to the archive: {e:#}");
     }
     Ok(index)

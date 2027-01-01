@@ -10,13 +10,20 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::num::NonZero;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::thread;
 use std::time::Duration;
 
 const SCHEMA_VERSION: i64 = 3;
 /// Most messages loaded into the preview at once.
 pub const PREVIEW_LIMIT: i64 = 1500;
+
+/// Most transcripts compressed at once. The disk would not keep up with more.
+const MOST_SAVERS: usize = 8;
 
 pub struct Index {
     db: Connection,
@@ -127,21 +134,29 @@ impl Index {
     /// Brings the index up to date, reading only what was appended since last time.
     /// Returns whether anything changed.
     pub fn refresh(&mut self) -> Result<bool> {
+        self.refresh_with(|_, _| {})
+    }
+
+    /// Like `refresh`, and reports how many sessions it has read, and of how many.
+    pub fn refresh_with(&mut self, on_read: impl Fn(usize, usize)) -> Result<bool> {
         // Subagent transcripts sit deeper, and only their tokens are read.
         let files = files(&self.projects, "jsonl")?;
         let archived = self.archive.as_ref().map_or(Ok(Vec::new()), Archive::list)?;
         let mut present: HashSet<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let archived: Vec<PathBuf> =
+            archived.into_iter().filter(|p| present.insert(p.to_string_lossy().into_owned())).collect();
+        let total = files.len() + archived.len();
         let mut changed = false;
-        for path in &files {
+        for (done, path) in files.iter().enumerate() {
+            on_read(done, total);
             changed |= readable(self.update(path))?;
             for agent in subagents(path) {
                 changed |= readable(self.update_subagent(path, &agent))?;
             }
         }
-        for path in &archived {
-            if present.insert(path.to_string_lossy().into_owned()) {
-                changed |= readable(self.update_archived(path))?;
-            }
+        for (done, path) in archived.iter().enumerate() {
+            on_read(files.len() + done, total);
+            changed |= readable(self.update_archived(path))?;
         }
         let known: Vec<(i64, String)> = {
             let mut q = self.db.prepare("SELECT row, path FROM sessions")?;
@@ -164,16 +179,44 @@ impl Index {
     /// Saves transcripts to the archive, if it is on. One that cannot be saved does not
     /// stop the others, and the first problem is returned.
     pub fn save_transcripts(&self) -> Result<()> {
+        // One at a time, because this runs in the background of the interface.
+        self.save_on(1, |_, _| {})
+    }
+
+    /// Like `save_transcripts`, for somebody who waits for it: saves several at once, and
+    /// reports how many are done, and of how many.
+    pub fn save_transcripts_with(&self, on_saved: impl Fn(usize, usize) + Sync) -> Result<()> {
+        let processors = thread::available_parallelism().map_or(1, NonZero::get);
+        self.save_on(processors.min(MOST_SAVERS), on_saved)
+    }
+
+    fn save_on(&self, threads: usize, on_saved: impl Fn(usize, usize) + Sync) -> Result<()> {
         let Some(archive) = self.archive.as_ref().filter(|a| a.is_on()) else { return Ok(()) };
-        let mut result = Ok(());
-        for path in files(&self.projects, "jsonl")? {
-            let saved = archive.save(&path);
-            // Claude Code may delete one while they are being saved.
-            if saved.is_err() && result.is_ok() && path.exists() {
-                result = saved;
+        let files = files(&self.projects, "jsonl")?;
+        let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let problem = Mutex::new(None);
+        let save = || {
+            while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                // Somebody can turn it off in the meantime, and delete what it holds.
+                if !archive.is_on() {
+                    break;
+                }
+                // Claude Code may delete one while they are being saved.
+                if let Err(e) = archive.save(path)
+                    && path.exists()
+                {
+                    problem.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(e);
+                }
+                on_saved(done.fetch_add(1, Ordering::Relaxed) + 1, files.len());
             }
-        }
-        result
+        };
+        thread::scope(|scope| {
+            for _ in 1..threads.min(files.len()) {
+                scope.spawn(save);
+            }
+            save();
+        });
+        problem.into_inner().unwrap_or_else(PoisonError::into_inner).map_or(Ok(()), Err)
     }
 
     /// `None` without an archive, or when its folder cannot be read.
@@ -865,6 +908,38 @@ mod tests {
     fn quiet(path: &Path, days: u64) {
         let at = std::time::SystemTime::now() - Duration::from_secs(days * 86400);
         fs::OpenOptions::new().append(true).open(path).unwrap().set_modified(at).unwrap();
+    }
+
+    #[test]
+    fn saves_every_transcript_when_it_saves_several_at_once() {
+        let (tmp, index, dir) = setup();
+        let archive = Archive::new(tmp.path().join("archive"), &tmp.path().join("projects"));
+        let index = index.with_archive(archive.clone());
+        let files: Vec<PathBuf> = (0..30).map(|i| dir.join(format!("s{i}.jsonl"))).collect();
+        for (i, file) in files.iter().enumerate() {
+            append(file, &line("user", &format!("words {i}"), 1));
+            quiet(file, 3);
+        }
+        // One that cannot be saved does not stop the others.
+        archive.turn_on().unwrap();
+        let folder = archive.root.join(dir.file_name().unwrap());
+        fs::create_dir_all(folder.join("s7.jsonl.gz/in the way")).unwrap();
+        // Newer than what is in the way, so that it counts as not saved yet.
+        fs::File::open(&files[7])
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
+            .unwrap();
+        let counts = Mutex::new(Vec::new());
+        let result = index.save_on(4, |done, total| counts.lock().unwrap().push((done, total)));
+        assert!(result.unwrap_err().to_string().contains("s7"));
+        let mut counts = counts.into_inner().unwrap();
+        counts.sort();
+        assert_eq!(counts, (1..=30).map(|i| (i, 30)).collect::<Vec<_>>());
+        for (i, file) in files.iter().enumerate().filter(|(i, _)| *i != 7) {
+            let mut copy = Vec::new();
+            archive.read(file).unwrap().read_to_end(&mut copy).unwrap();
+            assert_eq!(copy, fs::read(file).unwrap(), "{i}");
+        }
     }
 
     #[test]
