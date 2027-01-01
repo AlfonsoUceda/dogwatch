@@ -5,11 +5,15 @@ use crate::agents::Agent;
 use crate::app::Action;
 use crate::changes::{Changes, DiffLine, FileChange, Kind};
 use crate::index::Index;
+use crate::pins::Pin;
 use chrono::{DateTime, Duration, Local, TimeZone};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::fs;
+
+#[path = "pins_tests.rs"]
+mod pins;
 
 struct Screen {
     _dir: tempfile::TempDir,
@@ -76,6 +80,7 @@ impl Screen {
         let mut app = App::new("/no/such/claude".into(), index, "/home/me".into(), "/home/me".into());
         app.now = now();
         app.prompts = Some(dir.path().join("data/prompts.txt"));
+        app.pins_file = Some(dir.path().join("data/pins.jsonl"));
         app.indexing = false;
         let listed = if agents { sample_agents() } else { "[]".into() };
         app.set_agents(crate::agents::parse(listed.as_bytes())).unwrap();
@@ -789,6 +794,26 @@ fn draws_at_every_size() {
             s.text();
         }
         s.press(KeyCode::Char('h'));
+        let (cwd, text) = ("/home/me/code/checkout-api".to_string(), "a long message ".repeat(20));
+        let pin = |title: &str, at| Pin {
+            title: title.into(),
+            text: text.clone(),
+            cwd: cwd.clone(),
+            at,
+            session: "gone".into(),
+            repeat: at as usize,
+        };
+        crate::pins::add(s.app.pins_file.as_ref().unwrap(), &pin("one", 0)).unwrap();
+        crate::pins::add(s.app.pins_file.as_ref().unwrap(), &pin("two", 1)).unwrap();
+        for key in ["m", "j", "x", "n", "?", "q", "m", "m"] {
+            s.write(key);
+            s.text();
+        }
+        s.press(KeyCode::Tab);
+        s.text();
+        s.press(KeyCode::Esc);
+        s.press(KeyCode::Esc);
+        assert!(!s.app.pinned);
         s.press(KeyCode::Char('p'));
         s.text();
         s.press(KeyCode::Tab);

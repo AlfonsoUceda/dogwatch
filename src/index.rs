@@ -488,6 +488,15 @@ impl Index {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Ids of Claude's messages in one session that have exactly this text, oldest first.
+    pub fn same_text(&self, session: i64, text: &str) -> Result<Vec<i64>> {
+        let mut q = self.db.prepare_cached(
+            "SELECT id FROM messages WHERE session = ? AND role = 'assistant' AND text = ? ORDER BY id",
+        )?;
+        let rows = q.query_map(params![session, text], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Part of a conversation: the end of it, or the part around one message.
     pub fn messages(&self, session: i64, around: Option<i64>) -> Result<Vec<Message>> {
         let (upto, before) = match around {

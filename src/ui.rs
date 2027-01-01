@@ -28,6 +28,8 @@ const NARROW: u16 = 64;
 const DIFF_ALONE: u16 = 140;
 /// Width of the speaker column in the conversation.
 const SPEAKER: usize = 7;
+/// Most lines of a pinned message in the list.
+const PIN_LINES: usize = 3;
 
 /// Layout kept between frames.
 #[derive(Default)]
@@ -76,7 +78,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, view: &mut View) {
         let help = matches!(app.dialog, Dialog::Help);
         if app.usage.is_some() && !help && !app.reading {
             usage_ui::narrow(frame, app, conversation);
-        } else if app.reading || app.asking || !matches!(app.dialog, Dialog::None | Dialog::Stop { .. }) {
+        } else if app.reading
+            || app.asking
+            || !matches!(app.dialog, Dialog::None | Dialog::Stop { .. } | Dialog::Unpin(_))
+        {
             right(frame, app, view, conversation);
         } else {
             list(frame, app, view, body);
@@ -84,7 +89,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, view: &mut View) {
     } else {
         let left = match w {
             // Past sessions are told apart by their titles, so those get more room.
-            100.. if app.history && app.usage.is_none() => (w * 2 / 5).clamp(40, 64),
+            100.. if (app.history || app.pinned) && app.usage.is_none() => (w * 2 / 5).clamp(40, 64),
             100.. => 40,
             _ => 33,
         };
@@ -168,6 +173,10 @@ fn header(frame: &mut Frame, app: &App, area: Rect) {
             Some(p) => format!("history · {}", folder(p)),
             None => "history · all projects".into(),
         },
+        None if app.pinned => match app.pins.len() {
+            1 => "1 pinned message".into(),
+            n => format!("{n} pinned messages"),
+        },
         None if app.indexing => "reading history…".into(),
         None if app.history => format!("history · {}", sessions(app.past)),
         None if app.past == 1 => "1 past session".into(),
@@ -185,6 +194,12 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
     if let Dialog::Stop { name, .. } = &app.dialog {
         let question = vec![Span::styled(format!("Stop {name}?"), attention)];
         let keys = hints(&[("y", "stop"), ("any key", "keep it running")]);
+        frame.render_widget(ends(question, keys, area.width as usize), area);
+        return;
+    }
+    if let Dialog::Unpin(_) = &app.dialog {
+        let question = vec![Span::styled("Unpin this message?", attention)];
+        let keys = hints(&[("y", "unpin"), ("any key", "keep it")]);
         frame.render_widget(ends(question, keys, area.width as usize), area);
         return;
     }
@@ -218,6 +233,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         (Dialog::Logs { .. }, _) => hints(&[("↑↓", "scroll"), ("g/G", "start, end"), ("esc", "back")]),
         _ if app.reading && !app.showing_changes() => {
             let mut keys = vec![("↑↓", "scroll")];
+            keys.extend(app.pin_hint().map(|what| ("m", what)));
             keys.extend(app.can_reply().map(|what| ("r", what)));
             keys.push(("c", "Claude Code"));
             if !app.query().is_empty() {
@@ -248,6 +264,15 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         _ if app.reading && app.showing_changes() => {
             hints(&[("↑↓", "scroll"), ("←→", "file"), ("tab", "list"), ("d", "conversation")])
         }
+        _ if app.pinned => {
+            let mut keys = vec![("enter", "read"), ("x", "unpin"), ("?", "help"), ("esc", "back")];
+            if app.items.is_empty() {
+                keys.drain(..2);
+            } else if let Some(what) = app.can_reply() {
+                keys.insert(1, ("r", what));
+            }
+            hints(&keys)
+        }
         _ if app.history => hints(&[
             ("enter", "read"),
             ("r", "continue"),
@@ -275,9 +300,15 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             if app.can_reply().is_none() {
                 keys.remove(1);
             }
-            keys.extend([("l", "logs"), ("c", "Claude Code"), ("tab", "pane"), ("?", "help")]);
+            keys.extend([
+                ("m", "pinned"),
+                ("l", "logs"),
+                ("c", "Claude Code"),
+                ("tab", "pane"),
+                ("?", "help"),
+            ]);
             // At 80 columns not every key fits. The help lists these too.
-            for spare in ["tab", "c", "l", "u", "a", "n", "h"] {
+            for spare in ["tab", "c", "l", "m", "u", "a", "n", "h"] {
                 if hints(&keys).iter().map(Span::width).sum::<usize>() > area.width as usize {
                     keys.retain(|(key, _)| *key != spare);
                 }
@@ -379,9 +410,9 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     let mut section = None;
     for (i, item) in app.items.iter().enumerate() {
         let start = rows.len();
-        let day = item.session.as_ref().filter(|_| app.history).map(|s| app.day(s.updated_at));
+        let day = item.session.as_ref().filter(|_| app.history && !app.pinned).map(|s| app.day(s.updated_at));
         let here = Some((item.project.is_none().then_some(item.group), item.project.as_ref(), day.clone()));
-        if app.search.is_none() && !app.asking && section != here {
+        if app.search.is_none() && !app.asking && !app.pinned && section != here {
             let first = section.is_none();
             section = here;
             let (title, style) = match (&item.project, item.group) {
@@ -415,13 +446,42 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         };
         let bar = if selected { Span::styled("▌", Style::new().fg(bar_color)) } else { Span::raw(" ") };
         let name = if selected { bold(plain()) } else { plain() };
-        let inner = width.saturating_sub(5);
+        let inner = width.saturating_sub(if item.pin.is_some() { 3 } else { 5 });
         // The history has its dates in the titles, which leaves room for the project.
         let side = match app.history && app.search.is_none() && !app.asking {
             true if width < 40 => String::new(),
             true => fit_text(&folder(without_worktree(&item.cwd)), inner * 2 / 5),
             false => item.time.clone(),
         };
+        if let Some(pin) = &item.pin {
+            // What it says comes first, and below it the conversation that it is from.
+            let text = pin.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut said = textwrap::wrap(&text, inner);
+            if said.len() > PIN_LINES {
+                said.truncate(PIN_LINES);
+                said[PIN_LINES - 1] = format!("{}…", fit_text(&said[PIN_LINES - 1], inner - 1)).into();
+            }
+            let mut lines: Vec<Line> = said
+                .iter()
+                .map(|l| vec![bar.clone(), Span::raw(" "), Span::styled(fit_text(l, inner), name)])
+                .map(Line::from)
+                .collect();
+            let source =
+                format!("{} · {}", item.name.replace('\n', " "), folder(without_worktree(&item.cwd)));
+            let source = vec![Span::styled(source, faint)];
+            let mut last = vec![bar, Span::raw(" ")];
+            last.extend(ends(source, vec![Span::styled(item.time.clone(), faint)], width - 3).spans);
+            last.push(Span::raw(" "));
+            lines.push(Line::from(last));
+            let start = rows.len();
+            let color = if selected { Style::new().bg(t.selected) } else { Style::new() };
+            rows.extend(lines.into_iter().map(|l| l.style(color)));
+            if selected {
+                chosen = start..rows.len();
+            }
+            rows.push(Line::default());
+            continue;
+        }
         let mut first =
             vec![bar.clone(), Span::raw(" "), Span::styled(symbol.to_string(), symbol_style), Span::raw(" ")];
         first.extend(
@@ -481,6 +541,12 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
             _ if app.asking => &["The sessions behind an answer", "show up here."],
             Some(_) if app.indexing => &["Still reading your history…"],
             Some(_) => &["Nothing found.", "Try fewer words, or the start", "of a word."],
+            None if app.pinned => &[
+                "No pinned messages yet.",
+                "",
+                "Read a conversation, choose one",
+                "of Claude's messages and press m.",
+            ],
             None if app.history && app.indexing => &["Reading your history…"],
             None if app.history => &["No past sessions yet."],
             None if !app.listed => &["Looking for agents…"],
@@ -545,6 +611,8 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     let corner = if !app.preview.matches.is_empty() {
         let text = format!("match {} of {}", app.preview.current + 1, app.preview.matches.len());
         Span::styled(text, Style::new().fg(theme().attention))
+    } else if app.preview.pin_only {
+        Span::styled("only the pin is left", dim())
     } else if app.preview.archived {
         Span::styled("from your archive", dim())
     } else {
@@ -613,6 +681,9 @@ fn conversation(app: &App, item: &Item, width: usize) -> (Vec<Line<'static>>, Op
         previous = Some(m.role);
         let (speaker, speaker_style, style) = match m.role {
             Role::User => ("you", bold(Style::new().fg(t.working)), plain()),
+            Role::Assistant if app.preview.pinned.contains(&m.id) => {
+                ("pinned", bold(Style::new().fg(t.attention)), plain())
+            }
             Role::Assistant => ("claude", bold(Style::new().fg(t.done)), plain()),
             Role::Tool => ("tool", bold(dim()), dim()),
         };
@@ -834,7 +905,8 @@ fn logs(frame: &mut Frame, name: &str, text: Option<&Result<String, String>>, to
 fn help(frame: &mut Frame, area: Rect) {
     let rows = [
         ("↑ ↓  j k", "move, or scroll the conversation"),
-        ("enter", "read it on the right; esc back"),
+        ("enter tab", "read it on the right; esc back"),
+        ("m", "pin a message; in the list, pins"),
         ("p", "group agents by project or state"),
         ("d", "what an agent changed; ←→ by file"),
         ("o", "open its pull request in a browser"),
@@ -847,7 +919,6 @@ fn help(frame: &mut Frame, area: Rect) {
         ("h", "past sessions; ←→ by day"),
         ("a", "ask about your past sessions"),
         ("u", "tokens by session and project"),
-        ("tab", "switch between the two panes"),
         ("pgup pgdn", "scroll the conversation"),
         ("q", "quit; agents keep running"),
     ];

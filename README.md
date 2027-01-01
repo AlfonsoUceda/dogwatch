@@ -20,6 +20,8 @@ past session, searchable across all your projects.
 - **Keep the past out of the way.** `h` opens your history on a screen of its own, listed by day.
 - **Find that old conversation.** Search the full text of your past sessions, step through
   the matches, and continue the one you were looking for.
+- **Pin what matters.** `m` pins a message of Claude, and `m` in the list brings it back in its
+  conversation.
 - **Ask your history.** "How did I fix that login bug?" gets an answer, with the sessions it
   comes from.
 
@@ -51,6 +53,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `a` | Ask a question about your past sessions |
 | `u` | Show the tokens used, by session or by project |
 | `n` | Start a background agent, from a new prompt, a saved one or a skill |
+| `m` | Pin the chosen message while you read, or show your pinned messages from the list |
 | `p` | Group the agents by project, or by state again |
 | `d` | Show what an agent changed; `←` and `→` step through the files |
 | `o` | Open the agent's pull request in the browser |
@@ -101,6 +104,20 @@ to approve a plan, allow network access from the sandbox, or stop being asked ab
 
 To deliver a typed reply, dogwatch stops the waiting agent and resumes it with your text. A
 command that the agent left running in the background, such as a dev server, ends with that.
+
+## Pinned messages
+
+Press `enter` to read a conversation, choose one of Claude's messages with `←` and `→`, and press
+`m` to pin it. `m` again unpins it.
+
+In the list, `m` shows the messages you pinned in every project, the latest pin first. Each opens
+at its place in the conversation, where `r` and `c` work as usual. `x` unpins the selected one.
+
+![Pinning a message of an agent and one of a past session, then going from one to the other](docs/pins.gif)
+
+A pin keeps the text of its message. You can still read it after Claude Code deletes the
+conversation. dogwatch keeps the pins in `pins.jsonl`, next to your saved prompts and readable
+only by you.
 
 ## Group by project
 
@@ -256,7 +273,7 @@ Asking a question is the exception: Claude Code then sends the question, and the
 history that it reads, to Claude. dogwatch does not save the question or the answer.
 
 When Claude Code deletes a transcript, it leaves the index too, unless you turned on the
-archive. The archive is off by default. It holds complete transcripts, including the output of
+archive. Messages that you pinned stay in your user data directory until you unpin them. The archive is off by default. It holds complete transcripts, including the output of
 tools, in your user data directory. The copies are readable only by you, but not encrypted.
 
 `dogwatch archive off` stops saving and keeps what is there. `dogwatch archive` prints the
@@ -276,6 +293,7 @@ Unlike the index, the archive can be the only copy of an old session.
 | `src/changes.rs` | Asks git what changed in an agent's folder |
 | `src/pulls.rs` | Asks `gh` about the pull request of each agent |
 | `src/prompts.rs` | Keeps the saved prompts |
+| `src/pins.rs` | Keeps the pinned messages, and finds them again in their conversations |
 | `src/skills.rs` | Asks Claude Code which skills an agent can start with |
 | `src/usage.rs`, `src/usage_ui.rs` | Add up and draw the usage screen |
 | `src/app.rs` | What the screen shows and what each key does |

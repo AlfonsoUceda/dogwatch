@@ -31,7 +31,7 @@ COLS, ROWS = 80, 24
 MINUTE, HOUR, DAY = 60, 3600, 86400
 BACKGROUND, TEXT = "10161f", "d5dde8"
 BAR, KEY = "1a2434", "ffc45c"
-UP, DOWN, RIGHT, ESC, NEXT_MATCH, SAVE = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b", "\x0e", "\x13"
+UP, DOWN, RIGHT, LEFT, ESC, NEXT_MATCH, SAVE = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D", "\x1b", "\x0e", "\x13"
 
 # (name, project, started, fields of `claude agents --json`, conversation)
 AGENTS = [
@@ -719,6 +719,28 @@ def history(clip):
     clip.press(ESC, 1.5, "back to the agents", 0.6)
 
 
+def pins(clip):
+    clip.press(DOWN, 1, "this agent explains something worth keeping")
+    clip.press("\r", 0.8, "read the conversation")
+    clip.press(LEFT, 1.5, "choose one of Claude's messages")
+    clip.press("m", 2, "pin it")
+    clip.press(ESC, 0.3, "back to the list")
+    clip.press(ESC, 0.6)
+    clip.press("/", 0.5, "pin one from a past session too")
+    clip.type("session cookie")
+    clip.press("\r", 0.8, "read it")
+    clip.press(LEFT, 0.8, "choose a message")
+    clip.press(LEFT, 1.2)
+    clip.press("m", 1.8, "pin it")
+    clip.press(ESC, 0.3, "back to the agents")
+    clip.press(ESC, 0.3)
+    clip.press(ESC, 1, settle=0.6)
+    clip.press("m", 2.5, "your pinned messages, from every project")
+    clip.press(DOWN, 2.5, "each opens at its place in the conversation")
+    clip.press("x", 1.5, "unpin one")
+    clip.press("y", 2)
+
+
 def search(clip):
     clip.press("/", 0.5, "search every past session")
     clip.type("session cookie")
@@ -745,7 +767,7 @@ def usage(clip):
     clip.press(DOWN, 1.4)
 
 
-NAMES = {UP: "↑", DOWN: "↓", RIGHT: "→", ESC: "esc", NEXT_MATCH: "ctrl+n", "\t": "tab", "\r": "enter",
+NAMES = {UP: "↑", DOWN: "↓", RIGHT: "→", LEFT: "←", ESC: "esc", NEXT_MATCH: "ctrl+n", "\t": "tab", "\r": "enter",
          "\x15": "ctrl+u", SAVE: "ctrl+s"}
 
 
@@ -768,7 +790,7 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--fonts", type=Path, default=Path("/usr/share/fonts/truetype/jetbrains-mono"))
     args = parser.parse_args()
-    scenes = {"demo": tour, "diff": diff, "history": history, "projects": projects, "prompts": prompts,
+    scenes = {"demo": tour, "diff": diff, "history": history, "pins": pins, "projects": projects, "prompts": prompts,
               "pulls": pulls, "replies": replies, "skills": skills, "search": search, "usage": usage}
     with ProcessPoolExecutor() as pool:
         films = [pool.submit(film, name, scene, args.binary.resolve(), Painter(args.fonts, 22), args.out)

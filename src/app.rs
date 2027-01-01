@@ -5,6 +5,7 @@ use crate::ask::{self, Answer, Step};
 use crate::changes::{Changes, Target};
 use crate::index::{Index, Message, Session};
 use crate::open;
+use crate::pins::{self, Pin};
 use crate::prompts;
 use crate::pulls::{Pull, Wanted};
 use crate::reply::{self, Next, Reply};
@@ -17,7 +18,7 @@ use chrono::{DateTime, Local, TimeZone};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// This file exists next to the index while the agents are grouped by project.
@@ -48,6 +49,8 @@ pub struct Item {
     pub hits: usize,
     pub agent: Option<Agent>,
     pub session: Option<Session>,
+    /// The message it stands for, on the screen with the pinned messages.
+    pub pin: Option<Pin>,
 }
 
 pub struct Search {
@@ -64,6 +67,8 @@ pub enum Dialog {
         id: String,
         name: String,
     },
+    /// Holds the pin itself, for the same reason.
+    Unpin(Pin),
     NewAgent {
         prompt: String,
         dirs: Vec<String>,
@@ -93,6 +98,10 @@ pub struct Preview {
     pub current: usize,
     /// Claude Code deleted this session, and the archive has it.
     pub archived: bool,
+    /// The ones that are pinned.
+    pub pinned: Vec<i64>,
+    /// Only the pin still has this message, not the conversation.
+    pub pin_only: bool,
 }
 
 /// One question and what came of it.
@@ -157,6 +166,9 @@ pub struct App {
     pub launch_dir: String,
     /// The file with the saved prompts.
     pub prompts: Option<PathBuf>,
+    /// The file with the pinned messages, and what it holds.
+    pub pins_file: Option<PathBuf>,
+    pub pins: Vec<Pin>,
     /// The skills read last, and the folder they are for.
     skills: Option<(String, Result<Vec<Skill>, String>)>,
 
@@ -174,6 +186,9 @@ pub struct App {
     pub by_project: bool,
     /// Whether the left pane lists the past sessions instead of the agents.
     pub history: bool,
+    /// Whether the left pane lists the pinned messages. It can be above the history.
+    pub pinned: bool,
+    stub: Option<i64>,
     /// The past session continued last. Once it runs, it is found among the agents.
     opened: Option<String>,
     /// What was selected on each screen that the current one covers.
@@ -228,6 +243,8 @@ impl App {
             home,
             launch_dir,
             prompts: None,
+            pins_file: None,
+            pins: Vec::new(),
             skills: None,
             agents: Vec::new(),
             agents_error: None,
@@ -239,6 +256,8 @@ impl App {
             listed: false,
             by_project,
             history: false,
+            pinned: false,
+            stub: None,
             opened: None,
             covered: Vec::new(),
             search: None,
@@ -319,7 +338,7 @@ impl App {
         }
 
         // A past session that was continued is an agent now, so follow it there.
-        let browsing = self.history && self.search.is_none() && !self.asking;
+        let browsing = self.history && self.search.is_none() && !self.asking && !self.pinned;
         if browsing
             && self.opened.as_ref().is_some_and(|o| key.as_ref() == Some(o) && by_id.contains_key(o.as_str()))
         {
@@ -334,6 +353,26 @@ impl App {
                 if let Some(s) = self.index.by_id(id)? {
                     items.push(self.session_item(s, by_id.get(id.as_str()).copied(), 0));
                 }
+            }
+        } else if self.pinned {
+            for pin in self.pins.iter().rev() {
+                let time = self.date(pin.at);
+                let item = match self.index.by_id(&pin.session)? {
+                    Some(s) => self.session_item(s, by_id.get(pin.session.as_str()).copied(), 0),
+                    None => Item {
+                        key: pin.session.clone(),
+                        group: Group::History,
+                        project: None,
+                        name: pin.title.clone(),
+                        cwd: pin.cwd.clone(),
+                        time: String::new(),
+                        hits: 0,
+                        agent: None,
+                        session: None,
+                        pin: None,
+                    },
+                };
+                items.push(Item { time, pin: Some(pin.clone()), ..item });
             }
         } else if let Some(search) = &self.search {
             let hits = self.index.hits(&query)?;
@@ -372,6 +411,7 @@ impl App {
                     hits: 0,
                     agent: Some(a.clone()),
                     session,
+                    pin: None,
                 });
             }
             if self.by_project {
@@ -380,8 +420,18 @@ impl App {
                 items.sort_by_key(|i| i.group);
             }
         }
+        // A conversation can have several pins, so its key is not enough to tell them apart.
+        let pin = self.current().and_then(|i| i.pin.clone());
         self.items = items;
-        let same = key.as_ref().and_then(|k| self.items.iter().position(|i| i.key == *k));
+        let find = |pin: Option<&Pin>| {
+            let same_pin = |i: &Item| match (pin, &i.pin) {
+                (Some(a), Some(b)) => a.same(b),
+                _ => pin.is_none(),
+            };
+            key.as_ref().and_then(|k| self.items.iter().position(|i| i.key == *k && same_pin(i)))
+        };
+        // Once it is unpinned, the next one takes its place instead of another of its conversation.
+        let same = find(pin.as_ref().filter(|_| self.pinned));
         self.selected = same.unwrap_or(self.selected.min(self.items.len().saturating_sub(1)));
         self.load_preview(same.is_some())
     }
@@ -399,6 +449,7 @@ impl App {
             hits,
             agent: agent.cloned(),
             session: Some(s),
+            pin: None,
         }
     }
 
@@ -414,6 +465,111 @@ impl App {
             self.reload_at(before)?;
         }
         Ok(())
+    }
+
+    pub fn chosen_message(&self) -> Option<&Message> {
+        self.preview.messages.iter().find(|m| Some(m.id) == self.stub)
+    }
+    pub fn choose_message(&mut self, id: i64) -> Result<bool> {
+        self.stub = Some(id);
+        Ok(true)
+    }
+
+    fn toggle_pinned(&mut self) -> Result<()> {
+        self.pinned = !self.pinned;
+        if !self.pinned {
+            self.reading = false;
+            return self.uncover();
+        }
+        self.cover();
+        self.read_pins();
+        self.search_again()
+    }
+
+    /// Another dogwatch can change the pins, so this also runs when their screen opens.
+    pub fn read_pins(&mut self) {
+        match self.pins_file.as_deref().map_or(Ok(Vec::new()), pins::read) {
+            Ok(pins) => self.pins = pins,
+            Err(e) => self.notice = Some(format!("{e:#}")),
+        }
+    }
+
+    /// Which of these messages of the selected conversation are pinned.
+    fn pinned_among(&self, messages: &[Message]) -> Result<Vec<i64>> {
+        let Some(session) = self.current().and_then(|i| i.session.as_ref()) else { return Ok(Vec::new()) };
+        pins::among(&self.pins, &self.index, &session.id, session.row, messages)
+    }
+
+    /// Pins the chosen message, or unpins it.
+    fn pin_message(&mut self) -> Result<()> {
+        if self.preview.pin_only {
+            self.ask_to_unpin();
+            return Ok(());
+        }
+        let Some((item, session)) = self.current().and_then(|i| Some((i, i.session.as_ref()?))) else {
+            return Ok(());
+        };
+        let Some(message) = self.chosen_message() else {
+            self.say("Choose one of Claude's messages first.".into());
+            return Ok(());
+        };
+        if message.role != Role::Assistant {
+            self.say("Only Claude's messages can be pinned.".into());
+            return Ok(());
+        }
+        let alike = self.index.same_text(session.row, &message.text)?;
+        let pin = Pin {
+            session: session.id.clone(),
+            text: message.text.clone(),
+            repeat: alike.iter().position(|id| *id == message.id).unwrap_or(0),
+            title: item.name.clone(),
+            cwd: item.cwd.clone(),
+            at: self.now.timestamp_millis(),
+        };
+        if self.preview.pinned.contains(&message.id) {
+            return self.unpin(&pin);
+        }
+        if self.change_pins(|path| pins::add(path, &pin))? {
+            self.say("Pinned. Press m in the list to see your pinned messages.".into());
+        }
+        Ok(())
+    }
+
+    /// What `m` does to the chosen message, if anything.
+    pub fn pin_hint(&self) -> Option<&'static str> {
+        let id = self.chosen_message().filter(|m| m.role == Role::Assistant)?.id;
+        Some(if self.preview.pinned.contains(&id) { "unpin" } else { "pin" })
+    }
+
+    fn ask_to_unpin(&mut self) {
+        if let Some(pin) = self.current().and_then(|i| i.pin.clone()) {
+            self.dialog = Dialog::Unpin(pin);
+        }
+    }
+
+    fn unpin(&mut self, pin: &Pin) -> Result<()> {
+        // On the screen with the pins, it leaves the list, so go back there.
+        if self.current().and_then(|i| i.pin.as_ref()).is_some_and(|p| p.same(pin)) {
+            self.reading = false;
+        }
+        if self.change_pins(|path| pins::remove(path, pin))? {
+            self.say("Unpinned.".into());
+        }
+        Ok(())
+    }
+
+    /// Returns whether it worked. If not, the notice says why.
+    fn change_pins(&mut self, change: impl FnOnce(&Path) -> Result<Vec<Pin>>) -> Result<bool> {
+        let path = self.pins_file.as_deref().context("no data directory for this user");
+        match path.and_then(change) {
+            Ok(pins) => self.pins = pins,
+            Err(e) => {
+                self.say(format!("{e:#}"));
+                return Ok(false);
+            }
+        }
+        self.reload()?;
+        Ok(true)
     }
 
     fn cover(&mut self) {
@@ -479,13 +635,27 @@ impl App {
                 self.jump = !matches.is_empty();
                 0
             };
-        let messages = match row {
-            Some(row) => self.index.messages(row, matches.get(current).copied())?,
-            None => Vec::new(),
+        let pin = self.current().and_then(|i| i.pin.as_ref());
+        let target = match (pin, row) {
+            (Some(pin), Some(row)) => pin.find(&self.index, row)?,
+            _ => None,
         };
+        let pin_only = pin.is_some() && target.is_none();
+        let messages = match (pin, row) {
+            (Some(pin), _) if pin_only => {
+                vec![Message { id: 0, role: Role::Assistant, text: pin.text.clone() }]
+            }
+            (_, Some(row)) => self.index.messages(row, target.or(matches.get(current).copied()))?,
+            _ => Vec::new(),
+        };
+        let pinned = if pin_only { vec![0] } else { self.pinned_among(&messages)? };
+        let arrived = !same || self.preview.pin_only;
         let archived = row.map_or(Ok(false), |row| self.index.is_archived(row))?;
-        self.preview = Preview { messages, matches, current, archived };
+        self.preview = Preview { messages, matches, current, archived, pinned, pin_only };
         self.preview_version += 1;
+        if let Some(id) = target.filter(|_| arrived) {
+            self.choose_message(id)?;
+        }
         Ok(())
     }
 
@@ -494,6 +664,7 @@ impl App {
             && !self.asking
             && self.usage.is_none()
             && self.search.is_none()
+            && !self.pinned
             && self.current().is_some_and(|i| i.agent.is_some())
     }
 
@@ -585,6 +756,7 @@ impl App {
             if let Some(row) = self.current().and_then(|i| i.session.as_ref()).map(|s| s.row) {
                 let at = self.preview.matches[self.preview.current];
                 self.preview.messages = self.index.messages(row, Some(at))?;
+                self.preview.pinned = self.pinned_among(&self.preview.messages)?;
                 self.preview_version += 1;
             }
         }
@@ -623,10 +795,10 @@ impl App {
             return Ok(Action::Quit);
         }
         if !matches!(self.dialog, Dialog::None) {
-            return Ok(self.dialog_key(key.code, ctrl));
+            return self.dialog_key(key.code, ctrl);
         }
 
-        if self.reading && (self.asking || self.usage.is_some() || self.search.is_some()) {
+        if self.reading && (self.asking || self.usage.is_some() || self.search.is_some() || self.pinned) {
             return self.reading_key(key.code, ctrl, page, top);
         }
         if self.asking {
@@ -642,6 +814,9 @@ impl App {
             KeyCode::PageDown => return Ok(self.scroll_to(top + page.max(2) - 1)),
             KeyCode::Enter => return Ok(self.read()),
             _ => {}
+        }
+        if self.pinned {
+            return self.pins_key(key.code);
         }
         if self.search.is_some() {
             return self.search_key(key.code, ctrl);
@@ -672,6 +847,8 @@ impl App {
                 self.reading = false;
             }
             KeyCode::Char('h') => self.toggle_history()?,
+            KeyCode::Char('m') if self.reading && !self.showing_changes() => self.pin_message()?,
+            KeyCode::Char('m') => self.toggle_pinned()?,
             KeyCode::Tab => self.reading = !self.reading,
             KeyCode::Esc if self.history && !self.reading => self.toggle_history()?,
             KeyCode::Esc if self.history => self.reading = false,
@@ -733,6 +910,7 @@ impl App {
             KeyCode::PageDown => return Ok(self.scroll_to(top + page.max(2) - 1)),
             KeyCode::Home | KeyCode::Char('g') => return Ok(self.scroll_to(0)),
             KeyCode::End | KeyCode::Char('G') => return Ok(self.scroll_to(usize::MAX)),
+            KeyCode::Char('m') => self.pin_message()?,
             KeyCode::Char('r') => self.reply(),
             KeyCode::Char('c') => return Ok(self.open()),
             KeyCode::Char('?') => self.dialog = Dialog::Help,
@@ -748,6 +926,24 @@ impl App {
             (self.reading, self.diff) = (true, false);
         }
         Action::None
+    }
+
+    fn pins_key(&mut self, code: KeyCode) -> Result<Action> {
+        match code {
+            KeyCode::Char('q') => return Ok(Action::Quit),
+            KeyCode::Char('?') => self.dialog = Dialog::Help,
+            KeyCode::Esc | KeyCode::Char('m') => self.toggle_pinned()?,
+            KeyCode::Tab => return Ok(self.read()),
+            KeyCode::Up | KeyCode::Char('k') => self.select(self.selected.saturating_sub(1))?,
+            KeyCode::Down | KeyCode::Char('j') => self.select(self.selected + 1)?,
+            KeyCode::Home | KeyCode::Char('g') => self.select(0)?,
+            KeyCode::End | KeyCode::Char('G') => self.select(usize::MAX)?,
+            KeyCode::Char('x') => self.ask_to_unpin(),
+            KeyCode::Char('r') => self.reply(),
+            KeyCode::Char('c') => return Ok(self.open()),
+            _ => {}
+        }
+        Ok(Action::None)
     }
 
     fn usage_key(&mut self, code: KeyCode) -> Result<Action> {
@@ -904,16 +1100,23 @@ impl App {
         true
     }
 
-    fn dialog_key(&mut self, code: KeyCode, ctrl: bool) -> Action {
+    fn dialog_key(&mut self, code: KeyCode, ctrl: bool) -> Result<Action> {
         if self.skill_key(code) {
-            return Action::None;
+            return Ok(Action::None);
         }
         match &mut self.dialog {
             Dialog::Stop { id, .. } => {
                 let id = id.clone();
                 self.dialog = Dialog::None;
                 if code == KeyCode::Char('y') {
-                    return Action::Stop(id);
+                    return Ok(Action::Stop(id));
+                }
+            }
+            Dialog::Unpin(pin) => {
+                let pin = pin.clone();
+                self.dialog = Dialog::None;
+                if code == KeyCode::Char('y') {
+                    self.unpin(&pin)?;
                 }
             }
             Dialog::NewAgent { prompt, dirs, dir, saved, draft, skill } => match code {
@@ -930,7 +1133,7 @@ impl App {
                     command.args(["--", &prompt]);
                     self.dialog = Dialog::None;
                     self.follow = true;
-                    return Action::Start(command, prompt);
+                    return Ok(Action::Start(command, prompt));
                 }
                 KeyCode::Down => match chosen(saved, prompt) {
                     Some(i) => *prompt = saved[(i + 1).min(saved.len() - 1)].clone(),
@@ -945,7 +1148,7 @@ impl App {
                 KeyCode::Char(key @ ('s' | 'd')) if ctrl => {
                     let is_saved = chosen(saved, prompt).is_some();
                     if prompt.trim().is_empty() || is_saved == (key == 's') {
-                        return Action::None;
+                        return Ok(Action::None);
                     }
                     let change = if is_saved { prompts::forget } else { prompts::save };
                     let path = self.prompts.as_deref().context("no data directory for this user");
@@ -968,7 +1171,7 @@ impl App {
                 Next::Close => self.dialog = Dialog::None,
                 Next::Send(answer) => {
                     self.dialog = Dialog::None;
-                    return self.send(answer);
+                    return Ok(self.send(answer));
                 }
             },
             Dialog::Logs { top, .. } => match code {
@@ -983,7 +1186,7 @@ impl App {
             },
             Dialog::Help | Dialog::None => self.dialog = Dialog::None,
         }
-        Action::None
+        Ok(Action::None)
     }
 
     fn scroll_to(&mut self, line: usize) -> Action {
@@ -1008,6 +1211,7 @@ impl App {
                     self.index.restore(session.row)?;
                     Ok(open::in_background(&self.claude, session)?.unwrap_or(command))
                 }
+                (None, None) if item.pin.is_some() => anyhow::bail!("only the pinned message is left"),
                 (None, None) => anyhow::bail!("this agent is no longer there"),
             }
         });
@@ -1079,10 +1283,11 @@ impl App {
 
     /// What `r` does to the selected conversation, if anything.
     pub fn can_reply(&self) -> Option<&'static str> {
-        match &self.current()?.agent {
+        let item = self.current()?;
+        match &item.agent {
             Some(agent) if reply::can_answer(agent) => Some("answer"),
             Some(agent) => reply::can_write(agent).then_some("write"),
-            None => Some("continue"),
+            None => item.session.as_ref().map(|_| "continue"),
         }
     }
 
