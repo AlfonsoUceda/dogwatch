@@ -141,6 +141,19 @@ pub fn last_cwd(path: &Path) -> Option<String> {
     String::from_utf8_lossy(&end).lines().rev().find_map(|line| parse_line(line)?.cwd)
 }
 
+/// Whether the session belongs to a worktree that Claude Code made, which it goes back to when it
+/// is resumed. `None` if it never entered one.
+pub fn in_worktree(path: &Path) -> Option<bool> {
+    const MARK: &[u8] = b"\"worktree-state\"";
+    let lines = BufReader::new(File::open(path).ok()?).split(b'\n').map_while(Result::ok);
+    let states = lines.filter(|line| line.windows(MARK.len()).take(200).any(|w| w == MARK));
+    let inside = states.filter_map(|line| {
+        let v: Value = serde_json::from_slice(&line).ok()?;
+        (v["type"] == "worktree-state").then(|| !v["worktreeSession"].is_null())
+    });
+    inside.last()
+}
+
 /// The pull request that Claude Code linked to a session last.
 pub fn last_pull_request(path: &Path) -> Option<String> {
     let lines = BufReader::new(File::open(path).ok()?).split(b'\n').map_while(Result::ok);

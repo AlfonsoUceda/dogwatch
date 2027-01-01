@@ -8,6 +8,7 @@ use crate::open;
 use crate::projects::{self, Picker, Project};
 use crate::prompts;
 use crate::pulls::{Pull, Wanted};
+use crate::relocate::{Move, Moved};
 use crate::reply::{self, Next, Reply};
 use crate::skills::{self, Skill};
 use crate::transcript::{Role, without_worktree};
@@ -108,6 +109,17 @@ pub enum Dialog {
         skill: usize,
     },
     Reply(Box<Reply>),
+    /// Picks the project that an agent moves to.
+    Move {
+        moving: Move,
+        name: String,
+        picker: Picker,
+    },
+    /// Asks first, because moving the agent interrupts it.
+    ConfirmMove {
+        moving: Move,
+        to: String,
+    },
     Logs {
         id: String,
         name: String,
@@ -176,6 +188,8 @@ pub enum Action {
     Reply(reply::Answer, Option<Session>),
     /// Start a background agent, with the task to give back if that fails.
     Start(Command, Task),
+    /// Move an agent to this folder.
+    Move(Move, String),
     Logs(String),
     Ask {
         question: String,
@@ -654,7 +668,8 @@ impl App {
         // Terminals send the line breaks of a paste as carriage returns.
         let lines = text.replace("\r\n", "\n").replace('\r', "\n");
         let text = crate::transcript::printable(lines.trim_matches('\n')).replace('\n', " ");
-        if let Dialog::NewAgent { picker: Some(picker), .. } = &mut self.dialog {
+        if let Dialog::NewAgent { picker: Some(picker), .. } | Dialog::Move { picker, .. } = &mut self.dialog
+        {
             picker.typed.push_str(&text);
             picker.at = 0;
         } else if let Dialog::NewAgent { prompt, skill, .. } = &mut self.dialog {
@@ -764,6 +779,7 @@ impl App {
             KeyCode::Char('o') => return Ok(self.browse()),
             KeyCode::Char('x') => self.ask_to_stop(),
             KeyCode::Char('r') => self.reply(),
+            KeyCode::Char('m') => self.pick_move(),
             KeyCode::Char('n') => {
                 let saved = self.prompts.as_deref().map_or(Ok(Vec::new()), prompts::read);
                 let saved = saved.unwrap_or_else(|e| {
@@ -927,9 +943,9 @@ impl App {
         prompt.starts_with('/').then(|| dir.clone())
     }
 
-    /// The projects to pick from: the folder chosen now, the project of what is selected in the
+    /// The projects to pick from: the folder chosen now, if any, the project of what is selected in the
     /// list and the folder that dogwatch started in, then the others, last used first.
-    fn projects(&self, dir: &str) -> Result<Vec<Project>> {
+    fn projects(&self, dir: Option<&str>) -> Result<Vec<Project>> {
         let mut used: HashMap<String, i64> = HashMap::new();
         let sessions = self.index.search("")?.into_iter().map(|s| (s.cwd, s.updated_at));
         for (cwd, at) in sessions.chain(self.agents.iter().map(|a| (a.cwd.clone(), a.started_at))) {
@@ -940,7 +956,9 @@ impl App {
         others.sort_by_key(|(path, at)| (Reverse(**at), *path));
 
         let selected = self.current().map(|i| without_worktree(&i.cwd));
-        let first = [Some(dir), selected, Some(&self.launch_dir)].into_iter().flatten();
+        // An agent that moves has no folder yet, and the last used project is the best guess.
+        let launch_dir = dir.map(|_| self.launch_dir.as_str());
+        let first = [dir, selected, launch_dir].into_iter().flatten();
         let mut out: Vec<Project> = Vec::new();
         for path in first.chain(others.into_iter().map(|(path, _)| path.as_str())) {
             // Nothing can start in a folder that is gone.
@@ -957,7 +975,11 @@ impl App {
 
     /// The projects that fit what is typed, after the folder with exactly the typed path.
     pub fn found_projects(&self) -> Vec<Project> {
-        let Dialog::NewAgent { picker: Some(picker), .. } = &self.dialog else { return Vec::new() };
+        let (picker, without) = match &self.dialog {
+            Dialog::NewAgent { picker: Some(picker), .. } => (picker, None),
+            Dialog::Move { picker, moving, .. } => (picker, Some(moving.from())),
+            _ => return Vec::new(),
+        };
         let exact = projects::typed_folder(&picker.typed, &self.home);
         let mut found: Vec<Project> =
             projects::matching(&picker.projects, &picker.typed).into_iter().cloned().collect();
@@ -966,6 +988,8 @@ impl App {
             found.retain(|p| p.path != path);
             found.insert(0, known.unwrap_or_else(|| self.project(&path, None)));
         }
+        // An agent cannot move to where it is.
+        found.retain(|p| Some(p.path.as_str()) != without);
         found
     }
 
@@ -974,29 +998,65 @@ impl App {
         let found = self.found_projects();
         let Dialog::NewAgent { dir, picker: open, skill, .. } = &mut self.dialog else { return false };
         let Some(picker) = open else { return false };
-        let last = found.len().saturating_sub(1);
         match code {
             KeyCode::Esc => *open = None,
-            KeyCode::Down => picker.at = (picker.at + 1).min(last),
-            KeyCode::Up => picker.at = picker.at.saturating_sub(1),
             KeyCode::Enter => {
-                if let Some(project) = found.get(picker.at.min(last)) {
+                if let Some(project) = picker.chosen(&found) {
                     (*dir, *skill) = (project.path.clone(), 0);
                     *open = None;
                 }
             }
-            _ => {
-                if edit(&mut picker.typed, code, ctrl) {
-                    picker.at = 0;
-                }
-            }
+            _ => picker.key(code, ctrl, found.len()),
         }
         true
     }
 
+    /// Starts to move the selected agent, with the search for its new project.
+    fn pick_move(&mut self) {
+        let Some(item) = self.current() else { return };
+        let Some(agent) = &item.agent else {
+            self.say("Only agents can move. Press r to continue this one first.".into());
+            return;
+        };
+        let transcript = item.session.as_ref().and_then(|s| self.index.transcript(s.row).ok());
+        let name = item.name.replace('\n', " ");
+        let moving = Move::new(agent, transcript.as_deref());
+        match moving.and_then(|moving| Ok((moving, self.projects(None)?))) {
+            Ok((moving, projects)) => {
+                let picker = Picker { typed: String::new(), at: 0, projects };
+                self.dialog = Dialog::Move { moving, name, picker };
+            }
+            Err(e) => {
+                self.fail(format!("{e:#}"));
+            }
+        }
+    }
+
+    fn start_move(&mut self, moving: Move, to: String) -> Action {
+        self.dialog = Dialog::None;
+        self.follow = true;
+        Action::Move(moving, to)
+    }
+
+    /// An agent was moved to this folder, or not.
+    pub fn moved(&mut self, to: &str, result: Result<Moved>) {
+        let name = folder(&self.short_path(to));
+        self.notice = Some(match result {
+            Ok(Moved::There) => Notice::brief(format!("Moved to {name}. Press r to go on there.")),
+            Ok(Moved::Copied(id)) => {
+                self.awaited = id.filter(|_| self.follow);
+                Notice::error(format!("A copy continues in {name}. The original is stopped."))
+            }
+            Ok(Moved::Asks) => {
+                Notice::error(format!("Claude Code asks if you trust {name}. Press c to answer."))
+            }
+            Err(e) => Notice::error(format!("Not moved: {e:#}")),
+        });
+    }
+
     fn pick_project(&mut self) {
         let Dialog::NewAgent { dir, .. } = &self.dialog else { return };
-        match self.projects(dir) {
+        match self.projects(Some(dir)) {
             Ok(projects) => {
                 if let Dialog::NewAgent { picker, .. } = &mut self.dialog {
                     *picker = Some(Picker { typed: String::new(), at: 0, projects });
@@ -1047,12 +1107,32 @@ impl App {
         if self.picker_key(code, ctrl) || self.skill_key(code) {
             return Action::None;
         }
+        let found = self.found_projects();
         match &mut self.dialog {
             Dialog::Stop { id, .. } => {
                 let id = id.clone();
                 self.dialog = Dialog::None;
                 if code == KeyCode::Char('y') {
                     return Action::Stop(id);
+                }
+            }
+            Dialog::Move { moving, picker, .. } => match code {
+                KeyCode::Esc => self.dialog = Dialog::None,
+                KeyCode::Enter => {
+                    let Some(project) = picker.chosen(&found) else { return Action::None };
+                    let (moving, to) = (moving.clone(), project.path.clone());
+                    if !moving.interrupts {
+                        return self.start_move(moving, to);
+                    }
+                    self.dialog = Dialog::ConfirmMove { moving, to };
+                }
+                _ => picker.key(code, ctrl, found.len()),
+            },
+            Dialog::ConfirmMove { moving, to } => {
+                let (moving, to) = (moving.clone(), std::mem::take(to));
+                self.dialog = Dialog::None;
+                if code == KeyCode::Char('y') {
+                    return self.start_move(moving, to);
                 }
             }
             Dialog::NewAgent { prompt, dir, saved, draft, skill, .. } => match code {

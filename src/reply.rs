@@ -214,7 +214,7 @@ pub fn can_answer(agent: &Agent) -> bool {
 }
 
 /// Whether Claude Code shows a prompt that a new message would not answer.
-fn is_prompt(agent: &Agent) -> bool {
+pub fn is_prompt(agent: &Agent) -> bool {
     agent.status.as_deref() == Some("waiting") || agent.waiting_for.is_some()
 }
 
@@ -441,7 +441,7 @@ impl Answer {
     }
 }
 
-fn check_folder(cwd: &str) -> Result<()> {
+pub fn check_folder(cwd: &str) -> Result<()> {
     if !Path::new(cwd).is_dir() {
         bail!("its directory no longer exists: {cwd}");
     }

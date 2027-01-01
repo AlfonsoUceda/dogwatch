@@ -52,6 +52,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `a` | Ask a question about your past sessions |
 | `u` | Show the tokens used, by session or by project |
 | `n` | Start a background agent, from a new prompt, a saved one or a skill; `tab` picks its project |
+| `m` | Move an agent to another project, with its conversation |
 | `p` | Group the agents by project, or by state again |
 | `d` | Show what an agent changed; `←` and `→` step through the files |
 | `o` | Open the agent's pull request in the browser |
@@ -141,6 +142,24 @@ For a project that you have not used yet, type or paste its path, such as `~/cod
 Code has to [trust that folder](#open-claude-code) first.
 
 ![Finding a project by part of its name and starting an agent there, then starting another one in a new folder by its path](docs/folders.gif)
+
+## Move an agent to another project
+
+Press `m` on an agent and pick the project, in the same way as for a new one. The agent keeps its
+conversation, and works with the settings, skills and `CLAUDE.md` of the new project from then on. It
+waits there until you tell it what to do, with `r`.
+
+Files never move. What the agent changed stays in the old project, committed or not.
+
+- **If it has a git worktree of its own,** which Claude Code makes before a background agent edits
+  a repository, a copy of the agent continues in the new project. The original stays in the old
+  one, stopped and with its changes, because Claude Code would send it back to its worktree.
+- **If it is working or waits for a permission,** dogwatch asks first. Moving stops what it is
+  doing, along with any command that it is running.
+- **If Claude Code does not trust the new folder yet,** an agent that moves asks about it: press `c`
+  to answer. For a copy, run `claude` there once first.
+
+![Picking another project for an agent that is done, and telling it there what to do next](docs/move.gif)
 
 ## Saved prompts
 
@@ -308,7 +327,8 @@ Unlike the index, the archive can be the only copy of an old session.
 | `src/changes.rs` | Asks git what changed in an agent's folder |
 | `src/pulls.rs` | Asks `gh` about the pull request of each agent |
 | `src/prompts.rs` | Keeps the saved prompts |
-| `src/projects.rs` | Finds the project that a new agent starts in |
+| `src/projects.rs` | Finds the project that an agent starts in or moves to |
+| `src/relocate.rs` | Moves an agent to another project |
 | `src/skills.rs` | Asks Claude Code which skills an agent can start with |
 | `src/usage.rs`, `src/usage_ui.rs` | Add up and draw the usage screen |
 | `src/app.rs` | What the screen shows and what each key does |

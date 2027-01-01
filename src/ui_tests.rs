@@ -1535,3 +1535,62 @@ fn notices_go_away_on_their_own() {
     s.app.notice = Some(Notice::ongoing("Starting…"));
     assert!(after(&mut s, 3600).contains("Starting…"));
 }
+
+#[test]
+fn m_moves_an_agent_to_another_project() {
+    let mut s = Screen::new(80, 24, true, true);
+    let home = s.with_folders(&["code/checkout-api", "infra", "code/storefront"]);
+    let mut agents = s.app.agents.clone();
+    agents.iter_mut().find(|a| a.id.as_deref() == Some("a6")).unwrap().session_id = Some("rename".into());
+    s.app.set_agents(Ok(agents)).unwrap();
+    s.press(KeyCode::End);
+    s.press(KeyCode::Char('m'));
+    let text = s.text();
+    assert!(
+        text.contains("Move rename-env-vars to") && text.contains("Its conversation goes with it"),
+        "{text}"
+    );
+    // It is done, so there is nothing to interrupt.
+    s.write("store");
+    let Action::Move(moving, to) = s.press(KeyCode::Enter) else { panic!("{}", s.text()) };
+    assert_eq!((moving.interrupts, moving.copy, to), (false, false, format!("{home}/code/storefront")));
+    s.app.moved(&format!("{home}/code/storefront"), Ok(crate::relocate::Moved::There));
+    assert!(s.text().contains("Moved to storefront. Press r"), "{}", s.text());
+
+    // The first agent waits for a permission, and its own project is no choice.
+    s.press(KeyCode::Home);
+    s.press(KeyCode::Char('m'));
+    let found: Vec<_> = s.app.found_projects().into_iter().map(|p| p.path).collect();
+    assert_eq!(found[0], format!("{home}/code/storefront"), "last used first: {found:?}");
+    assert!(found.contains(&format!("{home}/infra")), "{found:?}");
+    assert!(!found.contains(&format!("{home}/code/checkout-api")), "{found:?}");
+    s.write("~/code/checkout-api");
+    assert!(s.app.found_projects().is_empty());
+    assert!(matches!(s.press(KeyCode::Enter), Action::None));
+    s.press_with(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    s.write("infra");
+    assert!(matches!(s.press(KeyCode::Enter), Action::None));
+    assert!(s.text().contains("Interrupt it and move it to infra?"), "{}", s.text());
+    assert!(matches!(s.press(KeyCode::Char('n')), Action::None));
+    s.press(KeyCode::Char('m'));
+    s.app.paste("infra").unwrap();
+    s.press(KeyCode::Enter);
+    assert!(matches!(s.press(KeyCode::Char('y')), Action::Move(moving, _) if moving.interrupts));
+}
+
+#[test]
+fn says_what_moving_does_to_a_worktree_and_what_cannot_move() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.with_folders(&["code/checkout-api/.claude/worktrees/fix", "infra"]);
+    s.press(KeyCode::Char('m'));
+    let text = s.text();
+    assert!(text.contains("A copy of it") && !text.contains("  checkout-api  "), "{text}");
+    s.press(KeyCode::Esc);
+    let elsewhere = s.app.items.iter().position(|i| i.name == "docs-rewrite").unwrap();
+    (0..elsewhere).for_each(|_| drop(s.press(KeyCode::Down)));
+    s.press(KeyCode::Char('m'));
+    assert!(s.text().contains("It is open in another terminal. Type /cd"), "{}", s.text());
+    s.press(KeyCode::Char('h'));
+    s.press(KeyCode::Char('m'));
+    assert!(s.text().contains("Only agents can move"), "{}", s.text());
+}

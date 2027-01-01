@@ -88,7 +88,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, view: &mut View) {
         let help = matches!(app.dialog, Dialog::Help);
         if app.usage.is_some() && !help && !app.reading {
             usage_ui::narrow(frame, app, conversation);
-        } else if app.reading || app.asking || !matches!(app.dialog, Dialog::None | Dialog::Stop { .. }) {
+        } else if app.reading
+            || app.asking
+            || !matches!(app.dialog, Dialog::None | Dialog::Stop { .. } | Dialog::ConfirmMove { .. })
+        {
             right(frame, app, view, conversation);
         } else {
             list(frame, app, view, body);
@@ -200,16 +203,24 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(ends(question, keys, area.width as usize), area);
         return;
     }
+    if let Dialog::ConfirmMove { moving, to } = &app.dialog {
+        let (to, copy) = (folder(&app.short_path(to)), if moving.copy { "copy it" } else { "move it" });
+        let question = vec![Span::styled(format!("Interrupt it and {copy} to {to}?"), attention)];
+        let keys = hints(&[("y", "yes"), ("any key", "no")]);
+        frame.render_widget(ends(question, keys, area.width as usize), area);
+        return;
+    }
     if let Some(notice) = &app.notice {
         let line = fit(vec![Span::styled(notice.text.clone(), attention)], area.width as usize);
         frame.render_widget(Line::from(line), area);
         return;
     }
     let keys = match (&app.dialog, &app.search) {
-        (Dialog::NewAgent { picker: Some(_), .. }, _) => {
-            let mut keys = vec![("esc", "back")];
+        (Dialog::NewAgent { picker: Some(_), .. } | Dialog::Move { .. }, _) => {
+            let moves = matches!(app.dialog, Dialog::Move { .. });
+            let mut keys = vec![("esc", if moves { "cancel" } else { "back" })];
             if !app.found_projects().is_empty() {
-                keys.splice(0..0, [("enter", "pick"), ("↑↓", "projects")]);
+                keys.splice(0..0, [("enter", if moves { "move" } else { "pick" }), ("↑↓", "projects")]);
             }
             hints(&keys)
         }
@@ -583,7 +594,9 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     match &mut app.dialog {
         Dialog::Help => return help(frame, area),
         Dialog::Reply(reply) => return reply::draw(frame, reply, area),
-        Dialog::NewAgent { picker: Some(_), .. } => return projects::draw(frame, app, area),
+        Dialog::NewAgent { picker: Some(_), .. } | Dialog::Move { .. } => {
+            return projects::draw(frame, app, area);
+        }
         Dialog::NewAgent { prompt, dir, saved, .. } => {
             let (prompt, dir, saved) = (prompt.clone(), dir.clone(), saved.clone());
             let below = new_agent(frame, &prompt, &app.short_path(&dir), &saved, area);
@@ -957,9 +970,9 @@ fn help(frame: &mut Frame, area: Rect) {
         ("d", "what an agent changed; ←→ by file"),
         ("o", "open its pull request in a browser"),
         ("r", "answer, or write to continue it"),
-        ("l", "show an agent's logs"),
         ("c", "Claude Code; ctrl+z comes back"),
-        ("x", "stop an agent, asks first"),
+        ("l  x", "show an agent's logs, or stop it"),
+        ("m", "move an agent to another project"),
         ("n", "new agent; tab project, / skills"),
         ("/", "search every conversation"),
         ("h", "past sessions; ←→ by day"),
