@@ -432,7 +432,7 @@ impl Answer {
         check_folder(&agent.cwd)?;
         // Claude Code continues a running session in a copy, and a stopped one in place.
         if agent.is_running() {
-            agents::stop(claude, id)?;
+            agents::stop_to_resume(claude, id)?;
         }
         if let Some(other) = self.resume(claude, &agent.cwd)?.filter(|other| other != id) {
             bail!("Claude Code continued in a copy of the agent, {other}");

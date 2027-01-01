@@ -115,6 +115,9 @@ Before the first agent in a folder, Claude Code asks whether you trust it, and i
 its own screen. Run `claude` there once. dogwatch keeps the prompt that could not start, with
 its project, and `n` brings them back.
 
+`esc` closes the field and keeps what you typed, here and when you reply. The next `n` or `r` gives
+it back; `ctrl+u` clears it. If you quit while a message is on its way, dogwatch delivers it first.
+
 ## Answer an agent that needs you
 
 Press `r` on an agent that needs you:

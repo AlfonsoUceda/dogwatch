@@ -331,7 +331,7 @@ fn stop_asks_first_and_keeps_its_target() {
     // The agent leaves the list while the question is open.
     let agents: Vec<Agent> = s.app.agents.drain(1..).collect();
     s.app.set_agents(Ok(agents)).unwrap();
-    assert!(matches!(s.press(KeyCode::Char('y')), Action::Stop(id) if id == "a1"));
+    assert!(matches!(s.press(KeyCode::Char('y')), Action::Stop(id, _) if id == "a1"));
 }
 
 #[test]
@@ -410,6 +410,12 @@ fn picks_the_project_of_a_new_agent() {
     s.app.launched(task, Err(anyhow::anyhow!("not trusted.")));
     s.press(KeyCode::Char('n'));
     assert!(s.text().contains("in ~/code/brand new\n"), "{}", s.text());
+    // Closing it keeps them too, unless the field is empty.
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("Kept what you typed. Press n"), "{}", s.text());
+    s.press(KeyCode::Char('n'));
+    assert!(s.text().contains("in ~/code/brand new\n"), "{}", s.text());
+    s.press_with(KeyCode::Char('u'), KeyModifiers::CONTROL);
     s.press(KeyCode::Esc);
     s.press(KeyCode::Char('n'));
     assert!(s.text().contains("in ~\n"), "{}", s.text());
@@ -1134,6 +1140,17 @@ fn an_answer_that_was_not_delivered_can_be_sent_again() {
     assert!(s.text().contains("Not sent: "));
     s.press(KeyCode::Char('r'));
     assert!(s.text().contains("Keep q and y█"));
+    // Closing it keeps the text for this agent only.
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("Kept what you typed. Press r"));
+    s.press(KeyCode::Char('h'));
+    s.press(KeyCode::Char('r'));
+    assert!(!s.text().contains("Keep q and y"));
+    s.press(KeyCode::Esc);
+    s.press(KeyCode::Char('h'));
+    s.press(KeyCode::Home);
+    s.press(KeyCode::Char('r'));
+    assert!(s.text().contains("Keep q and y█"));
     s.press(KeyCode::Esc);
     s.press(KeyCode::Char('?'));
     let text = s.text();
@@ -1752,7 +1769,7 @@ fn m_moves_an_agent_to_another_project() {
     s.write("store");
     let Action::Move(moving, to) = s.press(KeyCode::Enter) else { panic!("{}", s.text()) };
     assert_eq!((moving.interrupts, moving.copy, to), (false, false, format!("{home}/code/storefront")));
-    s.app.moved(&format!("{home}/code/storefront"), Ok(crate::relocate::Moved::There));
+    s.app.moved("rename", &format!("{home}/code/storefront"), Ok(crate::relocate::Moved::There));
     assert!(s.text().contains("Moved to storefront. Press r"), "{}", s.text());
 
     // The first agent waits for a permission, and its own project is no choice.
@@ -1834,4 +1851,71 @@ fn switches_the_mode_of_an_agent() {
     s.press(KeyCode::Char('h'));
     s.press(KeyCode::BackTab);
     assert!(s.text().contains("Only agents can switch modes."));
+}
+
+#[test]
+fn an_error_stays_while_you_type_and_good_news_does_not_hide_it() {
+    let mut s = Screen::new(80, 24, true, true);
+    let done = Agent { state: Some("done".into()), waiting_for: None, ..s.app.agents[0].clone() };
+    s.app.set_agents(Ok(vec![done])).unwrap();
+    s.press(KeyCode::Char('r'));
+    s.write("Go on");
+    let Action::Reply(answer, None) = s.press(KeyCode::Enter) else { panic!("did not send") };
+    s.press(KeyCode::Char('n'));
+    s.app.replied(answer, Err(anyhow::anyhow!("no room")));
+    s.write("Something else");
+    s.app.stopped("other", Ok(()));
+    assert!(s.text().contains("Not sent: no room"), "{}", s.text());
+    s.press(KeyCode::Esc);
+    s.press(KeyCode::Down);
+    assert!(!s.text().contains("Not sent"));
+}
+
+#[test]
+fn one_change_to_an_agent_at_a_time() {
+    use crate::modes::{Mode, Switched};
+    let mut s = Screen::new(100, 24, true, true);
+    let done = Agent { state: Some("done".into()), waiting_for: None, ..s.app.agents[0].clone() };
+    s.app.set_agents(Ok(vec![done])).unwrap();
+    s.press(KeyCode::BackTab);
+    s.press(KeyCode::Down);
+    let Action::Switch { session, .. } = s.press(KeyCode::Enter) else { panic!("did not switch") };
+    assert!(!s.text().contains("r write"));
+    // Each of these would stop the agent, or open it, while it is being switched.
+    for key in
+        [KeyCode::Char('r'), KeyCode::Char('m'), KeyCode::Char('c'), KeyCode::Char('x'), KeyCode::BackTab]
+    {
+        assert!(matches!(s.press(key), Action::None));
+        assert!(s.text().contains("Your last change to it is still going on."), "{key:?}");
+    }
+    s.app.switched(&session, Switched { mode: Some(Mode::AcceptEdits), result: Ok(()) }).unwrap();
+
+    s.press(KeyCode::Char('r'));
+    s.write("Go on");
+    let Action::Reply(answer, None) = s.press(KeyCode::Enter) else { panic!("did not send") };
+    for key in [KeyCode::Char('m'), KeyCode::Char('c'), KeyCode::Char('x')] {
+        assert!(matches!(s.press(key), Action::None));
+        assert!(s.text().contains("Your last message is still on its way."), "{key:?}");
+    }
+    s.app.replied(answer, Ok(()));
+    s.press(KeyCode::Char('m'));
+    assert!(s.text().contains("Move fix-refund-rounding to"), "{}", s.text());
+}
+
+#[test]
+fn nothing_is_allowed_where_there_is_no_room_to_show_it() {
+    let mut s = Screen::new(40, 8, true, true);
+    let mut agents = s.app.agents.clone();
+    let input = serde_json::json!({
+        "session_id": "refund", "tool_name": "Bash", "tool_input": {"command": "git push --force"}
+    });
+    agents[0].request = Some(serde_json::from_value(input).unwrap());
+    s.app.set_agents(Ok(agents)).unwrap();
+    s.press(KeyCode::Char('r'));
+    for _ in 0..5 {
+        s.press(KeyCode::Down);
+    }
+    assert!(!s.text().contains("git push"), "{}", s.text());
+    assert!(matches!(s.press(KeyCode::Char('y')), Action::None));
+    assert!(matches!(s.app.dialog, crate::app::Dialog::Reply(_)));
 }

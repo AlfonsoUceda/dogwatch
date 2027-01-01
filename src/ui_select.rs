@@ -50,7 +50,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
             let (left, right) =
                 ((SPEAKER + first.columns.start).min(room), (SPEAKER + last.columns.end).min(room));
             let cells = Rect { x: area.x + left as u16, width: (right - left) as u16, ..line };
-            frame.buffer_mut().set_style(cells, Style::new().fg(t.background).bg(t.working));
+            frame
+                .buffer_mut()
+                .set_style(cells, Style::new().fg(t.background).bg(t.working).add_modifier(t.marked));
         }
     }
 }

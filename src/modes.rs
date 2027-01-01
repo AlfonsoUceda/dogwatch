@@ -156,9 +156,13 @@ pub fn switch(claude: &Path, id: &str, to: Mode) -> Switched {
         let agent = agents.iter().find(|a| a.id.as_deref() == Some(id)).context("the agent is gone")?;
         check(agent)?;
         let result = press_until(claude, agent, to, &mut mode);
-        // Opening it started its process again.
+        // Opening it started its process again. It can have got work since, from another window.
         if agent.phase() == Phase::Stopped && !agent.is_running() {
-            agents::stop(claude, id)?;
+            let agents = agents::list(claude)?;
+            let now = agents.iter().find(|a| a.id.as_deref() == Some(id));
+            if now.is_some_and(|a| a.phase() != Phase::Working && !reply::is_prompt(a)) {
+                agents::stop(claude, id)?;
+            }
         }
         result
     })();

@@ -236,3 +236,30 @@ fn a_past_session_continues_in_the_background_once() {
     listing(r#"[{"id":"b1","sessionId":"s1","cwd":"/","kind":"background"}]"#);
     assert!(answer.send(&claude, Some(&past)).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_message_waits_until_the_agent_has_ended() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let claude = dir.path().join("claude");
+    let list = r#"[{"id":"a1","sessionId":"s1","cwd":"/","state":"done","pid":1,"kind":"background"}]"#;
+    fs::write(dir.path().join("list"), list).unwrap();
+    // `claude stop` returns before the process is gone, and a session that still runs is copied.
+    let script = format!(
+        r#"#!/bin/sh
+cd '{}'
+case $1 in
+agents) cat list; [ ! -f ended ] || mv ended list ;;
+stop) sed 's/"pid":1,//' list > ended ;;
+*) grep -q pid list && echo 'backgrounded · copy' || echo 'backgrounded · a1' ;;
+esac
+"#,
+        dir.path().display()
+    );
+    fs::write(&claude, script).unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    let agent = agents::list(&claude).unwrap().remove(0);
+    let answer = press(&mut Reply::new("x", &agent, "").unwrap(), "go on\n").unwrap();
+    answer.send(&claude, None).unwrap();
+}
