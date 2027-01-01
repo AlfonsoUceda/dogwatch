@@ -2373,7 +2373,8 @@ fn comments_on_lines_of_the_diff_and_sends_them() {
     assert!(text.lines().nth(at + 1).unwrap().contains("▌ Why q?"), "{text}");
     assert!(text.lines().nth(at + 2).unwrap().contains("▌ Say█"), "{text}");
     s.press(KeyCode::Enter);
-    assert!(s.last_row().starts_with("1 comment   s send"), "{}", s.text());
+    assert!(s.last_row().ends_with("enter edit   ↑↓ line   v mark from here   esc let go"));
+    assert!(s.last_row().starts_with("1 comment   s send"));
 
     // One comment is about one file. The next one is further down.
     s.press(KeyCode::Right);
@@ -2450,7 +2451,7 @@ fn comments_follow_the_code_while_the_agent_works() {
     s.change(|c| drop(c.files.remove(0)));
     let text = s.text();
     assert!(text.contains("On src/refund.rs, which has no changes any more:"), "{text}");
-    assert!(s.last_row().contains("enter edit comment"));
+    assert!(s.last_row().contains("enter edit"));
     s.press(KeyCode::Enter);
     s.write("!");
     s.press(KeyCode::Enter);
@@ -2471,4 +2472,22 @@ fn a_long_comment_stays_in_view_in_a_small_window() {
         s.write(&"word ".repeat(60));
         assert!(s.text().contains('█'), "{}", s.text());
     }
+}
+
+#[test]
+fn comments_for_a_working_agent_wait_in_line() {
+    let mut s = Screen::with_changes(100, 30);
+    let mut agents = s.app.agents.clone();
+    let agent = agents.iter_mut().find(|a| a.session_id.as_deref() == Some("refund")).unwrap();
+    (agent.state, agent.status) = (Some("working".into()), Some("busy".into()));
+    s.app.set_agents(Ok(agents)).unwrap();
+    s.press(KeyCode::Char('v'));
+    s.press(KeyCode::Enter);
+    s.write("Later");
+    s.press(KeyCode::Enter);
+    assert!(matches!(s.press(KeyCode::Char('s')), Action::None));
+    assert!(s.app.comments_here().is_empty());
+    s.press(KeyCode::Char('d'));
+    let text = s.text();
+    assert!(text.contains("src/refund.rs, line 8:") && text.contains("Later"), "{text}");
 }

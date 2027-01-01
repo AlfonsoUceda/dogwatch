@@ -232,7 +232,7 @@ impl App {
     /// What `enter` does in the diff, if anything.
     pub fn can_comment(&self) -> Option<&'static str> {
         if !self.has_mark() && self.comment_here().is_some() {
-            return Some("edit comment");
+            return Some("edit");
         }
         self.chosen_lines().map(|_| "comment")
     }
