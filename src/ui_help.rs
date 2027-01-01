@@ -31,6 +31,8 @@ const CONVERSATION: Keys = (
     "In a conversation",
     &[("←→", "choose a message"), ("space", "choose several"), ("v", "choose lines"), ("y", "copy")],
 );
+const CHANGES: Keys =
+    ("In its changes", &[("v", "choose lines"), ("enter", "comment on them"), ("s", "send your comments")]);
 const FIND: Keys = (
     "Find",
     &[
@@ -56,8 +58,11 @@ const MOVE: Keys = (
 
 pub fn draw(frame: &mut Frame, top: &mut usize, below: &mut usize, area: Rect) {
     let wide = area.width >= 2 * COLUMN - 1;
-    let columns: &[&[Keys]] =
-        if wide { &[&[AGENTS, CONVERSATION], &[FIND, MOVE]] } else { &[&[AGENTS, CONVERSATION, FIND, MOVE]] };
+    let columns: &[&[Keys]] = if wide {
+        &[&[AGENTS, CONVERSATION], &[CHANGES, FIND, MOVE]]
+    } else {
+        &[&[AGENTS, CONVERSATION, CHANGES, FIND, MOVE]]
+    };
     let mut columns: Vec<Vec<Line>> = columns.iter().map(|groups| column(groups)).collect();
     // The signs are below the longest column.
     let keys = columns.iter().map(Vec::len).max().unwrap_or(0);

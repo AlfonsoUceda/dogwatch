@@ -326,6 +326,10 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             hints(&keys)
         }
         (Dialog::Reply(reply), _) => reply::keys(reply),
+        (Dialog::Comment { comment, before }, _) => {
+            let removes = before.is_some() && comment.text.trim().is_empty();
+            hints(&[("enter", if removes { "remove" } else { "keep" }), ("esc", "cancel")])
+        }
         (Dialog::Mode { .. }, _) => hints(&[("enter", "switch"), ("↑↓", "mode"), ("esc", "cancel")]),
         (Dialog::Help { top: 0, below: 0 }, _) => hints(&[("any key", "close")]),
         (Dialog::Help { .. }, _) => hints(&[("↑↓", "scroll"), ("any other key", "close")]),
@@ -401,9 +405,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             ("tab", if s.project.is_some() { "all projects" } else { "this project" }),
             ("esc", "clear"),
         ]),
-        _ if app.reading && app.showing_changes() => {
-            hints(&[("↑↓", "scroll"), ("←→", "file"), ("tab", "list"), ("d", "conversation")])
-        }
+        _ if app.reading && app.showing_changes() => changes::keys(app),
         _ if app.history => hints(&[
             ("enter", "read"),
             ("r", "continue"),

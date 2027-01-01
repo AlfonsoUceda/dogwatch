@@ -28,11 +28,14 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
+#[path = "review.rs"]
+pub mod review;
 #[path = "select.rs"]
 pub mod select;
 #[path = "sent.rs"]
 mod sent;
 
+use review::{Choice, Comment};
 use select::{Place, Selection, Shown};
 use sent::Sent;
 
@@ -167,6 +170,12 @@ pub enum Dialog {
         skill: usize,
     },
     Reply(Box<Reply>),
+    /// Writes a comment on some lines of the diff, below them.
+    Comment {
+        comment: Box<Comment>,
+        /// What it was before, if it is not a new one.
+        before: Option<Box<Comment>>,
+    },
     /// Picks the project that an agent moves to.
     Move {
         moving: Move,
@@ -364,6 +373,16 @@ pub struct App {
     pub changes_top: usize,
     /// Set to make the view go to the next or the previous file.
     pub file_step: Option<isize>,
+    /// The first line of code on screen: the position of its file, and its own in there.
+    pub first_line: (usize, usize),
+    /// What is chosen in the changes, to comment on it.
+    choice: Option<Choice>,
+    /// Set to make the view scroll to it.
+    pub show_choice: bool,
+    /// The comments that were not sent yet, for all agents.
+    comments: Vec<Comment>,
+    /// Whether quitting was held back once because of them.
+    warned: bool,
 }
 
 /// The first words of a message, for one row of the list.
@@ -435,6 +454,11 @@ impl App {
             changes_version: 0,
             changes_top: 0,
             file_step: None,
+            first_line: (0, 0),
+            choice: None,
+            show_choice: false,
+            comments: Vec::new(),
+            warned: false,
         }
     }
 
@@ -750,6 +774,7 @@ impl App {
         if self.changes != new {
             self.changes = new;
             self.changes_version += 1;
+            self.follow_changes();
         }
     }
 
@@ -773,6 +798,9 @@ impl App {
         if self.history || self.current().is_some_and(|i| i.agent.is_none()) {
             self.say("Only agents have changes to show, not past sessions.".into());
             return;
+        }
+        if self.diff {
+            self.leave_review();
         }
         self.diff = !self.diff;
         self.reading = self.diff;
@@ -859,6 +887,7 @@ impl App {
                 Some(prompt)
             }
             Dialog::Reply(reply) if reply.typing() => Some(&mut reply.text),
+            Dialog::Comment { comment, .. } => Some(&mut comment.text),
             _ => None,
         }
     }
@@ -869,6 +898,7 @@ impl App {
         let typing = self.typing();
         self.notice.take_if(|n| !(typing && n.matters()));
         (self.follow, self.awaited) = (false, None);
+        self.warned &= key.code == KeyCode::Char('q');
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             return Ok(Action::Quit);
@@ -886,7 +916,7 @@ impl App {
             return Ok(self.dialog_key(key.code, ctrl));
         }
 
-        if let Some(action) = self.select_key(key, page) {
+        if let Some(action) = self.select_key(key, page).or_else(|| self.review_key(key, page)) {
             return Ok(action);
         }
         if self.reading && (self.asking || self.usage.is_some() || self.search.is_some()) {
@@ -914,7 +944,7 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Char('q') => return Ok(Action::Quit),
+            KeyCode::Char('q') => return Ok(self.quit()),
             KeyCode::Char('?') => self.dialog = Dialog::Help { top: 0, below: 0 },
             KeyCode::Char('/') => {
                 self.cover();
@@ -939,7 +969,12 @@ impl App {
             KeyCode::BackTab => self.choose_mode(),
             KeyCode::Esc if self.history && !self.reading => self.toggle_history()?,
             KeyCode::Esc if self.history => self.reading = false,
-            KeyCode::Esc => (self.reading, self.diff) = (false, false),
+            KeyCode::Esc => {
+                if self.diff {
+                    self.leave_review();
+                }
+                (self.reading, self.diff) = (false, false);
+            }
             KeyCode::Char('d') => self.toggle_changes(),
             KeyCode::Char('p') if !self.history => self.toggle_projects()?,
             KeyCode::Char('f') if !self.history => self.toggle_older()?,
@@ -999,7 +1034,7 @@ impl App {
             KeyCode::BackTab => self.choose_mode(),
             KeyCode::Char('c') => return Ok(self.open()),
             KeyCode::Char('?') => self.dialog = Dialog::Help { top: 0, below: 0 },
-            KeyCode::Char('q') => return Ok(Action::Quit),
+            KeyCode::Char('q') => return Ok(self.quit()),
             _ => {}
         }
         Ok(Action::None)
@@ -1017,7 +1052,7 @@ impl App {
         let today = self.now.date_naive();
         let Some(usage) = &mut self.usage else { return Ok(Action::None) };
         match code {
-            KeyCode::Char('q') => return Ok(Action::Quit),
+            KeyCode::Char('q') => return Ok(self.quit()),
             KeyCode::Char('?') => self.dialog = Dialog::Help { top: 0, below: 0 },
             KeyCode::Esc | KeyCode::Char('u') => {
                 if code == KeyCode::Char('u') || !usage.back() {
@@ -1437,6 +1472,7 @@ impl App {
                     return self.send(answer);
                 }
             },
+            Dialog::Comment { .. } => return self.comment_key(code, ctrl),
             Dialog::Logs { top, .. } => match code {
                 KeyCode::Up | KeyCode::Char('k') => *top = top.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *top = top.saturating_add(1),
@@ -1756,7 +1792,7 @@ impl App {
     /// Whether the keys go into a text field.
     fn typing(&self) -> bool {
         match &self.dialog {
-            Dialog::NewAgent { .. } | Dialog::Move { .. } => true,
+            Dialog::NewAgent { .. } | Dialog::Move { .. } | Dialog::Comment { .. } => true,
             Dialog::Reply(reply) => reply.typing(),
             Dialog::None => !self.reading && (self.asking || self.search.is_some()),
             _ => false,

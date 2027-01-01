@@ -46,8 +46,12 @@ setup)
   "$sandbox/code/shop": {"hasTrustDialogAccepted": true},
   "$sandbox/code/blog": {"hasTrustDialogAccepted": true}}}
 EOF
-    # Without this, auto mode can allow a command instead of asking about it.
-    echo '{"permissions": {"defaultMode": "default"}}' > "$sandbox/home/.claude/settings.json"
+    # Without the mode, auto mode can allow a command instead of asking about it. Claude Code does not
+    # continue a stopped agent when only the shell has the address of the model.
+    cat > "$sandbox/home/.claude/settings.json" <<EOF
+{"permissions": {"defaultMode": "default"},
+ "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:$port", "ANTHROPIC_AUTH_TOKEN": "made-up"}}
+EOF
     HOME="$sandbox/home" setsid python3 "$here/model.py" "$port" "$sandbox" > "$sandbox/model.err" 2>&1 < /dev/null &
     sleep 1
     [ ! -s "$sandbox/model.err" ] || { cat "$sandbox/model.err" >&2; exit 1; }

@@ -2329,3 +2329,146 @@ fn messages_are_read_again_only_when_the_index_changed() {
     s.app.reload().unwrap();
     assert!(s.text().contains("All done here."));
 }
+
+impl Screen {
+    /// The changes of the selected agent, which is done so that it can get a message.
+    fn with_changes(width: u16, height: u16) -> Screen {
+        let mut s = Screen::new(width, height, true, true);
+        let mut agents = s.app.agents.clone();
+        let agent = agents.iter_mut().find(|a| a.session_id.as_deref() == Some("refund")).unwrap();
+        (agent.state, agent.status, agent.waiting_for) = (Some("done".into()), None, None);
+        s.app.set_agents(Ok(agents)).unwrap();
+        assert!(s.app.show("refund").unwrap());
+        s.press(KeyCode::Char('d'));
+        let target = s.app.wanted_changes().unwrap();
+        s.app.set_changes(target, Ok(sample_changes()));
+        s
+    }
+
+    fn change(&mut self, change: impl Fn(&mut Changes)) {
+        let mut changes = sample_changes();
+        change(&mut changes);
+        let target = self.app.wanted_changes().unwrap();
+        self.app.set_changes(target, Ok(changes));
+    }
+
+    fn last_row(&mut self) -> String {
+        self.text().lines().last().unwrap().trim().to_string()
+    }
+}
+
+#[test]
+fn comments_on_lines_of_the_diff_and_sends_them() {
+    let mut s = Screen::with_changes(80, 24);
+    assert!(s.last_row().contains("v comment"));
+    s.press(KeyCode::Char('v'));
+    s.press(KeyCode::Down);
+    assert!(s.last_row().starts_with("enter comment   ↑↓ line   v mark from here"));
+    s.press_with(KeyCode::Down, KeyModifiers::SHIFT);
+    s.press(KeyCode::Enter);
+    s.write("Why q");
+    s.app.paste("?\r\nSay").unwrap();
+    let text = s.text();
+    let at = text.lines().position(|l| l.contains("round(parts.sum())")).unwrap();
+    assert!(text.lines().nth(at + 1).unwrap().contains("▌ Why q?"), "{text}");
+    assert!(text.lines().nth(at + 2).unwrap().contains("▌ Say█"), "{text}");
+    s.press(KeyCode::Enter);
+    assert!(s.last_row().starts_with("1 comment   s send"), "{}", s.text());
+
+    // One comment is about one file. The next one is further down.
+    s.press(KeyCode::Right);
+    s.press(KeyCode::Char('G'));
+    assert!(s.text().contains("line 40"));
+    s.press(KeyCode::Enter);
+    s.write("Too many");
+    assert!(s.text().contains("Too many█"));
+    s.press(KeyCode::Enter);
+
+    let Action::Reply(answer, None) = s.press(KeyCode::Char('s')) else { panic!("{}", s.text()) };
+    let expected = "I have some comments on your changes.\n\n\
+        src/refund.rs, line 9:\n> -     parts.map(round).sum()\n> +     round(parts.sum())\nWhy q?\nSay\n\n\
+        tests/refund.rs, line 40:\n> + line 40\nToo many";
+    assert_eq!((answer.session.as_str(), answer.typed.as_str()), ("refund", expected));
+    assert!(!s.text().contains("Too many") && s.app.comments_here().is_empty());
+}
+
+#[test]
+fn a_comment_can_be_edited_removed_and_left_for_later() {
+    let mut s = Screen::with_changes(80, 24);
+    s.press(KeyCode::Char('v'));
+    s.press(KeyCode::Enter);
+    s.write("First");
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("Kept what you typed"));
+    assert!(s.text().contains("Not finished"));
+    assert!(matches!(s.press(KeyCode::Char('s')), Action::None));
+    assert!(s.last_row().contains("Finish your comment first"));
+    s.press(KeyCode::Enter);
+    s.write(" one");
+    s.press(KeyCode::Enter);
+    assert!(s.text().contains("First one") && !s.text().contains("Not finished"));
+
+    // Leaving and quitting keep it.
+    s.press(KeyCode::Char('d'));
+    assert!(s.last_row().contains("Kept 1 comment"));
+    assert!(matches!(s.press(KeyCode::Char('q')), Action::None));
+    assert!(s.last_row().contains("You did not send 1 comment"));
+    s.press(KeyCode::Char('d'));
+    assert!(matches!(s.press(KeyCode::Char('q')), Action::None));
+    assert!(matches!(s.press(KeyCode::Char('q')), Action::Quit));
+
+    s.press(KeyCode::Char('v'));
+    s.press(KeyCode::Enter);
+    s.press_with(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    assert!(s.last_row().starts_with("enter remove"));
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("First one"));
+    s.press(KeyCode::Enter);
+    s.press_with(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    s.press(KeyCode::Enter);
+    assert!(s.app.comments_here().is_empty());
+    assert!(matches!(s.press(KeyCode::Char('q')), Action::Quit));
+}
+
+#[test]
+fn comments_follow_the_code_while_the_agent_works() {
+    let mut s = Screen::with_changes(80, 30);
+    s.press(KeyCode::Char('v'));
+    s.press(KeyCode::Down);
+    s.press(KeyCode::Down);
+    s.press(KeyCode::Enter);
+    s.write("Here");
+    s.change(|c| c.files[0].lines.insert(1, DiffLine::Added(7, "// new".into())));
+    let text = s.text();
+    let at = text.lines().position(|l| l.contains("Here█")).unwrap();
+    assert!(text.lines().nth(at - 1).unwrap().contains("round(parts.sum())"), "{text}");
+    s.press(KeyCode::Enter);
+
+    s.change(|c| c.files[0].lines.truncate(2));
+    assert!(s.text().contains("The code of this comment changed since:"), "{}", s.text());
+    s.press(KeyCode::Esc);
+    s.change(|c| drop(c.files.remove(0)));
+    let text = s.text();
+    assert!(text.contains("On src/refund.rs, which has no changes any more:"), "{text}");
+    assert!(s.last_row().contains("enter edit comment"));
+    s.press(KeyCode::Enter);
+    s.write("!");
+    s.press(KeyCode::Enter);
+    let Action::Reply(answer, _) = s.press(KeyCode::Char('s')) else { panic!() };
+    assert!(answer.typed.contains("line 9 before you changed it again:"), "{}", answer.typed);
+    assert!(answer.typed.ends_with("Here!"));
+}
+
+#[test]
+fn a_long_comment_stays_in_view_in_a_small_window() {
+    for (w, h) in [(60, 14), (30, 8), (120, 36)] {
+        let mut s = Screen::with_changes(w, h);
+        s.press(KeyCode::Char('v'));
+        for _ in 0..12 {
+            s.press(KeyCode::Down);
+        }
+        s.press(KeyCode::Enter);
+        s.write(&"word ".repeat(60));
+        assert!(s.text().contains('█'), "{}", s.text());
+    }
+}
