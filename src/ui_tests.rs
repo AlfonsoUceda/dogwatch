@@ -1531,7 +1531,7 @@ fn what_is_chosen_stays_in_place_while_the_conversation_grows() {
     // The wheel scrolls the conversation, and moves the selection elsewhere.
     s.mouse(MouseEventKind::ScrollDown, (50, 10));
     s.mouse(MouseEventKind::ScrollDown, (50, 10));
-    s.text();
+    assert!(s.text().contains("▌claude more"));
     assert_eq!(s.view.top, 6);
     // Choosing goes on from what is on screen.
     s.press(KeyCode::Left);
@@ -1626,6 +1626,76 @@ fn notices_go_away_on_their_own() {
     // This one waits for its end, however long that takes.
     s.app.notice = Some(Notice::ongoing("Starting…"));
     assert!(after(&mut s, 3600).contains("Starting…"));
+}
+
+#[test]
+fn chooses_several_messages_while_scrolling() {
+    let mut s = Screen::new(80, 24, true, true);
+    let numbers: Vec<&'static str> = (0..60).map(|i| &*i.to_string().leak()).collect();
+    let mut turns: Vec<Turn> = Vec::new();
+    for n in &numbers {
+        turns.extend([("assistant", *n), ("Bash", "ls")]);
+    }
+    s.say("docs", &turns);
+    s.app.show("docs").unwrap();
+    s.press(KeyCode::Enter);
+    let joined = |from: usize, to: usize| numbers[from..=to].join("\n\n");
+
+    // One message comes along with the scrolling, and the end is still followed.
+    s.press(KeyCode::Up);
+    assert!(s.text().contains("▌claude"));
+    s.press(KeyCode::PageDown);
+    s.text();
+    assert!(s.app.scroll.is_none());
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), "59");
+
+    // With a mark, the selection grows past the screen, and shrinks on the way back.
+    s.press(KeyCode::Char(' '));
+    s.press(KeyCode::Up);
+    s.press(KeyCode::Up);
+    assert!(s.text().contains("3 messages"));
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), joined(57, 59));
+    for _ in 0..3 {
+        s.press(KeyCode::PageUp);
+    }
+    let text = s.text();
+    let top = text.lines().find_map(|l| l.split("▌claude ").nth(1)).unwrap().trim().parse().unwrap();
+    assert!(top < 50, "{text}");
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), joined(top, 59));
+    s.press(KeyCode::Right);
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), joined(top + 1, 59));
+    s.press(KeyCode::Home);
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), joined(0, 59));
+
+    // Escape goes back to one message, and then to the list.
+    s.press(KeyCode::Esc);
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), "0");
+
+    // With the wheel, and a click on the last one.
+    s.press(KeyCode::Char(' '));
+    for _ in 0..20 {
+        s.mouse(MouseEventKind::ScrollDown, (50, 10));
+    }
+    let text = s.text();
+    let last = text.lines().filter_map(|l| l.split("▌claude ").nth(1)).next_back().unwrap();
+    let last: usize = last.trim().parse().unwrap();
+    assert!(last > 15, "{text}");
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), joined(0, last));
+    let (y, line) = text.lines().enumerate().filter(|(_, l)| l.contains("claude ")).nth(1).unwrap();
+    let clicked: usize = line.split("claude ").nth(1).unwrap().trim().parse().unwrap();
+    for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+        assert!(matches!(s.mouse(kind, (43, y as u16)), Action::None));
+    }
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), joined(0, clicked));
+    s.press(KeyCode::Esc);
+    s.press(KeyCode::Esc);
+    assert!(!s.app.reading && s.app.selection.is_none());
+
+    // Shift marks by itself.
+    s.press(KeyCode::Enter);
+    s.press(KeyCode::Char('G'));
+    s.press_with(KeyCode::Up, KeyModifiers::SHIFT);
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), joined(58, 59));
 }
 
 #[test]

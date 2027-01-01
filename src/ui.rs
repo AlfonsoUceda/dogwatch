@@ -267,8 +267,27 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
                         area,
                     );
                 }
-                Some(Selection::Message(_)) => {
-                    keys = vec![("←→", "message"), ("y", "copy"), ("v", "lines"), ("esc", "let go")];
+                Some(Selection::Messages { mark: Some(_), .. }) => {
+                    let chosen = app.chosen_count();
+                    let count = format!("{chosen} message{}   ", if chosen == 1 { "" } else { "s" });
+                    let mut line = vec![Span::styled(count, attention)];
+                    line.extend(hints(&[
+                        ("↑↓", "scroll to choose more"),
+                        ("←→", "one by one"),
+                        ("y", "copy"),
+                        ("esc", "only one"),
+                    ]));
+                    frame.render_widget(Line::from(fit(line, area.width as usize)), area);
+                    return;
+                }
+                Some(Selection::Messages { .. }) => {
+                    keys = vec![
+                        ("←→", "message"),
+                        ("space", "choose more"),
+                        ("y", "copy"),
+                        ("v", "lines"),
+                        ("esc", "back"),
+                    ];
                 }
                 Some(Selection::Text { .. }) if app.pressed.is_some() => {
                     return bar(frame, &[("release", "the button to copy")], area);
@@ -691,7 +710,7 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
         view.top = view.top.max(lines.end.saturating_sub(view.page)).min(lines.start);
         app.scroll = Some(view.top);
     }
-    let choosing = app.selection.is_some() || app.pressed.is_some();
+    let choosing = app.selection.is_some() && app.held || app.pressed.is_some();
     if view.top == last && app.preview.matches.is_empty() && !choosing {
         // Back at the end, so follow the conversation again.
         app.scroll = None;
@@ -1015,7 +1034,7 @@ fn help(frame: &mut Frame, area: Rect) {
         ("a", "ask about your past sessions"),
         ("u", "tokens by session and project"),
         ("tab", "switch between the two panes"),
-        ("← →  v  y", "choose a message or lines, copy it"),
+        ("space v y", "choose messages or lines, copy"),
         ("q", "quit; agents keep running"),
     ];
     // At 80x24 everything just fits.

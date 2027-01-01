@@ -272,6 +272,8 @@ pub struct App {
     pub selection: Option<Selection>,
     /// Set to make the view scroll to what is chosen.
     pub reveal: bool,
+    /// Whether the conversation stays in place for what is chosen, also when it grows.
+    pub held: bool,
     pub shown: Shown,
     /// The character where the mouse button went down, until it goes up.
     pub pressed: Option<(Place, Place)>,
@@ -330,6 +332,7 @@ impl App {
             jump: false,
             selection: None,
             reveal: false,
+            held: false,
             shown: Shown::default(),
             pressed: None,
             pointer: (0, 0),
@@ -712,7 +715,7 @@ impl App {
             return Ok(self.dialog_key(key.code, ctrl));
         }
 
-        if let Some(action) = self.select_key(key.code, ctrl, page) {
+        if let Some(action) = self.select_key(key, page) {
             return Ok(action);
         }
         if self.reading && (self.asking || self.usage.is_some() || self.search.is_some()) {
