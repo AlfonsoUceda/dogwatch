@@ -81,7 +81,7 @@ pub fn draw(frame: &mut Frame, reply: &mut Reply, area: Rect) {
             };
             bottom.push(Line::styled(hint, dim()));
         }
-        Kind::Open => bottom.extend(reply.waits.map(|why| Line::styled(why, dim()))),
+        Kind::Open => bottom.extend(reply.waits.iter().flat_map(|why| wrap(why, "", dim()))),
     }
     if reply.typing() {
         // The block at the end is the cursor.

@@ -199,7 +199,7 @@ pub struct Reply {
 pub enum Next {
     Stay,
     Close,
-    Send(Answer),
+    Send(Box<Answer>),
 }
 
 /// An answer on its way to an agent.
@@ -429,7 +429,8 @@ impl Reply {
                 if !typed.is_empty() {
                     let to = self.id.clone().map_or(To::Past, |id| To::Agent { id });
                     let when = if self.asked { When::Asked } else { When::Free };
-                    return Next::Send(Answer { session: self.session.clone(), typed, to, when });
+                    let session = self.session.clone();
+                    return Next::Send(Box::new(Answer { session, typed, to, when }));
                 }
             }
             _ => {
@@ -444,7 +445,8 @@ impl Reply {
         let output =
             json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}});
         let to = To::Hook { request, output };
-        Next::Send(Answer { session: self.session.clone(), typed: self.text.clone(), to, when: When::Asked })
+        let (session, typed) = (self.session.clone(), self.text.clone());
+        Next::Send(Box::new(Answer { session, typed, to, when: When::Asked }))
     }
 }
 

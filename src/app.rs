@@ -1454,7 +1454,7 @@ impl App {
                 }
                 Next::Send(answer) => {
                     self.dialog = Dialog::None;
-                    return self.send(answer);
+                    return self.send(*answer);
                 }
             },
             Dialog::Logs { top, .. } => match code {

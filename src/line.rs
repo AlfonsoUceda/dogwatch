@@ -332,8 +332,8 @@ impl App {
         let failed = self.line.get(&item.key).and_then(|w| w.failed.as_ref());
         let why = match (failed, phase) {
             (Some(e), _) => format!("Not sent: {e}. Press r to try again."),
-            (_, Some(Phase::Working)) => "Goes out when Claude finishes. Press r to change it.".into(),
-            (_, Some(Phase::Done)) => "Goes out in a moment. Press r to change it.".into(),
+            (_, Some(Phase::Working)) => "Sent when Claude finishes. Press r to change it.".into(),
+            (_, Some(Phase::Done)) => "Sent in a moment. Press r to change it.".into(),
             (_, Some(Phase::NeedsInput)) => "Waits until Claude has your answer and finishes.".into(),
             _ => "Not sent yet. Press r to send it.".into(),
         };
@@ -344,8 +344,8 @@ impl App {
     pub(super) fn say_why_it_waits(&mut self) {
         let Dialog::Reply(reply) = &self.dialog else { return };
         let waits = match self.agent(reply.session()).filter(|_| reply.is_message()).map(Agent::phase) {
-            Some(Phase::Working) => Some("It is working. Your message goes out when it finishes."),
-            Some(Phase::NeedsInput) => Some("It needs your answer first. Your message goes out after that."),
+            Some(Phase::Working) => Some("It is working. This waits until it is done."),
+            Some(Phase::NeedsInput) => Some("It needs your answer first. This waits."),
             _ => None,
         };
         if let Dialog::Reply(reply) = &mut self.dialog {
