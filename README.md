@@ -77,7 +77,7 @@ how many of those need you.
 the usage. In those last three, press it first to use `r` and `c` on what you are reading.
 
 An agent that is open in another terminal can be read but not written to or opened, because
-Claude Code has no way to attach to it.
+Claude Code has no way to attach to it. You can [answer what it asks](#answer-agents-that-you-start-elsewhere).
 
 ## Write to an agent
 
@@ -161,13 +161,31 @@ Press `r` on an agent that needs you:
 
 You can still answer in Claude Code, with `c`. The first answer counts.
 
-Permissions and questions with choices can be answered from the list when dogwatch started the
-agent, with `n`. It passes that agent a [hook](https://code.claude.com/docs/en/hooks#permissionrequest)
-and leaves your own Claude Code settings alone. Use `c` to answer those of other agents, and also
-to approve a plan, allow network access from the sandbox, or stop being asked about a command.
+Use `c` to approve a plan, allow network access from the sandbox, or stop being asked about a command.
 
 To deliver a typed reply, dogwatch stops the waiting agent and resumes it with your text. A
 command that the agent left running in the background, such as a dev server, ends with that.
+
+### Answer agents that you start elsewhere
+
+Permissions and questions with choices reach dogwatch through a
+[hook](https://code.claude.com/docs/en/hooks#permissionrequest). Agents that you start with `n` have it.
+To answer the ones that you start with `claude` too, in any terminal, add it to your Claude Code settings:
+
+```
+dogwatch answers on
+```
+
+Agents that are already running get it as well, from the next thing they ask. You can still answer in
+their own terminal, and the first answer counts.
+
+- **It changes one file**, `settings.json` in `~/.claude`. Everything else in it stays as it was, and
+  `dogwatch answers off` takes the hook out again.
+- **Scripts are left alone.** `claude -p`, and apps that run Claude Code without its terminal screen, work
+  as if the hook was not there.
+- **When dogwatch is closed**, Claude Code asks you as usual. What still waits when you open dogwatch can
+  be answered there.
+- **Before you uninstall dogwatch**, turn it off. If you forget, Claude Code still asks as usual.
 
 ## Group by project
 
@@ -403,6 +421,7 @@ dogwatch history login test  # past sessions containing all of these words
 dogwatch show <session> [words]
 dogwatch ask "how did I fix that login bug?"
 dogwatch archive [on|off]    # keep sessions for good, or see what is kept
+dogwatch answers [on|off]    # answer agents that you start outside dogwatch too
 dogwatch open <id>           # attach to an agent, or resume a past session
 dogwatch stop <id>
 ```
@@ -416,7 +435,8 @@ of your agents from GitHub. Its search index is a cache in your user cache direc
 that appeared in a session. Deleting it is safe.
 
 While an agent waits for you, what it wants to do is in a file in that folder too. The file is
-deleted once you answer. A message that waits in line is a file in `waiting/`, in your user data
+deleted once you answer. dogwatch changes your Claude Code settings only when you run `dogwatch answers`.
+A message that waits in line is a file in `waiting/`, in your user data
 directory, until it is sent.
 
 Asking a question is the exception: Claude Code then sends the question, and the parts of your
@@ -459,6 +479,7 @@ script, everything stays. `dogwatch archive` prints the folder, where you can de
 | `src/markdown.rs` | Draws Claude's Markdown, and keeps track of the text it came from |
 | `src/select.rs`, `src/ui_select.rs`, `src/clipboard.rs` | Choose text in a conversation, with the keys or the mouse, and copy it |
 | `src/reply.rs`, `src/ui_reply.rs` | Answer an agent: the hook, the dialog and the delivery |
+| `src/everywhere.rs` | Adds the hook to your Claude Code settings, and takes it out again |
 | `src/line.rs` | Keeps the messages that wait for an agent to finish, and sends them |
 | `src/sent.rs` | Shows a message in its conversation until the transcript has it |
 | `src/open.rs` | Opens Claude Code, attaching or resuming, so a conversation is never opened twice |

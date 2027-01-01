@@ -2740,3 +2740,25 @@ fn an_agent_that_gets_a_message_is_not_removed() {
     assert!(matches!(s.press(KeyCode::Char('y')), Action::None));
     assert!(s.text().contains("it is getting a message"));
 }
+
+#[test]
+fn an_agent_in_another_terminal_is_answered_from_here_when_its_request_arrives() {
+    let mut s = Screen::new(100, 30, true, true);
+    s.app.set_offers_answers(true);
+    assert!(s.text().contains("dogwatch answers on"), "{}", s.text());
+    let mut agents = s.app.agents.clone();
+    agents.retain(|a| a.name.as_deref() == Some("fix-refund-rounding"));
+    (agents[0].id, agents[0].state, agents[0].status) = (None, None, Some("waiting".into()));
+    s.app.set_agents(Ok(agents.clone())).unwrap();
+    assert!(s.text().contains("Go there to answer.") && s.text().contains("dogwatch answers on"));
+    s.app.set_offers_answers(false);
+    assert!(!s.text().contains("dogwatch answers on"));
+
+    let asks = serde_json::json!({"session_id": "refund", "tool_name": "Bash", "tool_input": {"command": "git push"}});
+    agents[0].request = Some(serde_json::from_value(asks).unwrap());
+    s.app.set_agents(Ok(agents)).unwrap();
+    assert!(s.text().contains("Press r to answer it here."), "{}", s.text());
+    s.press(KeyCode::Char('r'));
+    assert!(s.text().contains("Wants to run a command"), "{}", s.text());
+    assert!(matches!(s.press(KeyCode::Char('y')), Action::Reply(..)));
+}

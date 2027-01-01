@@ -184,6 +184,45 @@ fn archived_sessions_can_be_found_and_resumed_after_they_are_deleted() {
 }
 
 #[test]
+fn answers_everywhere_can_be_turned_on_and_off() {
+    use std::io::Write;
+    let w = World::new();
+    let settings = w.dir.path().join("config/settings.json");
+    let own = "{\n  \"model\": \"opus\"\n}\n";
+    fs::write(&settings, own).unwrap();
+    assert!(w.stdout(&["answers"]).starts_with("Off."));
+    assert!(w.stdout(&["answers", "on"]).starts_with("On."));
+    assert!(w.stdout(&["answers"]).starts_with("On."));
+    let text = fs::read_to_string(&settings).unwrap();
+    let hook = serde_json::from_str::<serde_json::Value>(&text).unwrap();
+    let hook = &hook["hooks"]["PermissionRequest"][0]["hooks"][0];
+
+    // Claude Code without a screen would wait for the hook, and a script that uses it would hang.
+    let args = hook["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap());
+    for entrypoint in ["sdk-cli", ""] {
+        let mut child = Command::new(hook["command"].as_str().unwrap())
+            .args(args.clone())
+            .env("CLAUDE_CODE_ENTRYPOINT", entrypoint)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ask = br#"{"session_id":"s1","tool_name":"Bash","tool_input":{}}"#;
+        let _ = child.stdin.take().unwrap().write_all(ask);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() > deadline {
+                child.kill().unwrap();
+                panic!("it waits for an answer");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    assert!(w.stdout(&["answers", "off"]).starts_with("Off."));
+    assert_eq!(fs::read_to_string(&settings).unwrap(), own);
+}
+
+#[test]
 fn a_slow_command_shows_a_spinner_in_a_terminal_only() {
     let w = World::new();
     fs::write(w.dir.path().join("slow"), "").unwrap();

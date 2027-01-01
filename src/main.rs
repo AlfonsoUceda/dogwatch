@@ -4,6 +4,7 @@ mod archive;
 mod ask;
 mod changes;
 mod clipboard;
+mod everywhere;
 mod history_tools;
 mod index;
 mod markdown;
@@ -74,6 +75,10 @@ enum Cmd {
     ///
     /// Turning it off keeps what was saved, unless you say that it can be deleted.
     Archive { switch: Option<Switch> },
+    /// Answer agents that you start outside dogwatch too; without on or off, say whether it is on
+    ///
+    /// This adds a hook to your Claude Code settings. Turning it off takes it out again.
+    Answers { switch: Option<Switch> },
     /// Attach to an agent, or resume a past session
     Open { id: String },
     /// Stop a background agent; its conversation is kept
@@ -176,6 +181,9 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Hook { folder } => {
             drop(out);
+            if !reply::is_watched(std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref()) {
+                return Ok(());
+            }
             // When Claude Code ends without a word, somebody else becomes the parent.
             #[cfg(unix)]
             let wanted = {
@@ -232,6 +240,15 @@ fn run(cli: Cli) -> Result<()> {
                     writeln!(out, "Nothing was deleted.")?;
                 }
             }
+        }
+        Cmd::Answers { switch } => {
+            let settings = everywhere::default_path(&projects()?);
+            match switch {
+                Some(Switch::On) => everywhere::turn_on(&settings)?,
+                Some(Switch::Off) => everywhere::turn_off(&settings)?,
+                None => {}
+            }
+            writeln!(out, "{}", everywhere::describe(&settings)?)?;
         }
         Cmd::Open { id } => {
             let agents = list_agents(&cli.claude)?;
