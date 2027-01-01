@@ -1,4 +1,4 @@
-//! Draws the search for the project of a new agent.
+//! Draws the search for the project that an agent starts in or moves to.
 
 use super::{bold, dim, ends, fit, plain, tail, theme};
 use crate::app::{App, Dialog};
@@ -9,14 +9,32 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
-    let Dialog::NewAgent { picker: Some(picker), .. } = &app.dialog else { return };
+    let (picker, title, note) = match &app.dialog {
+        Dialog::NewAgent { picker: Some(picker), .. } => (picker, "Project of the new agent".into(), None),
+        Dialog::Move { picker, name, moving } => {
+            let note = if moving.copy {
+                "It has a worktree of its own. A copy of it continues in the other project, and this \
+                 one stays here, stopped and with its changes."
+            } else {
+                "Its conversation goes with it. Files that it changed stay where they are."
+            };
+            (picker, format!("Move {name} to"), Some(note))
+        }
+        _ => return,
+    };
     let width = area.width as usize;
     let mut field = vec![Span::raw(format!(" {}█", tail(&picker.typed, width.saturating_sub(3))))];
     if picker.typed.is_empty() {
         field.push(Span::styled(" part of a name, or a path", dim()));
     }
     let field = ends(field, vec![], width).style(plain().bg(theme().field));
-    let mut lines = vec![Line::styled("Project of the new agent", bold(plain())), field, Line::default()];
+    let title = fit(vec![Span::styled(title, bold(plain()))], width);
+    let mut lines = vec![Line::from(title), field, Line::default()];
+    if let Some(note) = note {
+        let wrapped = textwrap::wrap(note, width.max(10));
+        lines.extend(wrapped.into_iter().map(|l| Line::styled(l.into_owned(), dim())));
+        lines.push(Line::default());
+    }
 
     let found = app.found_projects();
     let rows = (area.height as usize).saturating_sub(lines.len()).max(1);

@@ -264,7 +264,8 @@ case "$1" in
     cat "$file" ;;
 agents) cat "{root}/agents.json" ;;
 --bg) mv "{self.next}"/*.jsonl "{self.projects}" && mv "{self.next}/agents.json" "{root}" && cat "{self.next}/id" ;;
---resume) echo "backgrounded · bg${{2#agent-}}" ;;
+--resume) case "$*" in *"-- /cd "*) mv "{self.next}/agents.json" "{root}" ;; esac
+    echo "backgrounded · bg${{2#agent-}}" ;;
 esac
 ''')
         claude.chmod(0o755)
@@ -310,6 +311,11 @@ esac
         (self.projects / f"{session}.jsonl").rename(self.next / f"{session}.jsonl")
         (self.next / "agents.json").write_text(json.dumps(list(self.agents.values())))
         (self.next / "id").write_text(f"backgrounded · {self.agents[name]['id']}\n")
+
+    def prepare_move(self, name, project):
+        """Where the agent is once dogwatch has moved it."""
+        self.agents[name].update(cwd=str(self.home / "code" / project), state="working", status="idle", pid=7)
+        (self.next / "agents.json").write_text(json.dumps(list(self.agents.values())))
 
     def append(self, session, lines):
         with open(self.projects / f"{session}.jsonl", "a") as file:
@@ -450,6 +456,12 @@ class Painter:
             draw.rectangle((center, start, center + thick - 1, end), fill=color)
         elif c == "▌":
             draw.rectangle((left, top, left + w // 2 - 1, top + h - 1), fill=color)
+        elif "\u2800" <= c <= "\u28ff":
+            # The font has no braille, which the spinner is made of.
+            for bit, (column, row) in enumerate([(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (0, 3), (1, 3)]):
+                if (ord(c) - 0x2800) >> bit & 1:
+                    x, y = left + w * (0.3 + 0.4 * column), top + h * (0.27 + 0.16 * row)
+                    draw.ellipse((x - w / 9, y - w / 9, x + w / 9, y + w / 9), fill=color)
         elif c.strip() and c != "─":
             font = self.bold if cell.bold else self.regular
             draw.text((left + w / 2, top + h * 0.76), c, font=font, fill=color, anchor="ms")
@@ -700,6 +712,28 @@ def folders(clip):
     clip.happen(2.5, "both agents are working")
 
 
+def move(clip):
+    world, name = clip.world, "rename-env-vars"
+    clip.terminal.press("p")
+    clip.terminal.press("G")
+    while name not in clip.terminal.screen.display[2]:
+        clip.terminal.press(UP)
+    clip.hold(1.5)
+    clip.press("m", 2, "move this agent to another project")
+    clip.note = "type part of the name"
+    clip.type("check")
+    clip.hold(0.8)
+    world.prepare_move(name, "checkout-api")
+    clip.press("\r", 0.6, "move it", 0.2)
+    clip.happen(2.5, "it is listed in its new project, with its conversation")
+    clip.press("r", 1, "tell it what to do there")
+    clip.type("Do the same here")
+    clip.hold(0.6)
+    clip.press("\r", 0.8, "send it")
+    world.answered(name, ("user", "Do the same here"), ("Bash", "grep -rn 'env::var' src/"))
+    clip.happen(3, "it works there, and remembers what it did before")
+
+
 def prompts(clip):
     world = clip.world
     task = "Fix the failing tests"
@@ -876,7 +910,7 @@ def main():
     parser.add_argument("--fonts", type=Path, default=Path("/usr/share/fonts/truetype/jetbrains-mono"))
     parser.add_argument("--only", nargs="+", help="names of the GIFs to record, instead of all")
     args = parser.parse_args()
-    scenes = {"copy": copy, "demo": tour, "diff": diff, "folders": folders, "history": history,
+    scenes = {"copy": copy, "demo": tour, "diff": diff, "folders": folders, "history": history, "move": move,
               "projects": projects, "prompts": prompts, "pulls": pulls, "replies": replies, "skills": skills, "search": search, "usage": usage}
     with ProcessPoolExecutor() as pool:
         films = [pool.submit(film, name, scene, args.binary.resolve(), Painter(args.fonts, 22), args.out)

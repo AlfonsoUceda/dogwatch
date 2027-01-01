@@ -287,6 +287,7 @@ fn asks_a_question_and_leads_to_its_sources() {
     assert_eq!((question.as_str(), earlier.len()), ("Why were totals off?", 0));
     s.app.asking_step(&crate::ask::Step::Read("currency".into()));
     assert!(s.text().contains("Reading Fix currency totals"));
+    assert!(s.text().contains("claude ⠋ Looking…") && s.view.spinning);
     let answer = "Rounding came before the discount [session:currency]. Refunds too [session:refund].";
     s.app.finish_asking(Ok(answer.into())).unwrap();
     let text = s.text();
@@ -1103,6 +1104,97 @@ fn an_answer_that_was_not_delivered_can_be_sent_again() {
     assert!(text.contains("- stopped") && text.contains("answer, or write to continue it"), "{text}");
 }
 
+/// The conversation from a line on, without the list beside it.
+fn from_line(text: &str, start: &str) -> String {
+    let pane = text.lines().filter_map(|l| l.split('│').nth(1)).skip_while(|l| !l.contains(start));
+    pane.map(|l| format!("{}\n", l.trim())).collect()
+}
+
+#[test]
+fn a_message_shows_at_once_with_a_spinner_until_claude_answers() {
+    let mut s = Screen::new(80, 30, true, true);
+    let done = Agent { state: Some("done".into()), waiting_for: None, ..s.app.agents[0].clone() };
+    s.app.set_agents(Ok(vec![done.clone()])).unwrap();
+    assert!(!s.text().contains("Working…") && !s.view.spinning);
+    let send = |s: &mut Screen| {
+        s.press(KeyCode::Char('r'));
+        s.write("And the docs");
+        let Action::Reply(answer, None) = s.press(KeyCode::Enter) else { panic!("did not send") };
+        answer
+    };
+    let answer = send(&mut s);
+    let text = s.text();
+    assert!(
+        from_line(&text, "you    And").starts_with("you    And the docs\n\nclaude ⠋ Sending…\n"),
+        "{text}"
+    );
+    assert!(s.view.spinning && !text.contains("r write"), "{text}");
+    s.app.now += Duration::milliseconds(100);
+    assert!(s.text().contains("⠙ Sending…"));
+
+    // One that fails does not look sent, and can be sent again.
+    s.app.replied(answer, Err(anyhow::anyhow!("no")));
+    let text = s.text();
+    assert!(!text.contains("And the docs") && !text.contains("Sending…"), "{text}");
+    s.press(KeyCode::Char('r'));
+    assert!(s.text().contains("And the docs█"));
+    s.press(KeyCode::Esc);
+
+    let answer = send(&mut s);
+    s.app.replied(answer, Ok(()));
+    assert!(s.text().contains("Working…"));
+    // The transcript can have it before the agent is listed as working, and the other way around.
+    s.say("refund", &[("user", "And the docs")]);
+    let text = s.text();
+    assert!(text.matches("And the docs").count() == 1 && text.contains("Working…"), "{text}");
+    let busy = Agent { state: Some("working".into()), ..done.clone() };
+    s.app.set_agents(Ok(vec![busy])).unwrap();
+    s.say("refund", &[("assistant", "Writing them.")]);
+    assert!(s.text().contains("Working…"));
+    s.app.set_agents(Ok(vec![done])).unwrap();
+    let text = s.text();
+    assert!(text.contains("Writing them.") && !text.contains("Working…") && !s.view.spinning, "{text}");
+}
+
+#[test]
+fn a_spinner_ends_when_an_agent_never_starts_or_asks_something() {
+    let mut s = Screen::new(80, 30, true, true);
+    let done = Agent { state: Some("done".into()), waiting_for: None, ..s.app.agents[0].clone() };
+    for (later, waiting_for) in [(11, None), (1, Some("permission prompt".to_string()))] {
+        s.app.set_agents(Ok(vec![done.clone()])).unwrap();
+        s.press(KeyCode::Char('r'));
+        s.write("Go on");
+        let Action::Reply(answer, None) = s.press(KeyCode::Enter) else { panic!("did not send") };
+        s.app.replied(answer, Ok(()));
+        s.app.set_agents(Ok(vec![done.clone()])).unwrap();
+        assert!(s.text().contains("Working…"));
+        s.app.now += Duration::seconds(later);
+        let state = if waiting_for.is_some() { "blocked" } else { "failed" };
+        let agent = Agent { state: Some(state.into()), waiting_for, ..done.clone() };
+        s.app.set_agents(Ok(vec![agent])).unwrap();
+        assert!(!s.text().contains("Working…"), "{state}");
+    }
+    assert!(s.text().contains("! Waiting for permission"));
+}
+
+#[test]
+fn a_new_agent_shows_its_task_before_the_transcript_does() {
+    let mut s = Screen::new(80, 30, true, true);
+    s.press(KeyCode::Char('n'));
+    s.write("Tidy up");
+    let Action::Start(_, task) = s.press(KeyCode::Enter) else { panic!("did not start") };
+    s.app.launched(task, Ok(Some("b9".into())));
+    let mut agents = s.app.agents.clone();
+    let (id, session_id) = (Some("b9".into()), Some("tidy".into()));
+    agents.push(Agent { id, session_id, state: Some("working".into()), ..Default::default() });
+    s.app.set_agents(Ok(agents)).unwrap();
+    let text = s.text();
+    assert!(from_line(&text, "you    Tidy").starts_with("you    Tidy up\n\nclaude ⠋ Working…\n"), "{text}");
+    s.say("tidy", &[("user", "Tidy up")]);
+    let pane = from_line(&s.text(), "you ");
+    assert!(pane.matches("Tidy up").count() == 1 && pane.contains("Working…"), "{pane}");
+}
+
 #[test]
 fn enter_reads_on_the_right_and_only_c_opens_claude_code() {
     let mut s = Screen::new(80, 24, true, true);
@@ -1604,4 +1696,63 @@ fn chooses_several_messages_while_scrolling() {
     s.press(KeyCode::Char('G'));
     s.press_with(KeyCode::Up, KeyModifiers::SHIFT);
     assert_eq!(copied(s.press(KeyCode::Char('y'))), joined(58, 59));
+}
+
+#[test]
+fn m_moves_an_agent_to_another_project() {
+    let mut s = Screen::new(80, 24, true, true);
+    let home = s.with_folders(&["code/checkout-api", "infra", "code/storefront"]);
+    let mut agents = s.app.agents.clone();
+    agents.iter_mut().find(|a| a.id.as_deref() == Some("a6")).unwrap().session_id = Some("rename".into());
+    s.app.set_agents(Ok(agents)).unwrap();
+    s.press(KeyCode::End);
+    s.press(KeyCode::Char('m'));
+    let text = s.text();
+    assert!(
+        text.contains("Move rename-env-vars to") && text.contains("Its conversation goes with it"),
+        "{text}"
+    );
+    // It is done, so there is nothing to interrupt.
+    s.write("store");
+    let Action::Move(moving, to) = s.press(KeyCode::Enter) else { panic!("{}", s.text()) };
+    assert_eq!((moving.interrupts, moving.copy, to), (false, false, format!("{home}/code/storefront")));
+    s.app.moved(&format!("{home}/code/storefront"), Ok(crate::relocate::Moved::There));
+    assert!(s.text().contains("Moved to storefront. Press r"), "{}", s.text());
+
+    // The first agent waits for a permission, and its own project is no choice.
+    s.press(KeyCode::Home);
+    s.press(KeyCode::Char('m'));
+    let found: Vec<_> = s.app.found_projects().into_iter().map(|p| p.path).collect();
+    assert_eq!(found[0], format!("{home}/code/storefront"), "last used first: {found:?}");
+    assert!(found.contains(&format!("{home}/infra")), "{found:?}");
+    assert!(!found.contains(&format!("{home}/code/checkout-api")), "{found:?}");
+    s.write("~/code/checkout-api");
+    assert!(s.app.found_projects().is_empty());
+    assert!(matches!(s.press(KeyCode::Enter), Action::None));
+    s.press_with(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    s.write("infra");
+    assert!(matches!(s.press(KeyCode::Enter), Action::None));
+    assert!(s.text().contains("Interrupt it and move it to infra?"), "{}", s.text());
+    assert!(matches!(s.press(KeyCode::Char('n')), Action::None));
+    s.press(KeyCode::Char('m'));
+    s.app.paste("infra").unwrap();
+    s.press(KeyCode::Enter);
+    assert!(matches!(s.press(KeyCode::Char('y')), Action::Move(moving, _) if moving.interrupts));
+}
+
+#[test]
+fn says_what_moving_does_to_a_worktree_and_what_cannot_move() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.with_folders(&["code/checkout-api/.claude/worktrees/fix", "infra"]);
+    s.press(KeyCode::Char('m'));
+    let text = s.text();
+    assert!(text.contains("A copy of it") && !text.contains("  checkout-api  "), "{text}");
+    s.press(KeyCode::Esc);
+    let elsewhere = s.app.items.iter().position(|i| i.name == "docs-rewrite").unwrap();
+    (0..elsewhere).for_each(|_| drop(s.press(KeyCode::Down)));
+    s.press(KeyCode::Char('m'));
+    assert!(s.text().contains("It is open in another terminal. Type /cd"), "{}", s.text());
+    s.press(KeyCode::Char('h'));
+    s.press(KeyCode::Char('m'));
+    assert!(s.text().contains("Only agents can move"), "{}", s.text());
 }

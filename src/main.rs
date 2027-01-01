@@ -12,6 +12,7 @@ mod open;
 mod projects;
 mod prompts;
 mod pulls;
+mod relocate;
 mod reply;
 mod skills;
 mod theme;

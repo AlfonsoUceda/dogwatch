@@ -37,6 +37,8 @@ const NARROW: u16 = 64;
 const STATE_TITLES: usize = 4;
 /// Below this width, reading a diff takes the whole window.
 const DIFF_ALONE: u16 = 140;
+/// How long a spinner takes for each step, in milliseconds.
+pub const SPIN: i64 = 100;
 /// Width of the speaker column in the conversation.
 pub const SPEAKER: usize = 7;
 
@@ -50,6 +52,10 @@ pub struct View {
     laid_out: Option<(u64, usize)>,
     lines: Vec<Line<'static>>,
     match_line: Option<usize>,
+    /// Whether the last of these lines has a spinner.
+    waiting: bool,
+    /// Whether a spinner is on screen, which needs drawing more often.
+    pub spinning: bool,
     changes: changes::Layout,
 }
 
@@ -63,7 +69,14 @@ pub fn bold(style: Style) -> Style {
     style.add_modifier(Modifier::BOLD)
 }
 
+/// A dot that runs around in a circle. Goes by the clock, so keys do not make it faster.
+fn spinner(app: &App) -> &'static str {
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    FRAMES[app.now.timestamp_millis().div_euclid(SPIN).rem_euclid(FRAMES.len() as i64) as usize]
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App, view: &mut View) {
+    view.spinning = false;
     app.shown.area = Rect::ZERO;
     let area = frame.area();
     frame.render_widget(Block::new().style(plain().bg(theme().background)), area);
@@ -88,7 +101,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, view: &mut View) {
         let help = matches!(app.dialog, Dialog::Help);
         if app.usage.is_some() && !help && !app.reading {
             usage_ui::narrow(frame, app, conversation);
-        } else if app.reading || app.asking || !matches!(app.dialog, Dialog::None | Dialog::Stop { .. }) {
+        } else if app.reading
+            || app.asking
+            || !matches!(app.dialog, Dialog::None | Dialog::Stop { .. } | Dialog::ConfirmMove { .. })
+        {
             right(frame, app, view, conversation);
         } else {
             list(frame, app, view, body);
@@ -200,16 +216,24 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(ends(question, keys, area.width as usize), area);
         return;
     }
+    if let Dialog::ConfirmMove { moving, to } = &app.dialog {
+        let (to, copy) = (folder(&app.short_path(to)), if moving.copy { "copy it" } else { "move it" });
+        let question = vec![Span::styled(format!("Interrupt it and {copy} to {to}?"), attention)];
+        let keys = hints(&[("y", "yes"), ("any key", "no")]);
+        frame.render_widget(ends(question, keys, area.width as usize), area);
+        return;
+    }
     if let Some(notice) = &app.notice {
         let line = fit(vec![Span::styled(notice.text.clone(), attention)], area.width as usize);
         frame.render_widget(Line::from(line), area);
         return;
     }
     let keys = match (&app.dialog, &app.search) {
-        (Dialog::NewAgent { picker: Some(_), .. }, _) => {
-            let mut keys = vec![("esc", "back")];
+        (Dialog::NewAgent { picker: Some(_), .. } | Dialog::Move { .. }, _) => {
+            let moves = matches!(app.dialog, Dialog::Move { .. });
+            let mut keys = vec![("esc", if moves { "cancel" } else { "back" })];
             if !app.found_projects().is_empty() {
-                keys.splice(0..0, [("enter", "pick"), ("↑↓", "projects")]);
+                keys.splice(0..0, [("enter", if moves { "move" } else { "pick" }), ("↑↓", "projects")]);
             }
             hints(&keys)
         }
@@ -602,7 +626,9 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     match &mut app.dialog {
         Dialog::Help => return help(frame, area),
         Dialog::Reply(reply) => return reply::draw(frame, reply, area),
-        Dialog::NewAgent { picker: Some(_), .. } => return projects::draw(frame, app, area),
+        Dialog::NewAgent { picker: Some(_), .. } | Dialog::Move { .. } => {
+            return projects::draw(frame, app, area);
+        }
         Dialog::NewAgent { prompt, dir, saved, .. } => {
             let (prompt, dir, saved) = (prompt.clone(), dir.clone(), saved.clone());
             let below = new_agent(frame, &prompt, &app.short_path(&dir), &saved, area);
@@ -649,6 +675,7 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     if view.laid_out != Some((app.preview_version, width)) {
         let laid_out = conversation(app, item, width);
         (view.lines, rows, view.match_line) = (laid_out.0, Some(laid_out.1), laid_out.2);
+        view.waiting = app.progress().is_some();
         view.laid_out = Some((app.preview_version, width));
     }
     let mut above = 3;
@@ -690,7 +717,13 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     }
     app.shown.top = view.top;
     let shown: Vec<Line> = view.lines.iter().skip(view.top).take(view.page).cloned().collect();
+    let end = shown.len();
     frame.render_widget(Paragraph::new(shown), area);
+    if view.waiting && view.top == last && end > 0 {
+        view.spinning = true;
+        let place = Rect::new(area.x + SPEAKER as u16, area.y + end as u16 - 1, 1, 1);
+        frame.render_widget(Span::styled(spinner(app), Style::new().fg(theme().working)), place);
+    }
     select::draw(frame, app);
 }
 
@@ -710,7 +743,8 @@ fn conversation(
     let mut rows = Vec::new();
     let mut match_line = None;
     let mut previous = None;
-    for m in &app.preview.messages {
+    let unsaved = app.unsaved();
+    for m in app.preview.messages.iter().chain(&unsaved) {
         if previous.is_some() && !(previous == Some(Role::Tool) && m.role == Role::Tool) {
             lines.push(Line::default());
             rows.push(None);
@@ -761,11 +795,24 @@ fn conversation(
             );
         }
     }
-    if lines.is_empty() {
+    if unsaved.is_some() {
+        // It has no place in the transcript yet, so it cannot be chosen.
+        rows.iter_mut().for_each(|row| _ = row.take_if(|r| r.message == i64::MAX));
+    }
+    let progress = app.progress();
+    if let Some(what) = progress {
+        if !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        let claude = Span::styled(format!("{:<SPEAKER$}", "claude"), bold(Style::new().fg(t.done)));
+        // The view draws the spinner itself in the space before the text.
+        lines.push(Line::from(fit(vec![claude, Span::styled(format!("  {what}"), dim())], width)));
+    } else if lines.is_empty() {
         lines.push(Line::styled("No conversation to show yet.", dim()));
     }
 
-    if item.group == Group::NeedsYou {
+    // An answer that is on its way needs nothing more from you.
+    if progress.is_none() && item.group == Group::NeedsYou {
         let away = item.agent.as_ref().is_some_and(|a| a.id.is_none());
         let what = if away {
             ["It is open in another terminal.", "Go there to answer."]
@@ -807,6 +854,7 @@ fn wrapped<'a>(text: &'a str, options: &textwrap::Options<'a>) -> Vec<(Cow<'a, s
 
 /// The questions and answers, with the field for the next question below them.
 fn questions(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
+    view.spinning = app.ask.running();
     let t = theme();
     let width = area.width as usize;
     let ask = &app.ask;
@@ -855,7 +903,8 @@ fn questions(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
                     add("", t.dim, words(&fit_text(step, room), dim()));
                 }
                 let now = if e.steps.is_empty() { "Starting…" } else { "Looking…" };
-                add("claude", t.done, words(now, dim()));
+                let sign = Span::styled(spinner(app), Style::new().fg(t.working));
+                add("claude", t.done, vec![vec![sign, Span::styled(format!(" {now}"), dim())]]);
             }
             Some(Ok(answer)) => {
                 let rows = markdown::rows(&answer.text, room, plain());
@@ -976,9 +1025,9 @@ fn help(frame: &mut Frame, area: Rect) {
         ("d", "what an agent changed; ←→ by file"),
         ("o", "open its pull request in a browser"),
         ("r", "answer, or write to continue it"),
-        ("l", "show an agent's logs"),
         ("c", "Claude Code; ctrl+z comes back"),
-        ("x", "stop an agent, asks first"),
+        ("l  x", "show an agent's logs, or stop it"),
+        ("m", "move an agent to another project"),
         ("n", "new agent; tab project, / skills"),
         ("/", "search every conversation"),
         ("h", "past sessions; ←→ by day"),
