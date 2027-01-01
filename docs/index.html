@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dogwatch: watch over your Claude Code agents from the terminal</title>
+<meta name="description" content="A free, open source terminal app that shows which Claude Code agents need you, lets you answer them from one list, and searches all your past sessions.">
+<meta name="theme-color" content="#ffc45c">
+<meta property="og:type" content="website">
+<meta property="og:title" content="dogwatch">
+<meta property="og:description" content="Watch over your Claude Code agents from the terminal.">
+<meta property="og:url" content="https://alfonsouceda.github.io/dogwatch/">
+<meta property="og:image" content="https://alfonsouceda.github.io/dogwatch/site/social.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://alfonsouceda.github.io/dogwatch/">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preload" href="site/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face{font-family:"JetBrains Mono";src:url(site/jetbrains-mono.woff2) format("woff2");font-weight:100 800;font-display:swap}
+:root{color-scheme:dark;--night:#10161f;--field:#1a2434;--rule:#33435a;--text:#d5dde8;--dim:#a9b8cc;--amber:#ffc45c;--mono:"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:24px}
+body{margin:0;background:var(--night);color:var(--text);font:17px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:var(--mono);line-height:1.15;margin:0;text-wrap:balance;letter-spacing:-.03em}
+h2{font-size:clamp(26px,3.4vw,38px);font-weight:700}
+p{margin:0;max-width:62ch}
+a{color:inherit;text-underline-offset:4px}
+:focus-visible{outline:3px solid currentColor;outline-offset:3px}
+code,kbd{font-family:var(--mono);font-size:.9em;font-variant-ligatures:none}
+kbd{background:var(--amber);color:var(--night);border-radius:5px;padding:2px 8px;font-weight:700;white-space:nowrap}
+img{display:block;width:100%;height:auto}
+.in{width:min(1180px,100% - clamp(32px,9vw,120px));margin-inline:auto}
+
+.hero{background:var(--amber);color:var(--night);padding-bottom:clamp(90px,15vw,210px);overflow:hidden}
+nav{display:flex;flex-wrap:wrap;gap:0 26px;align-items:center;padding-block:14px;font-weight:600}
+nav b{font:800 20px var(--mono);margin-right:auto;letter-spacing:-.03em}
+nav a{display:inline-flex;align-items:center;min-height:44px;text-decoration:none}
+nav a:hover{text-decoration:underline}
+.top{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:clamp(20px,4vw,56px);align-items:center;padding-top:clamp(12px,2vw,28px)}
+h1{font-size:clamp(34px,5.1vw,66px);font-weight:800;line-height:1.04;letter-spacing:-.05em}
+.lead{font-size:clamp(18px,1.7vw,21px);line-height:1.5;margin:22px 0 28px;max-width:44ch}
+.dog{width:100%;display:block}
+.cmd{display:flex;align-items:stretch;background:var(--night);color:var(--text);border-radius:10px;overflow:hidden;max-width:690px}
+.cmd code{flex:1;padding:15px 18px;font-size:15px;line-height:1.55;overflow-wrap:anywhere}
+.cmd span{white-space:nowrap}
+.cmd button{flex:none;width:84px;border:0;background:#22314a;color:#fff;font:600 15px system-ui,sans-serif;cursor:pointer}
+.cmd button:hover{background:#33435a}
+.cmd button:focus-visible{outline-offset:-5px}
+.small{font-size:15px;margin-top:12px}
+
+.show{margin-top:calc(-1*clamp(60px,11vw,160px));position:relative}
+.rec{position:relative;border:1px solid var(--rule);border-radius:12px;overflow:hidden;background:var(--night)}
+.rec canvas{position:absolute;inset:0;width:100%;height:100%}
+.show .rec{max-width:960px;margin-inline:auto;box-shadow:0 24px 60px #0009}
+.under{max-width:960px;margin:12px auto 0;display:flex;flex-wrap:wrap;gap:4px 20px;align-items:center;justify-content:space-between;color:var(--dim);font-size:15px}
+.under button{min-height:44px;padding:0 16px;border:1px solid var(--rule);border-radius:8px;background:none;color:var(--text);font:inherit;cursor:pointer}
+.under button:hover{background:var(--field)}
+
+.feat{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,7fr);gap:clamp(24px,5vw,64px);align-items:center;padding-block:clamp(36px,4.5vw,60px)}
+.key{display:grid;place-items:center;width:72px;height:72px;margin-bottom:24px;background:var(--amber);color:var(--night);border-radius:14px;font:800 38px/1 var(--mono);box-shadow:0 6px 0 #b07c22}
+.feat p kbd{background:none;color:var(--text);padding:0}
+.feat p{margin-top:16px;color:var(--dim)}
+.feats{padding-top:clamp(40px,6vw,80px)}
+
+.more{background:var(--field);padding-block:clamp(48px,7vw,88px)}
+dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:28px clamp(28px,4vw,56px);margin:36px 0 0}
+dt{display:flex;gap:12px;align-items:baseline;font-weight:650;font-size:18px}
+dd{margin:8px 0 0;color:var(--dim)}
+
+.data{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:24px clamp(24px,5vw,72px);padding-block:clamp(48px,7vw,88px)}
+.data p+p{margin-top:16px}
+
+.get{background:var(--amber);color:var(--night);padding-block:clamp(48px,7vw,88px)}
+.get .in{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:24px clamp(24px,5vw,72px)}
+.get ul{margin:0;padding-left:1.2em}
+.get .cmd{margin:22px 0}
+.get p+p{margin-top:14px}
+footer{padding-block:28px 40px;color:var(--dim);font-size:15px;display:flex;flex-wrap:wrap;gap:0 26px;align-items:center}
+footer span{margin-right:auto}
+footer a{display:inline-flex;align-items:center;min-height:44px}
+
+@media(max-width:760px){
+.top,.feat,.data,.get .in{grid-template-columns:minmax(0,1fr)}
+.dog{width:min(62vw,300px);margin:0 auto;order:-1}
+.cmd code{font-size:14px;padding:13px 14px}
+.key{width:56px;height:56px;font-size:30px;margin-bottom:20px}
+nav{gap:0 18px;font-size:16px}
+}
+</style>
+</head>
+<body>
+<header class="hero">
+  <div class="in">
+    <nav aria-label="Main">
+      <b>dogwatch</b>
+      <a href="#features">Features</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/AlfonsoUceda/dogwatch">GitHub</a>
+    </nav>
+    <div class="top">
+      <div>
+        <h1>Know which agent needs&nbsp;you</h1>
+        <p class="lead">dogwatch watches over your Claude Code agents from the terminal: the ones running now, and every past session, searchable across all your projects.</p>
+        <div class="cmd"><code><span>cargo install</span> <span>--locked</span> <span>--git</span> https://github.com/<wbr>AlfonsoUceda/<wbr>dogwatch</code><button type="button">Copy</button></div>
+        <p class="small">Free and open source, for macOS and Linux. <a href="#install">What you need first</a></p>
+      </div>
+      <svg class="dog" viewBox="15 17 226 222" aria-hidden="true"><path fill="#10161f" d="M99.97 20.19L99.36 19.71L98.66 19.35L97.90 19.15L97.12 19.09L96.34 19.18L95.60 19.43L94.92 19.81L94.32 20.32L93.84 20.94L93.48 21.64L93.27 22.39L83.31 78.86L83.25 79.63L83.33 80.39L83.57 81.12L83.93 81.79L84.42 82.39L163.50 161.47L164.08 161.95L164.74 162.31L165.46 162.54L166.21 162.64L166.97 162.59L225.67 153.12L226.47 152.90L227.21 152.52L227.86 152.00L237.77 142.09L238.27 141.48L238.64 140.79L238.87 140.04L238.95 139.26L238.95 118.98L238.88 118.24L238.67 117.52L238.33 116.85L237.88 116.26L237.32 115.76L236.68 115.38L235.98 115.12L183.56 101.08L183.18 100.93L182.83 100.71L182.54 100.43L163.67 77.79L163.15 77.27L162.54 76.85L161.87 76.55L133.57 67.12L133.19 66.95L132.85 66.69L132.57 66.38L100.48 20.78ZM147.44 94.27L164.77 103.75L165.06 104.11L165.15 104.32L165.20 104.77L165.08 105.21L164.80 105.58L164.62 105.71L151.16 110.49L150.67 110.55L150.20 110.42L149.83 110.11L149.60 109.68L145.71 95.65L145.67 95.18L145.81 94.74L146.12 94.39L146.53 94.17L146.99 94.13Z"/><path fill="#fff6e2" d="M156.53 171.33L156.97 170.68L157.12 169.91L156.97 169.15L156.53 168.50L80.77 92.74L80.13 92.31L79.37 92.15L78.61 92.30L77.96 92.72L77.52 93.35L71.35 107.52L71.23 107.90L71.22 108.69L71.52 109.43L71.77 109.73L143.84 181.75L144.18 181.93L144.95 182.09L145.71 181.93L146.36 181.50Z"/><path fill="#10161f" d="M17.39 231.32L17.14 232.07L17.05 232.85L17.12 233.64L17.34 234.40L17.71 235.11L18.20 235.72L18.81 236.23L19.51 236.60L20.27 236.84L21.05 236.91L89.29 236.91L90.07 236.84L90.82 236.61L91.51 236.24L92.12 235.74L135.12 192.74L135.62 192.14L135.98 191.44L136.21 190.69L136.29 189.91L136.21 189.13L135.98 188.38L135.62 187.69L135.12 187.09L70.70 122.67L70.10 122.18L69.42 121.81L68.68 121.58L67.90 121.50L67.13 121.57L66.39 121.79L65.70 122.15L65.09 122.63L64.59 123.22L64.21 123.90Z"/><path fill="#fff6e2" d="M234.95 209.91L234.89 209.33L234.72 208.77L234.44 208.25L234.07 207.79L233.61 207.42L233.09 207.14L232.53 206.97L231.95 206.91L169.95 206.91L169.36 206.97L168.80 207.14L168.28 207.42L167.82 207.79L167.45 208.25L167.17 208.77L167.00 209.33L166.95 209.91L166.95 233.91L167.00 234.50L167.17 235.06L167.45 235.58L167.82 236.03L168.28 236.41L168.80 236.69L169.36 236.86L169.95 236.91L231.95 236.91L232.53 236.86L233.09 236.69L233.61 236.41L234.07 236.03L234.44 235.58L234.72 235.06L234.89 234.50L234.95 233.91Z"/></svg>
+    </div>
+  </div>
+</header>
+
+<main>
+  <div class="in show">
+    <div class="rec"><img src="demo.gif" width="1084" height="798" alt="Watching an agent work, going to another one that needs an answer, searching past sessions and showing token usage"></div>
+    <div class="under"><span>The real app, with made-up sessions.</span><button type="button" id="pause" hidden>Pause recordings</button></div>
+  </div>
+
+  <div class="in feats" id="features">
+    <section class="feat">
+      <div>
+        <div class="key" aria-hidden="true">r</div>
+        <h2>Answer without leaving the list</h2>
+        <p>Agents waiting for you come first. Press <kbd>r</kbd> to allow a command, pick an option or send a reply.</p>
+        <p>Permissions and choices can be answered here for the agents you start from dogwatch. For the others, <kbd>c</kbd> opens Claude Code and <code>ctrl+z</code> brings you back.</p>
+      </div>
+      <div class="rec"><img loading="lazy" src="replies.gif" width="1084" height="798" alt="Allowing a push, choosing an option, refusing a command with a reason and replying to a question, all from the list"></div>
+    </section>
+    <section class="feat">
+      <div>
+        <div class="key" aria-hidden="true">/</div>
+        <h2>Find that old conversation</h2>
+        <p>Press <kbd>/</kbd> and type a few words. dogwatch searches the full text of your past sessions and opens each one at the match, ready to continue.</p>
+        <p>Or press <kbd>a</kbd> and ask “how did I fix that login bug?”. The answer lists the sessions it comes from.</p>
+      </div>
+      <div class="rec"><img loading="lazy" src="search.gif" width="1084" height="798" alt="Typing “session cookie”, stepping through the highlighted matches, then searching for “rounding”"></div>
+    </section>
+    <section class="feat">
+      <div>
+        <div class="key" aria-hidden="true">d</div>
+        <h2>See what they changed</h2>
+        <p>Press <kbd>d</kbd> for the git branch and diff of an agent’s folder. It follows the agent as it works, with its commits and the edits it has not committed yet.</p>
+      </div>
+      <div class="rec"><img loading="lazy" src="diff.gif" width="1084" height="798" alt="The diff of an agent growing while it fixes a rounding mistake, adds a test and commits"></div>
+    </section>
+    <section class="feat">
+      <div>
+        <div class="key" aria-hidden="true">o</div>
+        <h2>Follow their pull requests</h2>
+        <p>Each agent shows whether its pull request is open, passing its checks or merged. Press <kbd>o</kbd> to open it in your browser.</p>
+        <p>This uses GitHub’s <code>gh</code> command. Everything else works without it.</p>
+      </div>
+      <div class="rec"><img loading="lazy" src="pulls.gif" width="1084" height="798" alt="An agent opening a pull request, its checks passing, and the one of another agent being merged"></div>
+    </section>
+    <section class="feat">
+      <div>
+        <div class="key" aria-hidden="true">u</div>
+        <h2>Know where your tokens go</h2>
+        <p>Press <kbd>u</kbd> for the tokens used by each session and each project, including the work of subagents.</p>
+      </div>
+      <div class="rec"><img loading="lazy" src="usage.gif" width="1084" height="798" alt="Moving through the tokens used by each session, by each project, and by the sessions of one project"></div>
+    </section>
+  </div>
+
+  <section class="more">
+    <div class="in">
+      <h2>One key away</h2>
+      <dl>
+        <div><dt><kbd>n</kbd> Start an agent</dt><dd>From a new prompt, one you saved or a skill, in any of your projects.</dd></div>
+        <div><dt><kbd>p</kbd> Group by project</dt><dd>Projects where an agent needs you come first.</dd></div>
+        <div><dt><kbd>m</kbd> Move an agent</dt><dd>Send it to another project, along with its conversation.</dd></div>
+        <div><dt><kbd>shift+tab</kbd> Switch the mode</dt><dd>Manual, accept edits, plan or auto, without interrupting the agent.</dd></div>
+        <div><dt><kbd>y</kbd> Copy</dt><dd>Take a message, several of them or a few lines. Dragging the mouse works too.</dd></div>
+        <div><dt><kbd>h</kbd> Browse your history</dt><dd>Past sessions by day, on a screen of their own.</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="in data">
+    <h2>Your history stays with you</h2>
+    <div>
+      <p>dogwatch reads the transcripts that Claude Code already keeps on your computer. Its search index stays there too, readable only by you.</p>
+      <p>It makes no network requests of its own. <code>gh</code> reads your pull requests from GitHub if you have it, and asking your history a question sends it, with the parts Claude reads, to Claude through your own Claude Code.</p>
+      <p><a href="https://github.com/AlfonsoUceda/dogwatch#your-data">Everything it reads and keeps</a></p>
+    </div>
+  </section>
+
+  <section class="get" id="install">
+    <div class="in">
+      <h2>Install dogwatch</h2>
+      <div>
+        <p>You need:</p>
+        <ul>
+          <li><a href="https://code.claude.com/docs/en/agent-view">Claude Code</a> with background agents</li>
+          <li>Rust 1.89 or later</li>
+          <li>a C compiler, for the bundled SQLite</li>
+        </ul>
+        <div class="cmd"><code><span>cargo install</span> <span>--locked</span> <span>--git</span> https://github.com/<wbr>AlfonsoUceda/<wbr>dogwatch</code><button type="button">Copy</button></div>
+        <p>Then run <code><b>dogwatch</b></code>, and press <code><b>?</b></code> for all the keys.</p>
+        <p>This is an early version. So far its agent commands have only been tested with a stand-in for Claude Code, so please <a href="https://github.com/AlfonsoUceda/dogwatch/issues">open an issue</a> if something is off.</p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="in">
+  <span>dogwatch is an independent project, not made by Anthropic.</span>
+  <a href="https://github.com/AlfonsoUceda/dogwatch#readme">Documentation</a>
+  <a href="https://github.com/AlfonsoUceda/dogwatch/blob/main/LICENSE">MIT licence</a>
+</footer>
+
+<script>
+for (const button of document.querySelectorAll('.cmd button')) {
+  button.onclick = async () => {
+    const code = button.previousElementSibling;
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      button.textContent = 'Copied';
+      setTimeout(() => { button.textContent = 'Copy'; }, 2000);
+    } catch {
+      getSelection().selectAllChildren(code);
+    }
+  };
+}
+
+// A GIF cannot be paused, so a still of it goes on top. Starts paused for reduced motion.
+const pause = document.getElementById('pause');
+const recordings = document.querySelectorAll('.rec img');
+let paused = matchMedia('(prefers-reduced-motion: reduce)').matches;
+function still(img) {
+  const cover = img.nextElementSibling;
+  if (!paused) { cover?.remove(); return; }
+  if (cover || !img.complete || !img.naturalWidth) return;
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  canvas.setAttribute('aria-hidden', 'true');
+  canvas.getContext('2d').drawImage(img, 0, 0);
+  img.after(canvas);
+}
+function update() {
+  pause.textContent = paused ? 'Play recordings' : 'Pause recordings';
+  recordings.forEach(still);
+}
+recordings.forEach(img => img.addEventListener('load', () => still(img)));
+pause.onclick = () => { paused = !paused; update(); };
+pause.hidden = false;
+update();
+</script>
+</body>
+</html>
