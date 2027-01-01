@@ -593,6 +593,41 @@ def pulls(clip):
     clip.press("o", 3, "open the pull request in your browser")
 
 
+def pick_project(clip):
+    """Picks the project of the selected agent, which is the second one in the list."""
+    clip.press("\t", 0.8, "pick the project")
+    clip.press(DOWN, 0.6)
+    clip.press("\r", 1)
+
+
+def folders(clip):
+    world = clip.world
+    (world.home / "code" / "loyalty-app").mkdir()
+    clip.hold(1)
+    clip.press("n", 1, "start a new agent")
+    clip.type("Fix the broken links")
+    clip.hold(0.6)
+    clip.press("\t", 2, "pick its project, the last used come first")
+    clip.note = "type part of the name"
+    clip.type("hand")
+    clip.hold(1)
+    clip.press("\r", 1.5, "pick it")
+    world.prepare_agent("fix-broken-links", "handbook", ("user", "Fix the broken links"),
+                        ("Bash", "npx linkinator docs/"))
+    clip.press("\r", 1.2, "start it", 1)
+    clip.happen(1.5, "the agent is working there")
+    clip.press("n", 0.8, "start another one")
+    clip.type("Set up the tests")
+    clip.press("\t", 1, "in a project without any sessions yet")
+    clip.note = "type or paste its path"
+    clip.type("~/code/loyalty-app")
+    clip.hold(1)
+    clip.press("\r", 1.5, "pick it")
+    world.prepare_agent("set-up-tests", "loyalty-app", ("user", "Set up the tests"), ("Bash", "ls"))
+    clip.press("\r", 1.2, "start it", 1)
+    clip.happen(2.5, "both agents are working")
+
+
 def prompts(clip):
     world = clip.world
     task = "Fix the failing tests"
@@ -610,7 +645,7 @@ def prompts(clip):
     clip.hold(0.6)
     clip.press(SAVE, 2, "save it for next time")
     world.prepare_agent("fix-failing-tests", "checkout-api", ("user", task), ("Bash", "cargo test"))
-    clip.press("\t", 1.2, "pick the project")
+    pick_project(clip)
     clip.press("\r", 1.2, "start it", 1)
     clip.happen(1.5, "the agent is working")
 
@@ -623,7 +658,7 @@ def prompts(clip):
     clip.note = "add details if you like"
     clip.type(" in search")
     clip.hold(0.6)
-    clip.press("\t", 1.2, "pick the project")
+    pick_project(clip)
     world.prepare_agent("fix-search-tests", "storefront", ("user", task + " in search"),
                         ("Bash", "npm test -- search"))
     clip.press("\r", 1.2, "start it", 1)
@@ -634,7 +669,7 @@ def skills(clip):
     world = clip.world
     clip.hold(1)
     clip.press("n", 1.2, "start a new agent")
-    clip.press("\t", 1.2, "pick the project")
+    pick_project(clip)
     clip.press("/", 2, "/ lists your skills and the project's", 0.8)
     for _ in range(3):
         clip.press(DOWN, 0.6, "go through them")
@@ -767,12 +802,13 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--fonts", type=Path, default=Path("/usr/share/fonts/truetype/jetbrains-mono"))
+    parser.add_argument("--only", nargs="+", help="names of the GIFs to record, instead of all")
     args = parser.parse_args()
-    scenes = {"demo": tour, "diff": diff, "history": history, "projects": projects, "prompts": prompts,
+    scenes = {"demo": tour, "diff": diff, "folders": folders, "history": history, "projects": projects, "prompts": prompts,
               "pulls": pulls, "replies": replies, "skills": skills, "search": search, "usage": usage}
     with ProcessPoolExecutor() as pool:
         films = [pool.submit(film, name, scene, args.binary.resolve(), Painter(args.fonts, 22), args.out)
-                 for name, scene in scenes.items()]
+                 for name, scene in scenes.items() if not args.only or name in args.only]
         for done in films:
             done.result()
 

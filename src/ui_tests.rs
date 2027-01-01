@@ -10,6 +10,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::fs;
+use std::path::Path;
 
 struct Screen {
     _dir: tempfile::TempDir,
@@ -103,6 +104,21 @@ impl Screen {
         for c in text.chars() {
             self.press(KeyCode::Char(c));
         }
+    }
+
+    /// Makes folders in a home directory that exists, for the first agents to be in. Returns it.
+    fn with_folders(&mut self, folders: &[&str]) -> String {
+        let home = self._dir.path().canonicalize().unwrap().join("home");
+        let mut agents = self.app.agents.clone();
+        for (i, folder) in folders.iter().enumerate() {
+            fs::create_dir_all(home.join(folder)).unwrap();
+            agents[i].cwd = home.join(folder).to_str().unwrap().into();
+        }
+        let home = home.to_str().unwrap().to_string();
+        (self.app.home, self.app.launch_dir) = (home.clone(), home.clone());
+        self.app.set_agents(Ok(agents)).unwrap();
+        self.press(KeyCode::Home);
+        home
     }
 
     fn highlighted(&self) -> Vec<String> {
@@ -319,11 +335,14 @@ fn stop_asks_first_and_keeps_its_target() {
 #[test]
 fn new_agent_prompt_is_passed_as_text() {
     let mut s = Screen::new(80, 24, true, true);
+    let home = s.with_folders(&["code/checkout-api"]);
     s.press(KeyCode::Char('n'));
     assert!(matches!(s.press(KeyCode::Enter), Action::None));
     s.write("--help ");
     s.app.paste("two\nlines").unwrap();
-    s.press(KeyCode::Tab);
+    for key in [KeyCode::Tab, KeyCode::Down, KeyCode::Enter] {
+        s.press(key);
+    }
     assert!(s.text().contains("in ~/code/checkout-api"));
     let Action::Start(command, _) = s.press(KeyCode::Enter) else { panic!("did not start") };
     let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
@@ -331,7 +350,91 @@ fn new_agent_prompt_is_passed_as_text() {
     assert_eq!((first, prompt), ("--bg", "--help two lines"));
     let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
     assert_eq!(settings["hooks"]["PermissionRequest"][0]["hooks"][0]["args"][0], "hook");
-    assert_eq!(command.get_current_dir().unwrap().to_str(), Some("/home/me/code/checkout-api"));
+    assert_eq!(command.get_current_dir().unwrap(), Path::new(&home).join("code/checkout-api"));
+}
+
+#[test]
+fn picks_the_project_of_a_new_agent() {
+    let mut s = Screen::new(80, 24, true, true);
+    let home = s.with_folders(&["code/checkout-api", "infra", "code/storefront", "old/storefront"]);
+    fs::create_dir_all(format!("{home}/code/brand new")).unwrap();
+    let list = |s: &mut Screen| {
+        let text = s.text();
+        let right = text.lines().skip(5).map(|l| l.split('│').nth(1).unwrap_or("").trim().to_string());
+        right.take_while(|l| !l.is_empty()).collect::<Vec<_>>()
+    };
+    s.press(KeyCode::Char('n'));
+    s.write("Fix it");
+    s.press(KeyCode::Tab);
+    // Where it would start now, the project of the selected agent, and then the last used. The
+    // folders of the other agents and sessions are gone.
+    let all = list(&mut s);
+    let names: Vec<_> = all.iter().map(|l| l.split_whitespace().take(3).collect::<Vec<_>>()).collect();
+    assert_eq!(names[0], ["▌", "~"], "{all:?}");
+    assert_eq!(names[1], ["checkout-api", "~/code", "12m"]);
+    assert_eq!(names[2], ["storefront", "~/code", "8m"]);
+    assert_eq!(names[3], ["infra", "~", "41m"]);
+    assert_eq!(names[4], ["storefront", "~/old", "1h"]);
+    assert_eq!(names.len(), 5);
+
+    // Going back changes nothing.
+    s.press(KeyCode::Down);
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("in ~\n") && s.text().contains("Fix it█"), "{}", s.text());
+
+    s.press(KeyCode::Tab);
+    s.write("store");
+    assert_eq!(list(&mut s).len(), 2);
+    s.press(KeyCode::Down);
+    s.press(KeyCode::Enter);
+    assert!(s.text().contains("in ~/old/storefront\n") && s.text().contains("Fix it█"), "{}", s.text());
+
+    // A project without sessions is found by its path only.
+    s.press(KeyCode::Tab);
+    s.write("brand");
+    assert!(s.text().contains("No project found") && !s.text().contains("enter pick"), "{}", s.text());
+    assert!(matches!(s.press(KeyCode::Enter), Action::None));
+    s.press_with(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    s.app.paste("~/code/brand ne").unwrap();
+    assert!(s.text().contains("no folder with this path"), "{}", s.text());
+    s.app.paste("w/\n").unwrap();
+    assert!(s.text().contains("▌ brand new  ~/code"), "{}", s.text());
+    s.press(KeyCode::Enter);
+    let Action::Start(command, task) = s.press(KeyCode::Enter) else { panic!("did not start") };
+    let new = Path::new(&home).join("code/brand new");
+    assert_eq!(command.get_current_dir().unwrap(), new);
+
+    // One that could not start, because the folder is not trusted yet, keeps its folder.
+    s.app.launched(task, Err(anyhow::anyhow!("not trusted.")));
+    s.press(KeyCode::Char('n'));
+    assert!(s.text().contains("in ~/code/brand new\n"), "{}", s.text());
+    s.press(KeyCode::Esc);
+    s.press(KeyCode::Char('n'));
+    assert!(s.text().contains("in ~\n"), "{}", s.text());
+}
+
+#[test]
+fn many_projects_fit_a_small_window() {
+    for (w, h) in [(30, 8), (64, 12), (80, 24)] {
+        let mut s = Screen::new(w, h, true, true);
+        let home = s.with_folders(&["code"]);
+        let mut agents = s.app.agents.clone();
+        for n in 1..=40 {
+            let cwd = format!("{home}/{n}-{}", "x".repeat(n * 3));
+            fs::create_dir_all(&cwd).unwrap();
+            agents.push(Agent { cwd, started_at: -(n as i64), ..Default::default() });
+        }
+        s.app.set_agents(Ok(agents)).unwrap();
+        s.press(KeyCode::Char('n'));
+        s.press(KeyCode::Tab);
+        for _ in 0..45 {
+            s.press(KeyCode::Down);
+        }
+        let text = s.text();
+        assert!(text.contains("▌ 40-x"), "{text}");
+        s.write(&"long ".repeat(30));
+        s.text();
+    }
 }
 
 #[test]
@@ -401,6 +504,7 @@ fn saved_prompts_survive_other_editors() {
 #[test]
 fn starts_an_agent_with_a_skill() {
     let mut s = Screen::new(80, 24, true, true);
+    s.with_folders(&["code/checkout-api"]);
     s.press(KeyCode::Char('n'));
     assert_eq!(s.app.wanted_skills(), None);
     s.write("/");
@@ -443,7 +547,9 @@ fn starts_an_agent_with_a_skill() {
     // Another project has other skills.
     s.press(KeyCode::Char('n'));
     s.write("/");
-    s.press(KeyCode::Tab);
+    for key in [KeyCode::Tab, KeyCode::Down, KeyCode::Enter] {
+        s.press(key);
+    }
     assert!(s.text().contains("Looking for skills"), "{}", s.text());
     let folder = s.app.wanted_skills().unwrap();
     s.app.set_skills(folder.clone(), Err("no answer".into()));
@@ -662,13 +768,11 @@ fn pasted_lines_stay_apart() {
 #[test]
 fn a_worktree_counts_as_its_project() {
     let mut s = Screen::new(80, 24, true, true);
-    let mut agents = s.app.agents.clone();
-    agents[0].cwd = "/home/me/code/checkout-api/.claude/worktrees/brave-fox".into();
-    s.app.set_agents(Ok(agents)).unwrap();
-    s.press(KeyCode::Home);
+    s.with_folders(&["code/checkout-api/.claude/worktrees/brave-fox"]);
     assert!(s.text().contains("permission · checkout-api"), "{}", s.text());
-    s.press(KeyCode::Char('n'));
-    s.press(KeyCode::Tab);
+    for key in [KeyCode::Char('n'), KeyCode::Tab, KeyCode::Down, KeyCode::Enter] {
+        s.press(key);
+    }
     assert!(s.text().contains("in ~/code/checkout-api\n"), "{}", s.text());
 }
 
@@ -1163,11 +1267,12 @@ fn notices_go_away_on_their_own() {
         s.text()
     };
 
-    s.app.launched("Fix it".into(), Ok(None));
+    let task = || crate::app::Task { prompt: "Fix it".into(), dir: "/home/me".into() };
+    s.app.launched(task(), Ok(None));
     assert!(after(&mut s, 2).contains("Started."));
     assert_eq!(after(&mut s, 5), keys);
 
-    s.app.launched("Fix it".into(), Err(anyhow::anyhow!("no room.")));
+    s.app.launched(task(), Err(anyhow::anyhow!("no room.")));
     assert!(after(&mut s, 8).contains("Not started: no room."));
     assert_eq!(after(&mut s, 11), keys);
 
