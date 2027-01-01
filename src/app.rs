@@ -23,6 +23,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[path = "select.rs"]
+pub mod select;
+
+use select::{Place, Selection, Shown};
+
 /// This file exists next to the index while the agents are grouped by project.
 const BY_PROJECT: &str = "by-project";
 
@@ -177,6 +182,7 @@ pub enum Action {
         earlier: Vec<(String, String)>,
     },
     StopAsking,
+    Copy(String),
     /// Show an address in the browser.
     Browse(String),
     /// Lend the terminal to Claude Code. Only the key for that leads here.
@@ -241,6 +247,15 @@ pub struct App {
     pub scroll: Option<usize>,
     /// Set to make the view scroll to the current match.
     pub jump: bool,
+    /// What is chosen in the conversation, to copy it.
+    pub selection: Option<Selection>,
+    /// Set to make the view scroll to what is chosen.
+    pub reveal: bool,
+    pub shown: Shown,
+    /// The character where the mouse button went down, until it goes up.
+    pub pressed: Option<(Place, Place)>,
+    /// Where the mouse was dragged to.
+    pointer: (u16, u16),
 
     /// Whether the right pane shows what an agent changed instead of what it said.
     pub diff: bool,
@@ -291,6 +306,11 @@ impl App {
             preview_version: 0,
             scroll: None,
             jump: false,
+            selection: None,
+            reveal: false,
+            shown: Shown::default(),
+            pressed: None,
+            pointer: (0, 0),
             diff: false,
             changes: None,
             changes_version: 0,
@@ -504,6 +524,7 @@ impl App {
         };
         if !same {
             self.scroll = None;
+            (self.selection, self.pressed) = (None, None);
         }
         // Stay on the match being looked at while the conversation grows.
         let current =
@@ -513,12 +534,18 @@ impl App {
                 self.jump = !matches.is_empty();
                 0
             };
-        let messages = match row {
-            Some(row) => self.index.messages(row, matches.get(current).copied())?,
+        let archived = row.map_or(Ok(false), |row| self.index.is_archived(row))?;
+        self.preview = Preview { messages: Vec::new(), matches, current, archived };
+        self.load_messages()
+    }
+
+    /// Reads the end of the conversation, or the part around what is being looked at.
+    fn load_messages(&mut self) -> Result<()> {
+        let around = self.preview.matches.get(self.preview.current).copied();
+        self.preview.messages = match self.current().and_then(|i| i.session.as_ref()).map(|s| s.row) {
+            Some(row) => self.index.messages(row, around)?,
             None => Vec::new(),
         };
-        let archived = row.map_or(Ok(false), |row| self.index.is_archived(row))?;
-        self.preview = Preview { messages, matches, current, archived };
         self.preview_version += 1;
         Ok(())
     }
@@ -616,11 +643,8 @@ impl App {
         if n > 0 {
             self.preview.current = (self.preview.current as isize + step).rem_euclid(n) as usize;
             self.jump = true;
-            if let Some(row) = self.current().and_then(|i| i.session.as_ref()).map(|s| s.row) {
-                let at = self.preview.matches[self.preview.current];
-                self.preview.messages = self.index.messages(row, Some(at))?;
-                self.preview_version += 1;
-            }
+            self.selection = None;
+            self.load_messages()?;
         }
         Ok(())
     }
@@ -663,6 +687,9 @@ impl App {
             return Ok(self.dialog_key(key.code, ctrl));
         }
 
+        if let Some(action) = self.select_key(key.code, ctrl, page) {
+            return Ok(action);
+        }
         if self.reading && (self.asking || self.usage.is_some() || self.search.is_some()) {
             return self.reading_key(key.code, ctrl, page, top);
         }

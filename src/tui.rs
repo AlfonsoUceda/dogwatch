@@ -4,6 +4,7 @@ use crate::agents::{self, Agent};
 use crate::app::{Action, App, Notice, Task};
 use crate::ask::{self, Running, Step};
 use crate::changes::{self, Changes, Target};
+use crate::clipboard;
 use crate::index::Index;
 use crate::notify::{self, Channel, Route, Watch};
 use crate::prompts;
@@ -15,8 +16,8 @@ use anyhow::{Context, Result, bail};
 use chrono::Local;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, Event,
-    KeyEventKind,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, Event, KeyEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
@@ -32,6 +33,9 @@ use std::time::{Duration, Instant};
 
 const GH: &str = "gh";
 const REFRESH: Duration = Duration::from_secs(2);
+/// Asks for clicks, drags and the wheel. Crossterm's own command also asks for every movement,
+/// which would draw the screen all the time.
+const TAKE_MOUSE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 
 enum Update {
     /// With the time the listing began, because listings can arrive out of order.
@@ -53,6 +57,8 @@ enum Update {
     Skills(String, Result<Vec<Skill>>),
     Pulls(HashMap<String, Pull>),
     BrowserFailed(anyhow::Error),
+    /// The text went to the clipboard, or no command could do that.
+    Copied(String, bool),
 }
 
 pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Index>) -> Result<()> {
@@ -85,6 +91,12 @@ pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Ind
     let wanted_pulls = Arc::new(Mutex::new(Vec::new()));
     watch_pulls(wanted_pulls.clone(), send.clone(), paused.clone());
 
+    // Otherwise a shell would get the mouse as typed text after a crash.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+        report(info);
+    }));
     let mut terminal = ratatui::init();
     let _ = execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange);
     let mut context = Loop {
@@ -103,9 +115,10 @@ pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Ind
         changes: None,
         skills: None,
         wanted_pulls,
+        mouse: false,
     };
     let result = context.run(&mut terminal);
-    let _ = execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
+    let _ = execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange, DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -187,6 +200,8 @@ struct Loop {
     skills: Option<String>,
     /// The agents on screen, for the thread that looks for their pull requests.
     wanted_pulls: Arc<Mutex<Vec<Wanted>>>,
+    /// Whether the terminal sends the mouse here instead of selecting text by itself.
+    mouse: bool,
 }
 
 impl Loop {
@@ -230,6 +245,20 @@ impl Loop {
                         self.app.set_skills(folder, result.map_err(|e| format!("{e:#}")));
                     }
                     Update::BrowserFailed(e) => self.app.notice = Some(Notice::error(format!("{e:#}"))),
+                    Update::Copied(text, done) => {
+                        let much = match text.chars().count() {
+                            1 => "1 character".into(),
+                            n => format!("{n} characters"),
+                        };
+                        self.app.notice = Some(if done {
+                            Notice::brief(format!("Copied {much}."))
+                        } else {
+                            clipboard::ask_terminal(&mut io::stdout(), &text)?;
+                            Notice::error(format!(
+                                "Asked your terminal to copy {much}. Some terminals don't allow it."
+                            ))
+                        });
+                    }
                     Update::Pulls(pulls) => self.app.pulls = pulls,
                     Update::Stopped(Err(e)) => self.app.notice = Some(Notice::error(format!("{e:#}"))),
                 }
@@ -246,8 +275,11 @@ impl Loop {
             self.read_changes();
             self.read_skills();
             terminal.draw(|frame| ui::draw(frame, &mut self.app, &mut self.view))?;
+            self.take_mouse(!self.app.shown.area.is_empty())?;
 
-            if !event::poll(Duration::from_millis(250))? {
+            let wait = if self.app.is_dragging_outside() { 50 } else { 250 };
+            if !event::poll(Duration::from_millis(wait))? {
+                self.app.keep_dragging();
                 continue;
             }
             // Take all waiting input before drawing again, so held keys do not lag behind.
@@ -257,6 +289,7 @@ impl Loop {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
                         self.app.key(key, self.view.page, self.view.top)?
                     }
+                    Event::Mouse(mouse) => self.app.mouse(mouse)?,
                     Event::FocusGained | Event::FocusLost => {
                         self.focused = event == Event::FocusGained;
                         Action::None
@@ -301,6 +334,13 @@ impl Loop {
                         });
                     }
                     Action::Ask { question, earlier } => self.ask(&question, &earlier)?,
+                    Action::Copy(text) => {
+                        let send = self.send.clone();
+                        thread::spawn(move || {
+                            let done = clipboard::copy(&text);
+                            let _ = send.send(Update::Copied(text, done));
+                        });
+                    }
                     Action::Browse(url) => {
                         let send = self.send.clone();
                         thread::spawn(move || {
@@ -321,6 +361,22 @@ impl Loop {
                 if !event::poll(Duration::ZERO)? {
                     break;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the mouse only while a conversation is on screen. Everywhere else the terminal
+    /// selects text by itself, as it would without dogwatch.
+    fn take_mouse(&mut self, take: bool) -> Result<()> {
+        if self.mouse != take {
+            self.mouse = take;
+            let mut out = io::stdout();
+            if take {
+                write!(out, "{TAKE_MOUSE}")?;
+                out.flush()?;
+            } else {
+                execute!(out, DisableMouseCapture)?;
             }
         }
         Ok(())
@@ -414,6 +470,7 @@ impl Loop {
     /// Lends the terminal to a command, and takes it back when the command ends.
     fn hand_over(&mut self, terminal: &mut DefaultTerminal, mut command: Command) -> Result<()> {
         self.paused.store(true, Ordering::Relaxed);
+        self.take_mouse(false)?;
         let _ = execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
         ratatui::restore();
         let status = command.status();
