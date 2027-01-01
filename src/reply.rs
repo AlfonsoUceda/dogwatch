@@ -400,6 +400,14 @@ impl Answer {
         }
     }
 
+    /// The request that it answers, if it is not a message of its own.
+    pub fn request(&self) -> Option<&Request> {
+        match &self.to {
+            To::Hook { request, .. } => Some(request),
+            _ => None,
+        }
+    }
+
     /// Whether it continues a session that is no agent yet.
     pub fn is_past(&self) -> bool {
         matches!(self.to, To::Past)

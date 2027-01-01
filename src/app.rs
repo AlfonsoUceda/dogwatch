@@ -3,7 +3,7 @@
 use crate::agents::{self, Agent, Phase};
 use crate::ask::{self, Answer, Step};
 use crate::changes::{Changes, Target};
-use crate::index::{Index, Message, Session};
+use crate::index::{Index, Message, PREVIEW_LIMIT, Session};
 use crate::open;
 use crate::projects::{self, Picker, Project};
 use crate::prompts;
@@ -26,8 +26,11 @@ use std::time::{Duration, Instant};
 
 #[path = "select.rs"]
 pub mod select;
+#[path = "sent.rs"]
+mod sent;
 
 use select::{Place, Selection, Shown};
+use sent::Sent;
 
 /// This file exists next to the index while the agents are grouped by project.
 const BY_PROJECT: &str = "by-project";
@@ -138,6 +141,8 @@ pub struct Preview {
     pub current: usize,
     /// Claude Code deleted this session, and the archive has it.
     pub archived: bool,
+    /// Whether the messages go on to the end of the conversation.
+    pub to_end: bool,
 }
 
 /// One question and what came of it.
@@ -244,6 +249,8 @@ pub struct App {
     pub dialog: Dialog,
     /// An answer that could not be delivered, and the session it was for.
     pub unsent: Option<(String, String)>,
+    /// What was sent and is not in the transcript yet, or has no reaction yet.
+    sent: Vec<Sent>,
     /// The task of an agent that could not be started.
     unstarted: Option<Task>,
     /// Whether to select the agent being started. Any key in the meantime turns it off.
@@ -311,6 +318,7 @@ impl App {
             below_usage: Default::default(),
             dialog: Dialog::None,
             unsent: None,
+            sent: Vec::new(),
             unstarted: None,
             follow: false,
             awaited: None,
@@ -377,6 +385,7 @@ impl App {
     }
 
     fn reload_at(&mut self, key: Option<String>) -> Result<()> {
+        self.settle_sent()?;
         let query = self.query().to_string();
         let sessions = self.index.search(&query)?;
         let mut by_id: HashMap<&str, &Agent> = HashMap::new();
@@ -549,7 +558,7 @@ impl App {
                 0
             };
         let archived = row.map_or(Ok(false), |row| self.index.is_archived(row))?;
-        self.preview = Preview { messages: Vec::new(), matches, current, archived };
+        self.preview = Preview { messages: Vec::new(), matches, current, archived, to_end: true };
         self.load_messages()
     }
 
@@ -560,6 +569,7 @@ impl App {
             Some(row) => self.index.messages(row, around)?,
             None => Vec::new(),
         };
+        self.preview.to_end = around.is_none() || self.preview.messages.len() < PREVIEW_LIMIT as usize;
         self.preview_version += 1;
         Ok(())
     }
@@ -1263,6 +1273,9 @@ impl App {
     pub fn launched(&mut self, task: Task, result: Result<Option<String>>) {
         match result {
             Ok(id) => {
+                if let Some(id) = &id {
+                    self.show_task(id.clone(), &task.prompt);
+                }
                 self.awaited = id.filter(|_| self.follow);
                 self.say("Started.".into());
             }
@@ -1299,7 +1312,8 @@ impl App {
 
     /// What `r` does to the selected conversation, if anything.
     pub fn can_reply(&self) -> Option<&'static str> {
-        match &self.current()?.agent {
+        let item = self.current().filter(|i| !self.is_sending(&i.key))?;
+        match &item.agent {
             Some(agent) if reply::can_answer(agent) => Some("answer"),
             Some(agent) => reply::can_write(agent).then_some("write"),
             None => Some("continue"),
@@ -1308,11 +1322,16 @@ impl App {
 
     fn send(&mut self, answer: reply::Answer) -> Action {
         if !answer.is_past() {
+            if let Err(e) = self.show_sent(&answer) {
+                self.replied(answer, Err(e));
+                return Action::None;
+            }
             return Action::Reply(answer, None);
         }
         let session = self.index.by_id(&answer.session).and_then(|s| s.context("the session is gone"));
         // Claude Code may have deleted it, and the archive still have it.
-        match session.and_then(|s| self.index.restore(s.row).map(|_| s)) {
+        let session = session.and_then(|s| self.index.restore(s.row).map(|_| s));
+        match session.and_then(|s| self.show_sent(&answer).map(|_| s)) {
             Ok(session) => {
                 self.opened = Some(session.id.clone());
                 Action::Reply(answer, Some(session))
@@ -1326,6 +1345,10 @@ impl App {
 
     fn reply(&mut self) {
         let Some(item) = self.current() else { return };
+        if self.is_sending(&item.key) {
+            self.say("Your last message is still on its way.".into());
+            return;
+        }
         let said = self.preview.messages.iter().rev().find(|m| m.role == Role::Assistant);
         let said = said.map_or("", |m| m.text.as_str());
         let name = item.name.replace('\n', " ");
@@ -1348,6 +1371,7 @@ impl App {
     }
 
     pub fn replied(&mut self, answer: reply::Answer, result: Result<()>) {
+        self.sent_arrived(&answer.session, result.is_ok());
         match result {
             Ok(()) => self.say("Sent.".into()),
             Err(e) => {
