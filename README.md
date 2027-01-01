@@ -14,7 +14,8 @@ past session, searchable across all your projects.
 - **Write while they work.** Your message waits in line, and goes out when the agent finishes.
 - **Stay in one place.** `enter` shows a conversation next to the list, and `r` continues it, so
   there is no need to go to Claude Code and back.
-- **See what they changed.** `d` shows the git branch and diff of an agent's folder.
+- **See what they changed.** `d` shows the git branch and diff of an agent's folder. Comment on
+  its lines, and the agent gets all of your comments at once.
 - **Follow their pull requests.** Each agent shows whether its pull request is open, passing its
   checks or merged.
 - **See where your tokens go.** Usage by session and by project, with subagents, models and days.
@@ -58,6 +59,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `p` | Group the agents by project, or by state again |
 | `f` | Show the agents that finished more than a day ago, or hide them again |
 | `d` | Show what an agent changed; `←` and `→` step through the files |
+| `v`, `enter`, `s` | In what an agent changed: choose lines, comment on them, send all comments |
 | `o` | Open the agent's pull request in the browser |
 | `l`, `x` | Show an agent's logs, or stop it (asks first) |
 | `tab` | Switch between the list and the conversation; in a search, keep to one project |
@@ -274,6 +276,21 @@ as it works, and `tab` puts it next to the list to go from one agent to the next
 If Claude Code moved the agent into a git worktree, dogwatch shows that one. Agents that
 share a folder also share its diff, and dogwatch says so. It only reads your repositories.
 
+### Comment on it
+
+Review the work of an agent without leaving dogwatch. In the diff, press `v` and go to a line with
+`↑` and `↓`. To choose several, press `v` again on the first one, or hold `shift`. Press `enter`,
+write your comment, and press `enter` again to keep it. When you have gone through everything, `s`
+sends all comments to the agent in one message, each with its file, line and code. If the agent is
+still working, the message goes out when it finishes.
+
+![Commenting on two places in the diff of an agent, sending both comments, and the agent making the changes](docs/review.gif)
+
+Comments stay with their code when the agent edits the file in the meantime, and tell you if that
+code changed. `enter` on a line with a comment edits it, and leaving it empty removes it. `esc` keeps
+what you typed as not finished, and only finished comments are sent. They last until you quit, and
+dogwatch asks you to press `q` twice if some were not sent.
+
 ## Pull requests
 
 An agent with a pull request shows it below its name: open, draft, merged or closed, and whether
@@ -408,6 +425,7 @@ script, everything stays. `dogwatch archive` prints the folder, where you can de
 | `src/progress.rs` | The spinner of the commands that take a while |
 | `src/archive.rs` | Keeps the optional copies of transcripts, and puts one back to resume it |
 | `src/changes.rs` | Asks git what changed in an agent's folder |
+| `src/review.rs` | Comments on those changes, and the message with all of them |
 | `src/pulls.rs` | Asks `gh` about the pull request of each agent |
 | `src/prompts.rs` | Keeps the saved prompts |
 | `src/projects.rs` | Finds the project that an agent starts in or moves to |

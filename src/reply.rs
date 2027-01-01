@@ -458,7 +458,6 @@ impl Answer {
     }
 
     /// A message that continues a past session.
-    #[allow(dead_code)] // Used by `App::write`.
     pub fn past(session: String, typed: String) -> Answer {
         Answer { session, typed, to: To::Past, when: When::Free }
     }
