@@ -655,7 +655,7 @@ def copy(clip):
     clip.terminal.wait(2.6)
     clip.note = "the conversation is next to the list"
     clip.hold(1.2)
-    clip.drag("Found it.", "at the end", 1.5, "drag over any piece of it, which copies it")
+    clip.drag("All refund tests", "push the branch.", 1.5, "drag over any piece of it, which copies it")
     clip.pasted(2.8)
     clip.terminal.press(ESC)
     clip.terminal.press(ESC)
