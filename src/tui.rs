@@ -1,7 +1,7 @@
 //! The event loop: owns the terminal, and keeps the slow work on other threads.
 
 use crate::agents::{self, Agent};
-use crate::app::{Action, App};
+use crate::app::{Action, App, Task};
 use crate::ask::{self, Running, Step};
 use crate::changes::{self, Changes, Target};
 use crate::index::Index;
@@ -41,8 +41,8 @@ enum Update {
     ArchiveFailed(anyhow::Error),
     Stopped(Result<()>),
     Replied(Answer, Result<()>),
-    /// An agent was started with this prompt, or not.
-    Started(String, Result<Option<String>>),
+    /// An agent was started with this task, or not.
+    Started(Task, Result<Option<String>>),
     Logs(String, Result<String>),
     /// The desktop could not show an alert.
     AlertFailed,
@@ -211,7 +211,7 @@ impl Loop {
                         self.app.notice = Some("Stopped. Its conversation is kept.".into())
                     }
                     Update::Replied(answer, result) => self.app.replied(answer, result),
-                    Update::Started(prompt, result) => self.app.launched(prompt, result),
+                    Update::Started(task, result) => self.app.launched(task, result),
                     Update::Logs(id, result) => {
                         self.app.set_logs(&id, result.map_err(|e| format!("{e:#}")));
                     }
@@ -274,12 +274,12 @@ impl Loop {
                             let _ = send.send(list_agents(&claude));
                         });
                     }
-                    Action::Start(mut command, prompt) => {
+                    Action::Start(mut command, task) => {
                         self.app.notice = Some("Starting…".into());
                         let (send, claude) = (self.send.clone(), self.app.claude.clone());
                         thread::spawn(move || {
                             let result = agents::start(&mut command);
-                            let _ = send.send(Update::Started(prompt, result));
+                            let _ = send.send(Update::Started(task, result));
                             let _ = send.send(list_agents(&claude));
                         });
                     }
