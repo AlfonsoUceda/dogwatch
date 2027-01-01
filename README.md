@@ -16,6 +16,7 @@ past session, searchable across all your projects.
 - **Follow their pull requests.** Each agent shows whether its pull request is open, passing its
   checks or merged.
 - **See where your tokens go.** Usage by session and by project, with subagents, models and days.
+- **Keep the past out of the way.** `h` opens your history on a screen of its own, listed by day.
 - **Find that old conversation.** Search the full text of your past sessions, step through
   the matches, and resume the one you were looking for.
 - **Ask your history.** "How did I fix that login bug?" gets an answer, with the sessions it
@@ -44,6 +45,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `enter` | Attach to the agent, or resume the past session |
 | `r` | Answer an agent that needs you, without opening it |
 | `/` | Search every conversation; `ctrl+n` and `ctrl+p` step through matches |
+| `h` | Show your past sessions by day; `←` and `→` go from one day to the next |
 | `a` | Ask a question about your past sessions |
 | `u` | Show the tokens used, by session or by project |
 | `n` | Start a background agent, from a new prompt, a saved one or a skill |
@@ -142,9 +144,15 @@ that the agent's folder is on. Changes on GitHub take up to a minute to show.
 
 ![An agent opening a pull request, its checks passing, and the one of another agent being merged](docs/pulls.gif)
 
+## History
+
+The list on the left only has agents. Press `h` for your past sessions, the newest first and
+grouped by day, with the conversation next to them. `/` and `a` work there too, and `esc`
+brings you back to the agents. A past session that you resume moves to the list of agents.
+
 ## Search
 
-Type a few words, or the start of them. dogwatch lists the sessions that contain them all,
+Press `/` and type a few words, or the start of them. dogwatch lists the sessions that contain them all,
 newest first, and opens each one at the match.
 
 ![Typing "session cookie", stepping through the highlighted matches, then searching for "rounding"](docs/search.gif)

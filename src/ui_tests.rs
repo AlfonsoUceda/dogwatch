@@ -167,16 +167,16 @@ fn live_screen_matches_the_design() {
  FINISHED                        │
   ✕ import-csv-orders         2h │ tool   Edit  src/refund.rs
   ✓ rename-env-vars           3h │ tool   Bash  cargo test refund
- HISTORY                / search │
-    Add webhook retries      Wed │ claude Tests pass. Pushing the branch.
-    Split the billing module Tue │
-    Fix currency totals   Dec 22 │ tool   Bash  git push origin fix/refund
+                                 │
+                                 │ claude Tests pass. Pushing the branch.
+                                 │
+                                 │ tool   Bash  git push origin fix/refund
                                  │
                                  │  ! Waiting for permission
                                  │  Press enter to open it and answer.
                                  │  Then ctrl+z brings you back here.
 ─────────────────────────────────┴──────────────────────────────────────────────
- enter open   d diff   x stop   n new   / search   a ask   u usage   ? help
+ enter open   d diff   x stop   n new   / search   h history   a ask   ? help
 "#
     .trim_start_matches('\n');
     let text = s.text();
@@ -215,12 +215,10 @@ fn groups_agents_by_project() {
   ◇ docs-rewrite              1h
  old/web
   ✕ import-csv-orders         2h
- HISTORY                / search
-    Add webhook retries      Wed
 "#
     .trim_start_matches('\n');
     let text = s.text();
-    let list: Vec<&str> = text.lines().skip(2).take(14).map(|l| l.split('│').next().unwrap()).collect();
+    let list: Vec<&str> = text.lines().skip(2).take(12).map(|l| l.split('│').next().unwrap()).collect();
     let list: String = list.iter().map(|l| format!("{}\n", l.trim_end())).collect();
     assert_eq!(list, expected, "\n{text}");
 
@@ -248,7 +246,14 @@ fn searches_highlights_and_steps_through_matches() {
     s.press_with(KeyCode::Char('p'), KeyModifiers::CONTROL);
     assert!(s.text().contains("match 3 of 3"));
     s.press(KeyCode::Esc);
-    // The session found by searching stays selected in the full list.
+    // A past session is not among the agents, so the one from before is selected again.
+    assert_eq!(s.app.current().unwrap().key, "refund");
+    // In the history, the session that was found stays selected.
+    s.press(KeyCode::Char('h'));
+    s.press(KeyCode::Char('/'));
+    s.write("discount");
+    s.press(KeyCode::Esc);
+    assert!(s.app.history);
     assert_eq!(s.app.current().unwrap().key, "currency");
     s.press(KeyCode::Char('/'));
     s.write("zzz");
@@ -288,6 +293,7 @@ fn asks_a_question_and_leads_to_its_sources() {
 #[test]
 fn a_source_stays_selected_after_asking() {
     let mut s = Screen::new(80, 24, true, true);
+    s.press(KeyCode::Char('h'));
     s.press(KeyCode::Char('a'));
     s.write("x");
     s.press(KeyCode::Enter);
@@ -493,8 +499,87 @@ fn selection_follows_a_conversation_between_groups() {
     let mut agents = s.app.agents.clone();
     agents.retain(|a| a.id.as_deref() != Some("a1"));
     s.app.set_agents(Ok(agents)).unwrap();
+    assert_eq!(s.app.current().unwrap().name, "upgrade-postgres-16");
+    s.press(KeyCode::Char('h'));
     let item = s.app.current().unwrap();
     assert_eq!((item.key.as_str(), item.group), ("refund", Group::History));
+}
+
+#[test]
+fn history_has_a_screen_of_its_own() {
+    let mut s = Screen::new(100, 24, true, true);
+    s.press(KeyCode::Down);
+    assert!(!s.text().contains("Fix currency totals"));
+    s.press(KeyCode::Char('h'));
+    let expected = r#"
+ YESTERDAY
+▌   Add webhook retries             api
+ TUESDAY
+    Split the billing module        api
+ DEC 22
+    Fix currency totals    checkout-api
+"#
+    .trim_start_matches('\n');
+    let text = s.text();
+    let list = text.lines().skip(2).take(6).map(|l| l.split('│').next().unwrap().trim_end());
+    let list: String = list.map(|l| format!("{l}\n")).collect();
+    assert_eq!(list, expected, "\n{text}");
+    assert!(text.contains("history · 3 sessions") && text.contains("esc agents"), "{text}");
+
+    for (key, selected) in [
+        (KeyCode::Left, "webhook"),
+        (KeyCode::Right, "billing"),
+        (KeyCode::Right, "currency"),
+        (KeyCode::Right, "currency"),
+        (KeyCode::Left, "billing"),
+    ] {
+        s.press(key);
+        assert_eq!(s.app.current().unwrap().key, selected);
+    }
+
+    // The first esc leaves the conversation, and the next one the history.
+    s.press(KeyCode::Tab);
+    s.press(KeyCode::Esc);
+    assert!(s.app.history);
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("NEEDS YOU"));
+    assert_eq!(s.app.current().unwrap().name, "upgrade-postgres-16");
+}
+
+#[test]
+fn a_resumed_session_is_followed_to_the_agents() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.press(KeyCode::Char('h'));
+    s.press(KeyCode::Right);
+    // Opening it needs a `claude` to list the agents with.
+    let claude = s._dir.path().join("claude");
+    let listed =
+        r#"[{"id":"b9","sessionId":"billing","kind":"background","cwd":"/tmp","startedAt":0,"pid":9}]"#;
+    let script = format!(
+        "#!/bin/sh\ncase $1 in\nagents) cat {0}.json 2>/dev/null || echo '[]' ;;\n*) echo '{listed}' > {0}.json; echo 'backgrounded · b9' ;;\nesac\n",
+        claude.display()
+    );
+    fs::write(&claude, script).unwrap();
+    fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    s.app.claude = claude;
+    s.app.items[1].session.as_mut().unwrap().cwd = "/tmp".into();
+    let action = s.press(KeyCode::Enter);
+    assert!(matches!(action, Action::Run { .. }), "{:?}", s.app.notice);
+    let mut agents = s.app.agents.clone();
+    agents[2].session_id = Some("billing".into());
+    s.app.set_agents(Ok(agents)).unwrap();
+    assert!(!s.app.history);
+    assert_eq!(s.app.current().unwrap().key, "billing");
+}
+
+#[test]
+fn usage_leads_to_past_sessions_and_agents() {
+    let mut s = Screen::new(80, 24, true, true);
+    assert!(s.app.show("currency").unwrap() && s.app.history);
+    assert_eq!(s.app.current().unwrap().key, "currency");
+    assert!(s.app.show("refund").unwrap() && !s.app.history);
+    assert_eq!(s.app.current().unwrap().key, "refund");
+    assert!(!s.app.show("gone").unwrap() && !s.app.history);
 }
 
 #[test]
@@ -504,8 +589,9 @@ fn starts_at_the_top_until_a_key_is_pressed() {
     let Screen { _dir, app, .. } = s;
     let start = |index| {
         let mut app = App::new("/no/such/claude".into(), index, "/home/me".into(), "/home/me".into());
-        // As when it opens: the history is there at once, and the agents come later.
+        // As when it opens: the agents come after the first picture.
         app.reload().unwrap();
+        assert!(app.items.is_empty());
         app
     };
     let mut app = start(app.index);
@@ -513,6 +599,7 @@ fn starts_at_the_top_until_a_key_is_pressed() {
     assert_eq!((app.selected, app.current().unwrap().group), (0, Group::NeedsYou));
 
     let mut app = start(app.index);
+    app.key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE), 10, 0).unwrap();
     app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 10, 0).unwrap();
     let chosen = app.current().unwrap().key.clone();
     app.set_agents(Ok(agents)).unwrap();
@@ -546,7 +633,10 @@ fn a_worktree_counts_as_its_project() {
 #[test]
 fn explains_empty_and_failing_states() {
     let mut s = Screen::new(80, 24, false, false);
-    assert!(s.text().contains("No agents or history yet."));
+    assert!(s.text().contains("No agents yet."));
+    s.press(KeyCode::Char('h'));
+    assert!(s.text().contains("No past sessions yet."));
+    s.press(KeyCode::Char('h'));
     s.app.set_agents(Err(anyhow::anyhow!("could not run claude"))).unwrap();
     assert!(s.text().contains("Can't list agents"));
     for key in ["x", "l", "j", "G", "g"] {
@@ -632,7 +722,7 @@ fn shows_what_an_agent_changed() {
     s.press(KeyCode::Esc);
     assert_eq!(s.app.wanted_changes(), None);
 
-    s.press(KeyCode::Char('G'));
+    s.press(KeyCode::Char('h'));
     s.press(KeyCode::Char('d'));
     assert!(s.text().contains("Only agents have changes to show"));
 }
@@ -694,6 +784,11 @@ fn draws_at_every_size() {
             s.write(key);
             s.text();
         }
+        for key in [KeyCode::Char('h'), KeyCode::Right, KeyCode::Tab, KeyCode::Char('/'), KeyCode::Esc] {
+            s.press(key);
+            s.text();
+        }
+        s.press(KeyCode::Char('h'));
         s.press(KeyCode::Char('p'));
         s.text();
         s.press(KeyCode::Tab);
@@ -725,6 +820,7 @@ fn draws_at_every_size() {
 #[test]
 fn says_when_a_session_is_only_in_the_archive() {
     let mut s = Screen::new(80, 24, false, true);
+    s.press(KeyCode::Char('h'));
     assert!(!s.text().contains("from your archive"));
     fs::remove_file(s._dir.path().join("projects/p/refund.jsonl")).unwrap();
     s.app.reload().unwrap();
