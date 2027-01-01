@@ -1109,3 +1109,27 @@ fn writes_to_finished_agents_and_past_sessions() {
     assert!(!s.app.history);
     assert_eq!(s.app.current().unwrap().key, "webhook");
 }
+
+#[test]
+fn draws_markdown_and_finds_words_in_it() {
+    let mut s = Screen::new(100, 24, false, true);
+    s.press(KeyCode::Char('h'));
+    s.app.preview.messages = vec![crate::index::Message {
+        id: 1,
+        role: Role::Assistant,
+        text: "The **re**fund is `rounded`:\n\n```\nround(sum)\n```".into(),
+    }];
+    s.app.preview_version += 1;
+    let text = s.text();
+    assert!(text.contains("claude The refund is rounded:") && !text.contains("```"), "{text}");
+    let spans = markdown::rows("The **re**fund", 40, plain()).remove(0).spans;
+    let found = highlight_spans(spans, "refund");
+    assert_eq!(found.iter().map(|s| s.content.as_ref()).collect::<Vec<_>>(), ["The ", "refund"]);
+
+    s.press(KeyCode::Char('a'));
+    s.write("why?");
+    s.press(KeyCode::Enter);
+    s.app.finish_asking(Ok("It was **twice** [session:refund]:\n- `refund.rs`".into())).unwrap();
+    let text = s.text();
+    assert!(text.contains("claude It was twice [1]:") && text.contains("• refund.rs"), "{text}");
+}

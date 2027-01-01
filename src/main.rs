@@ -5,6 +5,7 @@ mod ask;
 mod changes;
 mod history_tools;
 mod index;
+mod markdown;
 mod notify;
 mod open;
 mod prompts;
