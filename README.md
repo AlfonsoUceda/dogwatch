@@ -51,7 +51,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `h` | Show your past sessions by day; `←` and `→` go from one day to the next |
 | `a` | Ask a question about your past sessions |
 | `u` | Show the tokens used, by session or by project |
-| `n` | Start a background agent, from a new prompt, a saved one or a skill |
+| `n` | Start a background agent, from a new prompt, a saved one or a skill; `tab` picks its project |
 | `p` | Group the agents by project, or by state again |
 | `d` | Show what an agent changed; `←` and `→` step through the files |
 | `o` | Open the agent's pull request in the browser |
@@ -95,8 +95,8 @@ session that you open this way becomes a background agent, under "Needs you" unt
 something in it or stop it.
 
 Before the first agent in a folder, Claude Code asks whether you trust it, and it only asks in
-its own screen. Run `claude` there once. dogwatch keeps the prompt that could not start, and
-`n` brings it back.
+its own screen. Run `claude` there once. dogwatch keeps the prompt that could not start, with
+its project, and `n` brings them back.
 
 ## Answer an agent that needs you
 
@@ -127,6 +127,17 @@ where an agent needs you come first. A project with four or more agents also sho
 states as titles. dogwatch remembers your choice.
 
 ![Pressing p to group the agents by project, then a project moving up when one of its agents needs an answer](docs/projects.gif)
+
+## Start an agent in another project
+
+A new agent starts in the folder where you opened dogwatch. Press `tab` while you write its prompt
+to pick another one. The project of the selected agent or session comes right below, and then
+the ones that you used last with Claude Code. Type part of a name to find one.
+
+For a project that you have not used yet, type or paste its path, such as `~/code/new-app`. Claude
+Code has to [trust that folder](#open-claude-code) first.
+
+![Finding a project by part of its name and starting an agent there, then starting another one in a new folder by its path](docs/folders.gif)
 
 ## Saved prompts
 
@@ -294,10 +305,11 @@ Unlike the index, the archive can be the only copy of an old session.
 | `src/changes.rs` | Asks git what changed in an agent's folder |
 | `src/pulls.rs` | Asks `gh` about the pull request of each agent |
 | `src/prompts.rs` | Keeps the saved prompts |
+| `src/projects.rs` | Finds the project that a new agent starts in |
 | `src/skills.rs` | Asks Claude Code which skills an agent can start with |
 | `src/usage.rs`, `src/usage_ui.rs` | Add up and draw the usage screen |
 | `src/app.rs` | What the screen shows and what each key does |
-| `src/ui.rs`, `src/ui_changes.rs`, `src/ui_skills.rs`, `src/theme.rs` | Draw it |
+| `src/ui.rs`, `src/ui_changes.rs`, `src/ui_projects.rs`, `src/ui_skills.rs`, `src/theme.rs` | Draw it |
 | `src/tui.rs` | Event loop, and background refresh every two seconds |
 | `src/notify.rs` | Notices when an agent needs you or ends, and picks how to alert you |
 | `src/select.rs`, `src/ui_select.rs`, `src/clipboard.rs` | Choose text in a conversation, with the keys or the mouse, and copy it |

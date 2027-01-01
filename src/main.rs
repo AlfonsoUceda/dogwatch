@@ -8,6 +8,7 @@ mod history_tools;
 mod index;
 mod notify;
 mod open;
+mod projects;
 mod prompts;
 mod pulls;
 mod reply;
