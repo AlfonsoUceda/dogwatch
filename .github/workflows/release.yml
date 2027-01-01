@@ -62,7 +62,7 @@ jobs:
     needs: build
     strategy:
       matrix:
-        os: [macos-15, macos-15-intel, macos-26, macos-26-intel, ubuntu-latest, ubuntu-26.04-arm]
+        os: [macos-15, macos-15-intel, macos-latest, macos-26-intel, ubuntu-latest, ubuntu-26.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
