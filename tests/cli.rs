@@ -135,3 +135,39 @@ fn archived_sessions_can_be_found_and_resumed_after_they_are_deleted() {
     assert!(w.stdout(&["open", "past"]).ends_with("|--resume past\n"));
     assert_eq!(fs::read(&transcript).unwrap(), original);
 }
+
+/// Closing a terminal ends the programs in it. Reading a terminal that is gone never returns.
+#[test]
+fn ends_when_its_terminal_is_closed() {
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+    let world = World::new();
+    let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 80, ..Default::default() }).unwrap();
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_dogwatch"));
+    command.env("DOGWATCH_CLAUDE", world.claude());
+    command.env("CLAUDE_CONFIG_DIR", world.dir.path().join("config"));
+    command.env("HOME", world.dir.path());
+    command.env("XDG_CACHE_HOME", world.dir.path().join("cache"));
+    command.env("XDG_DATA_HOME", world.dir.path().join("data"));
+    command.env("TERM", "xterm-256color");
+    command.cwd(world.dir.path());
+    let mut child = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let mut screen = pair.master.try_clone_reader().unwrap();
+    let (mut seen, mut part) = (Vec::new(), [0; 4096]);
+    while !String::from_utf8_lossy(&seen).contains("db-upgrade") {
+        let n = screen.read(&mut part).unwrap();
+        assert!(n > 0, "it ended early");
+        seen.extend_from_slice(&part[..n]);
+    }
+    drop((screen, pair.master));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("it still runs without a terminal");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
