@@ -1,6 +1,8 @@
-//! The projects that a new agent can start in: those of past sessions, or any folder by its path.
+//! The projects that an agent can start in or move to: those of past sessions, or any folder by its path.
 
+use crate::app::edit;
 use crate::ui::folder;
+use ratatui::crossterm::event::KeyCode;
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,12 +29,31 @@ impl Project {
     }
 }
 
-/// The search for the project of a new agent.
+/// The search for the project of an agent.
 pub struct Picker {
     pub typed: String,
     /// Position among the projects that fit what is typed.
     pub at: usize,
     pub projects: Vec<Project>,
+}
+
+impl Picker {
+    pub fn chosen<'a>(&self, found: &'a [Project]) -> Option<&'a Project> {
+        found.get(self.at.min(found.len().saturating_sub(1)))
+    }
+
+    /// Goes through the projects that were found, or changes what is typed.
+    pub fn key(&mut self, code: KeyCode, ctrl: bool, found: usize) {
+        match code {
+            KeyCode::Down => self.at = (self.at + 1).min(found.saturating_sub(1)),
+            KeyCode::Up => self.at = self.at.saturating_sub(1),
+            _ => {
+                if edit(&mut self.typed, code, ctrl) {
+                    self.at = 0;
+                }
+            }
+        }
+    }
 }
 
 /// The folder that was typed as a path, if it exists.

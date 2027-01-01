@@ -9,6 +9,7 @@ use crate::index::Index;
 use crate::notify::{self, Channel, Route, Watch};
 use crate::prompts;
 use crate::pulls::{self, Pull, Wanted, Watcher};
+use crate::relocate::Moved;
 use crate::reply::Answer;
 use crate::skills::{self, Skill};
 use crate::ui::{self, View};
@@ -47,6 +48,8 @@ enum Update {
     Replied(Answer, Result<()>),
     /// An agent was started with this task, or not.
     Started(Task, Result<Option<String>>),
+    /// An agent was moved to this folder, or not.
+    Moved(String, Result<Moved>),
     Logs(String, Result<String>),
     /// The desktop could not show an alert.
     AlertFailed,
@@ -227,6 +230,7 @@ impl Loop {
                     }
                     Update::Replied(answer, result) => self.app.replied(answer, result),
                     Update::Started(task, result) => self.app.launched(task, result),
+                    Update::Moved(to, result) => self.app.moved(&to, result),
                     Update::Logs(id, result) => {
                         self.app.set_logs(&id, result.map_err(|e| format!("{e:#}")));
                     }
@@ -318,6 +322,15 @@ impl Loop {
                         thread::spawn(move || {
                             let result = agents::start(&mut command);
                             let _ = send.send(Update::Started(task, result));
+                            let _ = send.send(list_agents(&claude));
+                        });
+                    }
+                    Action::Move(moving, to) => {
+                        self.app.notice = Some(Notice::ongoing("Moving…"));
+                        let (send, claude) = (self.send.clone(), self.app.claude.clone());
+                        thread::spawn(move || {
+                            let result = moving.run(&claude, &to);
+                            let _ = send.send(Update::Moved(to, result));
                             let _ = send.send(list_agents(&claude));
                         });
                     }

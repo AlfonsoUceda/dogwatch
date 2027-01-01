@@ -449,7 +449,7 @@ impl Answer {
     }
 }
 
-fn check_folder(cwd: &str) -> Result<()> {
+pub fn check_folder(cwd: &str) -> Result<()> {
     if !Path::new(cwd).is_dir() {
         bail!("its directory no longer exists: {cwd}");
     }
