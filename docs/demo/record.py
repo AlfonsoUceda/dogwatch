@@ -456,6 +456,12 @@ class Painter:
             draw.rectangle((center, start, center + thick - 1, end), fill=color)
         elif c == "▌":
             draw.rectangle((left, top, left + w // 2 - 1, top + h - 1), fill=color)
+        elif "\u2800" <= c <= "\u28ff":
+            # The font has no braille, which the spinner is made of.
+            for bit, (column, row) in enumerate([(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (0, 3), (1, 3)]):
+                if (ord(c) - 0x2800) >> bit & 1:
+                    x, y = left + w * (0.3 + 0.4 * column), top + h * (0.27 + 0.16 * row)
+                    draw.ellipse((x - w / 9, y - w / 9, x + w / 9, y + w / 9), fill=color)
         elif c.strip() and c != "─":
             font = self.bold if cell.bold else self.regular
             draw.text((left + w / 2, top + h * 0.76), c, font=font, fill=color, anchor="ms")
