@@ -136,6 +136,12 @@ pub fn own_branch(target: &Target) -> Option<PathBuf> {
     (!is_main).then_some(top)
 }
 
+/// Whether a folder is the top of a worktree that Claude Code made.
+pub fn is_own_worktree(dir: &Path) -> bool {
+    let made = dir.parent().is_some_and(|p| p.ends_with(".claude/worktrees"));
+    made && checkout(dir).is_ok_and(|c| c.linked && c.top.canonicalize().is_ok_and(|top| top == dir))
+}
+
 struct Checkout {
     top: PathBuf,
     repository: PathBuf,
@@ -201,7 +207,7 @@ fn command(dir: &Path, args: &[&str]) -> Command {
     command
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = match command(dir, args).output() {
         Err(e) if e.kind() == ErrorKind::NotFound => bail!("Install git to see what agents changed."),
         out => out.context("could not run git")?,
@@ -220,7 +226,7 @@ fn line(out: &[u8]) -> String {
     String::from_utf8_lossy(out).trim_end_matches(['\n', '\r']).to_string()
 }
 
-fn text(dir: &Path, args: &[&str]) -> Option<String> {
+pub fn text(dir: &Path, args: &[&str]) -> Option<String> {
     git(dir, args).ok().map(|out| line(&out)).filter(|t| !t.is_empty())
 }
 
@@ -253,6 +259,19 @@ fn diff(top: &Path, from: &str) -> Result<(String, bool)> {
         bail!("git could not compare this folder.");
     }
     Ok((String::from_utf8_lossy(&out).into_owned(), cut))
+}
+
+/// The files with uncommitted work, from `git status --porcelain -z`.
+pub fn uncommitted(status: &[u8]) -> Vec<String> {
+    let mut entries = status.split(|b| *b == 0).filter(|e| e.len() > 3);
+    let mut files = Vec::new();
+    while let Some(entry) = entries.next() {
+        if entry[..2].iter().any(|b| b"RC".contains(b)) {
+            entries.next();
+        }
+        files.push(transcript::clean(&String::from_utf8_lossy(&entry[3..])));
+    }
+    files
 }
 
 /// How many files have uncommitted work, and the ones that `git diff` does not cover.

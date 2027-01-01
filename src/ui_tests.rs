@@ -335,6 +335,64 @@ fn stop_asks_first_and_keeps_its_target() {
     assert!(matches!(s.press(KeyCode::Char('y')), Action::Stop(id, _) if id == "a1"));
 }
 
+/// Selects an agent that is done, in a worktree with work that is nowhere else, and removes it.
+fn removing(s: &mut Screen) -> (crate::app::Removal, crate::remove::Loss) {
+    s.press(KeyCode::End);
+    s.press(KeyCode::Char('x'));
+    assert!(s.text().contains("Remove rename-env-vars from the list?"));
+    let Action::Remove(of, None) = s.press(KeyCode::Char('y')) else { panic!("did not remove") };
+    assert_eq!(of.id, "a6");
+    let files = (1..30).map(|i| format!("src/part{i}.rs")).collect();
+    (of, crate::remove::Loss::sample(files, vec!["0a8236f Rename the variables".into()]))
+}
+
+#[test]
+fn removing_a_finished_agent_asks_first() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.press(KeyCode::End);
+    assert!(s.text().contains("x remove"));
+    s.press(KeyCode::Char('x'));
+    assert!(matches!(s.press(KeyCode::Char('n')), Action::None));
+    let (of, _) = removing(&mut s);
+    // Not twice at once.
+    s.press(KeyCode::Char('x'));
+    assert!(s.text().contains("still going on"));
+    s.app.removed(of, Ok(crate::remove::Removed::Gone));
+    assert!(s.text().contains("Removed. Its conversation stays in your history."));
+}
+
+#[test]
+fn work_is_deleted_only_with_a_key_of_its_own() {
+    use crate::remove::Removed;
+    let mut s = Screen::new(80, 24, true, true);
+    for key in [KeyCode::Char('y'), KeyCode::Char('x'), KeyCode::Enter, KeyCode::Esc] {
+        let (of, loss) = removing(&mut s);
+        s.app.removed(of, Ok(Removed::Loses(loss)));
+        let text = s.text();
+        for part in ["you lose 29", "src/part1.rs", "and more", "ctrl+x delete for good"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(matches!(s.press(key), Action::None));
+        assert!(!s.text().contains("you lose"));
+    }
+    let (of, loss) = removing(&mut s);
+    s.app.removed(of, Ok(Removed::Loses(loss.clone())));
+    let action = s.press_with(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    assert!(matches!(action, Action::Remove(of, Some(agreed)) if of.id == "a6" && agreed == loss));
+}
+
+#[test]
+fn the_question_about_lost_work_does_not_interrupt() {
+    use crate::remove::Removed;
+    let mut s = Screen::new(120, 24, true, true);
+    let (of, loss) = removing(&mut s);
+    s.press(KeyCode::Char('n'));
+    s.app.removed(of, Ok(Removed::Loses(loss)));
+    s.write("Fix it");
+    assert!(s.text().contains("Fix it"));
+    assert!(s.text().contains("rename-env-vars stays: it has 29 files"));
+}
+
 #[test]
 fn new_agent_prompt_is_passed_as_text() {
     let mut s = Screen::new(80, 24, true, true);

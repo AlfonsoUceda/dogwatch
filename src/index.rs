@@ -79,6 +79,14 @@ pub struct Session {
     pub updated_at: i64,
 }
 
+impl Session {
+    /// Where to continue it: in its folder, or in the project when its worktree was removed.
+    pub fn folder(&self) -> &str {
+        let project = crate::transcript::without_worktree(&self.cwd);
+        if !Path::new(&self.cwd).is_dir() && Path::new(project).is_dir() { project } else { &self.cwd }
+    }
+}
+
 /// Differs after the index changed, by this connection or by another one.
 pub type Stamp = (i64, u64);
 

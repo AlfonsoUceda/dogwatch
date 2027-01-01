@@ -33,6 +33,8 @@ mod help;
 mod modes;
 #[path = "ui_projects.rs"]
 mod projects;
+#[path = "ui_remove.rs"]
+mod remove;
 #[path = "ui_reply.rs"]
 mod reply;
 #[path = "ui_select.rs"]
@@ -149,7 +151,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, view: &mut View) {
             usage_ui::narrow(frame, app, conversation);
         } else if app.reading
             || app.asking
-            || !matches!(app.dialog, Dialog::None | Dialog::Stop { .. } | Dialog::ConfirmMove { .. })
+            || !matches!(
+                app.dialog,
+                Dialog::None | Dialog::Stop { .. } | Dialog::Remove(_) | Dialog::ConfirmMove { .. }
+            )
         {
             right(frame, app, view, conversation);
         } else {
@@ -281,6 +286,12 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(ends(question, keys, area.width as usize), area);
         return;
     }
+    if let Dialog::Remove(of) = &app.dialog {
+        let question = vec![Span::styled(format!("Remove {} from the list?", of.name), attention)];
+        let keys = hints(&[("y", "remove"), ("any key", "keep it")]);
+        frame.render_widget(ends(question, keys, area.width as usize), area);
+        return;
+    }
     if let Dialog::ConfirmMove { moving, to } = &app.dialog {
         let (to, copy) = (folder(&app.short_path(to)), if moving.copy { "copy it" } else { "move it" });
         let question = vec![Span::styled(format!("Interrupt it and {copy} to {to}?"), attention)];
@@ -326,6 +337,13 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             hints(&keys)
         }
         (Dialog::Reply(reply), _) => reply::keys(reply),
+        (Dialog::Discard { of, .. }, _) => {
+            let mut keys = vec![("ctrl+x", "delete for good"), ("any other key", "keep it")];
+            if app.can_look(of) {
+                keys.insert(1, ("d", "see the changes"));
+            }
+            hints(&keys)
+        }
         (Dialog::Mode { .. }, _) => hints(&[("enter", "switch"), ("↑↓", "mode"), ("esc", "cancel")]),
         (Dialog::Help { top: 0, below: 0 }, _) => hints(&[("any key", "close")]),
         (Dialog::Help { .. }, _) => hints(&[("↑↓", "scroll"), ("any other key", "close")]),
@@ -418,7 +436,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
                 ("enter", "read"),
                 ("r", app.can_reply().unwrap_or_default()),
                 ("d", "diff"),
-                ("x", "stop"),
+                ("x", app.can_end().unwrap_or_default()),
                 ("n", "new"),
                 ("/", "search"),
                 ("h", "history"),
@@ -441,7 +459,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             if !app.can_switch() {
                 keys.retain(|(key, _)| *key != "shift+tab");
             }
-            if !app.can_stop() {
+            if app.can_end().is_none() {
                 keys.retain(|(key, _)| *key != "x");
             }
             // The logs of an agent that failed can tell why.
@@ -812,6 +830,7 @@ fn tail(text: &str, width: usize) -> String {
 fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     match &mut app.dialog {
         Dialog::Help { top, below } => return help::draw(frame, top, below, area),
+        dialog @ Dialog::Discard { .. } => return remove::draw(frame, dialog, area),
         dialog @ Dialog::Mode { .. } => return modes::draw(frame, dialog, area),
         Dialog::Reply(reply) => return reply::draw(frame, reply, area),
         Dialog::NewAgent { picker: Some(_), .. } | Dialog::Move { .. } => {

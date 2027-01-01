@@ -24,11 +24,11 @@ pub fn session(claude: &Path, session: &Session, agents: &[Agent]) -> Result<Com
     {
         return attach(claude, agent);
     }
-    if !Path::new(&session.cwd).is_dir() {
+    if !Path::new(session.folder()).is_dir() {
         bail!("its directory no longer exists: {}", session.cwd);
     }
     let mut cmd = Command::new(claude);
-    cmd.args(["--resume", &session.id]).current_dir(&session.cwd);
+    cmd.args(["--resume", &session.id]).current_dir(session.folder());
     Ok(cmd)
 }
 
@@ -37,7 +37,7 @@ pub fn session(claude: &Path, session: &Session, agents: &[Agent]) -> Result<Com
 /// does not do it, for example in a folder it was not told to trust yet.
 pub fn in_background(claude: &Path, session: &Session) -> Result<Option<Command>> {
     let mut cmd = Command::new(claude);
-    cmd.args(["--bg", "--resume", &session.id]).current_dir(&session.cwd);
+    cmd.args(["--bg", "--resume", &session.id]).current_dir(session.folder());
     if !agents::run(&mut cmd, agents::LIST_TIMEOUT)?.status.success() {
         return Ok(None);
     }
@@ -93,5 +93,9 @@ mod tests {
         agent.id = Some("bg1".into());
         assert_eq!(args(session(claude, &past("/"), &[agent]).unwrap()), ["attach", "bg1"]);
         assert!(session(claude, &past("/no/such/dir"), &[]).is_err());
+        // Its worktree was removed, and the project is still there.
+        let project = tempfile::tempdir().unwrap();
+        let past = past(&format!("{}/.claude/worktrees/gone", project.path().display()));
+        assert_eq!(session(claude, &past, &[]).unwrap().get_current_dir(), Some(project.path()));
     }
 }

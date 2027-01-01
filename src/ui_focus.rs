@@ -18,7 +18,7 @@ const GREY_FADES: u32 = 18;
 pub fn on_right(app: &App) -> bool {
     match app.dialog {
         Dialog::None => app.reading || app.asking,
-        Dialog::Stop { .. } | Dialog::ConfirmMove { .. } => app.reading,
+        Dialog::Stop { .. } | Dialog::Remove(_) | Dialog::ConfirmMove { .. } => app.reading,
         _ => true,
     }
 }
