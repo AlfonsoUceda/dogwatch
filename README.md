@@ -358,9 +358,10 @@ When Claude Code deletes a transcript, it leaves the index too, unless you turne
 archive. The archive is off by default. It holds complete transcripts, including the output of
 tools, in your user data directory. The copies are readable only by you, but not encrypted.
 
-`dogwatch archive off` stops saving and keeps what is there. `dogwatch archive` prints the
-folder: delete it to delete every copy, or delete one `.jsonl.gz` file to forget one session.
-Unlike the index, the archive can be the only copy of an old session.
+`dogwatch archive off` stops saving, and asks whether to delete what was saved. It tells you how
+many of those sessions Claude Code no longer has, because the archive can be the only copy of an
+old session. Unless you answer `y`, and always in a script, everything stays. `dogwatch archive`
+prints the folder, where you can delete one `.jsonl.gz` file to forget one session.
 
 ## How it works
 
@@ -371,6 +372,7 @@ Unlike the index, the archive can be the only copy of an old session.
 | `src/index.rs` | Keeps a SQLite full-text index, reading only what was appended |
 | `src/ask.rs` | Runs `claude -p` to answer a question, and numbers its sources |
 | `src/history_tools.rs` | The two read-only MCP tools that the answering agent gets |
+| `src/progress.rs` | The spinner of the commands that take a while |
 | `src/archive.rs` | Keeps the optional copies of transcripts, and puts one back to resume it |
 | `src/changes.rs` | Asks git what changed in an agent's folder |
 | `src/pulls.rs` | Asks `gh` about the pull request of each agent |

@@ -127,21 +127,29 @@ impl Index {
     /// Brings the index up to date, reading only what was appended since last time.
     /// Returns whether anything changed.
     pub fn refresh(&mut self) -> Result<bool> {
+        self.refresh_with(|_, _| {})
+    }
+
+    /// Like `refresh`, and reports how many sessions it has read, and of how many.
+    pub fn refresh_with(&mut self, on_read: impl Fn(usize, usize)) -> Result<bool> {
         // Subagent transcripts sit deeper, and only their tokens are read.
         let files = files(&self.projects, "jsonl")?;
         let archived = self.archive.as_ref().map_or(Ok(Vec::new()), Archive::list)?;
         let mut present: HashSet<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let archived: Vec<PathBuf> =
+            archived.into_iter().filter(|p| present.insert(p.to_string_lossy().into_owned())).collect();
+        let total = files.len() + archived.len();
         let mut changed = false;
-        for path in &files {
+        for (done, path) in files.iter().enumerate() {
+            on_read(done, total);
             changed |= readable(self.update(path))?;
             for agent in subagents(path) {
                 changed |= readable(self.update_subagent(path, &agent))?;
             }
         }
-        for path in &archived {
-            if present.insert(path.to_string_lossy().into_owned()) {
-                changed |= readable(self.update_archived(path))?;
-            }
+        for (done, path) in archived.iter().enumerate() {
+            on_read(files.len() + done, total);
+            changed |= readable(self.update_archived(path))?;
         }
         let known: Vec<(i64, String)> = {
             let mut q = self.db.prepare("SELECT row, path FROM sessions")?;
@@ -164,10 +172,21 @@ impl Index {
     /// Saves transcripts to the archive, if it is on. One that cannot be saved does not
     /// stop the others, and the first problem is returned.
     pub fn save_transcripts(&self) -> Result<()> {
+        self.save_transcripts_with(|_, _| {})
+    }
+
+    /// Like `save_transcripts`, and reports how many it has been through, and of how many.
+    pub fn save_transcripts_with(&self, on_saved: impl Fn(usize, usize)) -> Result<()> {
         let Some(archive) = self.archive.as_ref().filter(|a| a.is_on()) else { return Ok(()) };
         let mut result = Ok(());
-        for path in files(&self.projects, "jsonl")? {
-            let saved = archive.save(&path);
+        let files = files(&self.projects, "jsonl")?;
+        for (done, path) in files.iter().enumerate() {
+            on_saved(done, files.len());
+            // Somebody can turn it off in the meantime, and delete what it holds.
+            if !archive.is_on() {
+                break;
+            }
+            let saved = archive.save(path);
             // Claude Code may delete one while they are being saved.
             if saved.is_err() && result.is_ok() && path.exists() {
                 result = saved;

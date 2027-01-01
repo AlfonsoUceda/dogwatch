@@ -34,7 +34,7 @@ impl World {
             {"cwd": own.canonicalize().unwrap(), "name": "own-asker",
              "kind": "interactive", "startedAt": 2, "status": "busy", "pid": 2}]);
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = agents ]; then echo '{agents}'; elif [ \"$1\" = -p ]; then echo \"$*\" > \"$HOME/args\"; \
+            "#!/bin/sh\nif [ \"$1\" = agents ]; then [ ! -e \"$HOME/slow\" ] || sleep 1; echo '{agents}'; elif [ \"$1\" = -p ]; then echo \"$*\" > \"$HOME/args\"; \
              cat > \"$HOME/prompt\"; cat \"$HOME/reply\"; echo 'went wrong' >&2; else echo \"$PWD|$*\"; fi\n"
         );
         let world = World { dir };
@@ -49,8 +49,18 @@ impl World {
 
     /// Starts the interface in a terminal.
     fn interface(&self, folder: &Path) -> (Box<dyn Child + Send + Sync>, Box<dyn MasterPty + Send>) {
+        self.terminal(folder, &[])
+    }
+
+    /// Starts a command in a terminal.
+    fn terminal(
+        &self,
+        folder: &Path,
+        args: &[&str],
+    ) -> (Box<dyn Child + Send + Sync>, Box<dyn MasterPty + Send>) {
         let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 80, ..Default::default() }).unwrap();
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_dogwatch"));
+        command.args(args);
         command.env("DOGWATCH_CLAUDE", self.claude());
         command.env("CLAUDE_CONFIG_DIR", self.dir.path().join("config"));
         command.env("HOME", self.dir.path());
@@ -171,6 +181,61 @@ fn archived_sessions_can_be_found_and_resumed_after_they_are_deleted() {
     assert!(!transcript.exists());
     assert!(w.stdout(&["open", "past"]).ends_with("|--resume past\n"));
     assert_eq!(fs::read(&transcript).unwrap(), original);
+}
+
+#[test]
+fn a_slow_command_shows_a_spinner_in_a_terminal_only() {
+    let w = World::new();
+    fs::write(w.dir.path().join("slow"), "").unwrap();
+    let (mut child, terminal) = w.terminal(w.dir.path(), &["agents"]);
+    let mut screen = terminal.try_clone_reader().unwrap();
+    wait_for(&mut screen, "⠋ Asking Claude Code for its agents…");
+    // It is gone before the result shows.
+    wait_for(&mut screen, "\r\x1b[Kneeds input");
+    assert!(child.wait().unwrap().success());
+
+    let out = w.run(&["agents"]);
+    assert!(out.stdout.starts_with(b"needs input") && out.stderr.is_empty());
+}
+
+#[test]
+fn turning_the_archive_off_deletes_the_saved_sessions_only_after_a_yes() {
+    use std::io::Write;
+    let w = World::new();
+    let projects = w.dir.path().join("config/projects/p");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(29 * 86400);
+    for id in ["past", "live"] {
+        let file = fs::OpenOptions::new().append(true).open(projects.join(format!("{id}.jsonl"))).unwrap();
+        file.set_modified(old).unwrap();
+    }
+    let on = w.stdout(&["archive", "on"]);
+    assert!(on.starts_with("The archive is on. It holds 2 sessions ("));
+    let root = PathBuf::from(on.lines().nth(1).unwrap());
+
+    // Nobody can answer here.
+    assert!(w.stdout(&["archive", "off"]).starts_with("The archive is off. It holds 2 sessions ("));
+
+    let answer = |question: &str, answer: &str, result: &str| {
+        let (mut child, terminal) = w.terminal(w.dir.path(), &["archive", "off"]);
+        let mut screen = terminal.try_clone_reader().unwrap();
+        wait_for(&mut screen, question);
+        terminal.take_writer().unwrap().write_all(answer.as_bytes()).unwrap();
+        wait_for(&mut screen, result);
+        assert!(child.wait().unwrap().success());
+    };
+    answer("Claude Code still has all of them. [y/N] ", "\r", "Nothing was deleted.");
+    assert!(w.stdout(&["archive"]).contains("It holds 2 sessions"));
+
+    fs::remove_file(projects.join("past.jsonl")).unwrap();
+    fs::write(root.join("p/past.jsonl.1.tmp"), "half").unwrap();
+    answer(
+        "no longer has 1 of them, which would be lost for good. [y/N] ",
+        "y\r",
+        "Deleted 2 saved sessions.",
+    );
+    assert!(!root.exists());
+    assert!(w.stdout(&["archive"]).starts_with("The archive is off. It holds 0 sessions"));
+    assert!(projects.join("live.jsonl").exists());
 }
 
 /// Waits until the interface in a terminal shows `text`.
