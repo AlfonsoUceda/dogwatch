@@ -31,7 +31,7 @@ COLS, ROWS = 80, 24
 MINUTE, HOUR, DAY = 60, 3600, 86400
 BACKGROUND, TEXT = "10161f", "d5dde8"
 BAR, KEY = "1a2434", "ffc45c"
-UP, DOWN, ESC, NEXT_MATCH, SAVE = "\x1b[A", "\x1b[B", "\x1b", "\x0e", "\x13"
+UP, DOWN, RIGHT, ESC, NEXT_MATCH, SAVE = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b", "\x0e", "\x13"
 
 # (name, project, started, fields of `claude agents --json`, conversation)
 AGENTS = [
@@ -504,11 +504,13 @@ def tour(clip):
     clip.happen(1.3, "another agent needs you, so it moves up")
     clip.press(UP, 0.4, "go to it")
     clip.press(UP, 1.5)
-    clip.press("/", 0.5, "search every past session")
+    clip.press("h", 1.2, "your past sessions, by day")
+    clip.press("/", 0.5, "search them")
     clip.type("session cookie")
     clip.press(NEXT_MATCH, 0.8, "next match")
     clip.press(NEXT_MATCH, 1.2)
-    clip.press(ESC, 0.4, "back", 0.6)
+    clip.press(ESC, 0.8, "back to the history", 0.6)
+    clip.press(ESC, 0.6, "back to the agents", 0.6)
     clip.press("u", 1, "see where your tokens go")
     clip.press("\t", 0.7, "by project")
     clip.press(DOWN, 0.7)
@@ -612,7 +614,7 @@ def prompts(clip):
     clip.press("\r", 1.2, "start it", 1)
     clip.happen(1.5, "the agent is working")
 
-    for _ in range(3):
+    for _ in range(2):
         clip.press(DOWN, 0.5, "later, in another project")
     clip.press("n", 1, "start a new agent")
     clip.press(DOWN, 0.8, "go through your saved prompts")
@@ -647,9 +649,7 @@ def skills(clip):
                         ("assistant", "The receipt shows the wrong time zone. I'll write a test for it first."),
                         ("Edit", "tests/receipt.rs"))
     clip.press("\r", 1.2, "start it", 1)
-    clip.happen(0.8, "the agent is working")
-    clip.press(DOWN, 0.4, "look at it")
-    clip.press(DOWN, 3, "the agent follows the skill")
+    clip.happen(3.5, "the agent follows the skill")
 
 
 def replies(clip):
@@ -703,6 +703,22 @@ def replies(clip):
         hook.wait(timeout=5)
 
 
+def history(clip):
+    clip.hold(1)
+    clip.press("h", 1.5, "your past sessions, by day")
+    for _ in range(2):
+        clip.press(RIGHT, 0.8, "go to the next day")
+    clip.press("\r", 1, "read the conversation")
+    for _ in range(6):
+        clip.press(UP, 0.25, "scroll through it")
+    clip.press(ESC, 0.8, "back to the list")
+    clip.press("/", 0.5, "search from here too")
+    clip.type("yen")
+    clip.hold(1.2)
+    clip.press(ESC, 1.2, "what you found stays selected", 0.6)
+    clip.press(ESC, 1.5, "back to the agents", 0.6)
+
+
 def search(clip):
     clip.press("/", 0.5, "search every past session")
     clip.type("session cookie")
@@ -729,7 +745,7 @@ def usage(clip):
     clip.press(DOWN, 1.4)
 
 
-NAMES = {UP: "↑", DOWN: "↓", ESC: "esc", NEXT_MATCH: "ctrl+n", "\t": "tab", "\r": "enter",
+NAMES = {UP: "↑", DOWN: "↓", RIGHT: "→", ESC: "esc", NEXT_MATCH: "ctrl+n", "\t": "tab", "\r": "enter",
          "\x15": "ctrl+u", SAVE: "ctrl+s"}
 
 
@@ -752,7 +768,7 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--fonts", type=Path, default=Path("/usr/share/fonts/truetype/jetbrains-mono"))
     args = parser.parse_args()
-    scenes = {"demo": tour, "diff": diff, "projects": projects, "prompts": prompts,
+    scenes = {"demo": tour, "diff": diff, "history": history, "projects": projects, "prompts": prompts,
               "pulls": pulls, "replies": replies, "skills": skills, "search": search, "usage": usage}
     with ProcessPoolExecutor() as pool:
         films = [pool.submit(film, name, scene, args.binary.resolve(), Painter(args.fonts, 22), args.out)

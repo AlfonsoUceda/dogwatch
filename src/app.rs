@@ -168,17 +168,25 @@ pub struct App {
     pub items: Vec<Item>,
     pub past: usize,
     pub selected: usize,
-    /// Set by the first listing or key. Until then nobody chose the selected entry.
-    settled: bool,
+    /// Whether the agents have been listed, or failed to be.
+    pub listed: bool,
     /// Whether the agents are grouped by project instead of by state.
     pub by_project: bool,
+    /// Whether the left pane lists the past sessions instead of the agents.
+    pub history: bool,
+    /// The past session continued last. Once it runs, it is found among the agents.
+    opened: Option<String>,
+    /// What was selected on each screen that the current one covers.
+    covered: Vec<Option<String>>,
     pub search: Option<Search>,
     /// Whether the screen shows the questions instead of a conversation.
     pub asking: bool,
-    before_asking: Option<String>,
     pub ask: Ask,
     /// Set while the usage screen is shown.
     pub usage: Option<Screen>,
+    /// The list below the usage, which can change to show a session: whether it is the
+    /// history, what is selected, and what it covers.
+    below_usage: (bool, Option<String>, Vec<Option<String>>),
     pub dialog: Dialog,
     /// An answer that could not be delivered, and the session it was for.
     pub unsent: Option<(String, String)>,
@@ -228,13 +236,16 @@ impl App {
             items: Vec::new(),
             past: 0,
             selected: 0,
-            settled: false,
+            listed: false,
             by_project,
+            history: false,
+            opened: None,
+            covered: Vec::new(),
             search: None,
             asking: false,
-            before_asking: None,
             ask: Ask::default(),
             usage: None,
+            below_usage: Default::default(),
             dialog: Dialog::None,
             unsent: None,
             unstarted: None,
@@ -267,6 +278,7 @@ impl App {
     }
 
     pub fn set_agents(&mut self, listed: Result<Vec<Agent>>) -> Result<()> {
+        self.listed = true;
         match listed {
             Ok(agents) => {
                 self.agents = agents;
@@ -274,13 +286,11 @@ impl App {
                 let new = self.agents.iter().find(|a| a.id.is_some() && a.id == self.awaited);
                 if let Some(key) = new.map(Agent::key) {
                     self.awaited = None;
+                    // It was started from the history, but it is listed with the agents.
+                    if std::mem::take(&mut self.history) {
+                        self.covered.pop();
+                    }
                     return self.reload_at(Some(key));
-                }
-                // The history is on screen first. Start at the top all the same, where the
-                // agents that need you are, and not on the past session that was there.
-                if !std::mem::replace(&mut self.settled, true) {
-                    self.selected = 0;
-                    return self.reload_at(None);
                 }
             }
             // Keep the last known agents, and say that they may be out of date.
@@ -306,6 +316,16 @@ impl App {
             if let Some(id) = &a.session_id {
                 by_id.insert(id, a);
             }
+        }
+
+        // A past session that was continued is an agent now, so follow it there.
+        let browsing = self.history && self.search.is_none() && !self.asking;
+        if browsing
+            && self.opened.as_ref().is_some_and(|o| key.as_ref() == Some(o) && by_id.contains_key(o.as_str()))
+        {
+            self.history = false;
+            self.opened = None;
+            self.covered.pop();
         }
 
         let mut items = Vec::new();
@@ -336,7 +356,10 @@ impl App {
                 }
             }
             self.past = past.len();
-            for a in &self.agents {
+            if self.history {
+                items.extend(past.into_iter().map(|s| self.session_item(s, None, 0)));
+            }
+            for a in self.agents.iter().filter(|_| !self.history) {
                 let session = a.session_id.as_ref().and_then(|id| seen.get(id)).cloned();
                 let title = session.as_ref().map(|s| s.title.clone()).filter(|t| !t.is_empty());
                 items.push(Item {
@@ -356,17 +379,6 @@ impl App {
             } else {
                 items.sort_by_key(|i| i.group);
             }
-            items.extend(past.into_iter().map(|s| Item {
-                key: s.id.clone(),
-                group: Group::History,
-                project: None,
-                name: s.title.clone(),
-                cwd: s.cwd.clone(),
-                time: self.date(s.updated_at),
-                hits: 0,
-                agent: None,
-                session: Some(s),
-            }));
         }
         self.items = items;
         let same = key.as_ref().and_then(|k| self.items.iter().position(|i| i.key == *k));
@@ -374,7 +386,7 @@ impl App {
         self.load_preview(same.is_some())
     }
 
-    /// A session found by searching or asking, which can also be a live agent.
+    /// A session from the history, or found by searching or asking, which can also be a live agent.
     fn session_item(&self, s: Session, agent: Option<&Agent>, hits: usize) -> Item {
         let live = agent.is_some_and(Agent::is_running);
         Item {
@@ -388,6 +400,66 @@ impl App {
             agent: agent.cloned(),
             session: Some(s),
         }
+    }
+
+    /// Goes back to the screen below this one. What was selected here stays selected if it is
+    /// listed there too.
+    fn uncover(&mut self) -> Result<()> {
+        let here = self.current().map(|i| i.key.clone());
+        let before = self.covered.pop().flatten();
+        self.scroll = None;
+        self.reload_at(here.clone())?;
+        if here.is_none() || self.current().map(|i| &i.key) != here.as_ref() {
+            self.selected = 0;
+            self.reload_at(before)?;
+        }
+        Ok(())
+    }
+
+    fn cover(&mut self) {
+        self.covered.push(self.current().map(|i| i.key.clone()));
+        self.reading = false;
+    }
+
+    fn toggle_history(&mut self) -> Result<()> {
+        self.history = !self.history;
+        self.opened = None;
+        if !self.history {
+            self.reading = false;
+            return self.uncover();
+        }
+        self.cover();
+        self.search_again()
+    }
+
+    /// Selects a session on the screen that lists it: with the agents, or in the history.
+    /// Returns whether there is one.
+    pub fn show(&mut self, id: &str) -> Result<bool> {
+        let find = |app: &App| app.items.iter().position(|i| i.session.as_ref().is_some_and(|s| s.id == id));
+        if find(self).is_none() {
+            self.toggle_history()?;
+            if find(self).is_none() {
+                self.toggle_history()?;
+                return Ok(false);
+            }
+        }
+        if let Some(i) = find(self) {
+            self.select(i)?;
+        }
+        Ok(true)
+    }
+
+    /// Selects the first session of the next day in the history, or of this or the previous one.
+    fn select_day(&mut self, forward: bool) -> Result<()> {
+        let day = |i: usize| self.items[i].session.as_ref().map(|s| self.day(s.updated_at));
+        let at = self.selected;
+        let to = if forward {
+            (at + 1..self.items.len()).find(|&i| day(i) != day(at)).unwrap_or(at)
+        } else {
+            let last = at.saturating_sub(1);
+            (0..last).rev().find(|&i| day(i) != day(last)).map_or(0, |i| i + 1)
+        };
+        self.select(to)
     }
 
     fn load_preview(&mut self, same: bool) -> Result<()> {
@@ -545,7 +617,6 @@ impl App {
     /// `page` is how many lines of conversation fit on the screen, `top` the first one shown.
     pub fn key(&mut self, key: KeyEvent, page: usize, top: usize) -> Result<Action> {
         self.notice = None;
-        self.settled = true;
         (self.follow, self.awaited) = (false, None);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
@@ -583,29 +654,34 @@ impl App {
             KeyCode::Char('q') => return Ok(Action::Quit),
             KeyCode::Char('?') => self.dialog = Dialog::Help,
             KeyCode::Char('/') => {
+                self.cover();
                 self.search = Some(Search { query: String::new(), project: None });
-                self.reading = false;
                 self.search_again()?;
             }
             KeyCode::Char('a') => {
+                self.cover();
                 self.asking = true;
-                self.reading = false;
-                // Without sources to show, the selection in the list stays as it is.
-                self.before_asking = self.current().map(|i| i.key.clone());
                 self.reload()?;
             }
             KeyCode::Char('u') => {
                 let mut usage = Screen::default();
                 usage.load(&self.index, &self.agents)?;
                 self.usage = Some(usage);
+                let selected = self.current().map(|i| i.key.clone());
+                self.below_usage = (self.history, selected, self.covered.clone());
                 self.reading = false;
             }
+            KeyCode::Char('h') => self.toggle_history()?,
             KeyCode::Tab => self.reading = !self.reading,
+            KeyCode::Esc if self.history && !self.reading => self.toggle_history()?,
+            KeyCode::Esc if self.history => self.reading = false,
             KeyCode::Esc => (self.reading, self.diff) = (false, false),
             KeyCode::Char('d') => self.toggle_changes(),
-            KeyCode::Char('p') => self.toggle_projects()?,
+            KeyCode::Char('p') if !self.history => self.toggle_projects()?,
             KeyCode::Right if self.showing_changes() => self.file_step = Some(1),
             KeyCode::Left if self.showing_changes() => self.file_step = Some(-1),
+            KeyCode::Right if self.history && !self.reading => self.select_day(true)?,
+            KeyCode::Left if self.history && !self.reading => self.select_day(false)?,
             KeyCode::Up | KeyCode::Char('k') if self.reading => {
                 return Ok(self.scroll_to(top.saturating_sub(1)));
             }
@@ -683,17 +759,19 @@ impl App {
             KeyCode::Esc | KeyCode::Char('u') => {
                 if code == KeyCode::Char('u') || !usage.back() {
                     self.usage = None;
+                    let (history, selected, covered) = std::mem::take(&mut self.below_usage);
+                    if history != self.history {
+                        (self.history, self.covered) = (history, covered);
+                        self.reload_at(selected)?;
+                    }
                 }
             }
             KeyCode::Enter => {
                 let Some(id) = usage.enter(today) else { return Ok(Action::None) };
-                match self.items.iter().position(|i| i.session.as_ref().is_some_and(|s| s.id == id)) {
-                    Some(i) => {
-                        self.select(i)?;
-                        return Ok(self.read());
-                    }
-                    None => return Ok(self.say("It has no conversation to show.".into())),
+                if self.show(&id)? {
+                    return Ok(self.read());
                 }
+                return Ok(self.say("It has no conversation to show.".into()));
             }
             _ => usage.key(code, today),
         }
@@ -706,8 +784,7 @@ impl App {
         match code {
             KeyCode::Esc => {
                 self.search = None;
-                self.scroll = None;
-                self.reload()?;
+                self.uncover()?;
                 return Ok(Action::None);
             }
             KeyCode::Tab => search.project = if search.project.is_some() { None } else { of_selected },
@@ -733,11 +810,8 @@ impl App {
                 return Ok(Action::StopAsking);
             }
             KeyCode::Esc => {
-                // A source that was looked at stays selected, as after a search.
-                let key = self.current().map(|i| i.key.clone()).or(self.before_asking.take());
                 self.asking = false;
-                self.scroll = None;
-                self.reload_at(key)?;
+                self.uncover()?;
             }
             KeyCode::PageUp => self.ask.scroll = Some(top.saturating_sub(page.max(2) - 1)),
             KeyCode::PageDown => self.ask.scroll = Some(top + page.max(2) - 1),
@@ -938,7 +1012,10 @@ impl App {
             }
         });
         match command {
-            Ok(command) => Action::Open(command),
+            Ok(command) => {
+                self.opened = Some(item.key);
+                Action::Open(command)
+            }
             Err(e) => self.say(format!("Can't open it: {e:#}")),
         }
     }
@@ -1016,7 +1093,10 @@ impl App {
         let session = self.index.by_id(&answer.session).and_then(|s| s.context("the session is gone"));
         // Claude Code may have deleted it, and the archive still have it.
         match session.and_then(|s| self.index.restore(s.row).map(|_| s)) {
-            Ok(session) => Action::Reply(answer, Some(session)),
+            Ok(session) => {
+                self.opened = Some(session.id.clone());
+                Action::Reply(answer, Some(session))
+            }
             Err(e) => {
                 self.replied(answer, Err(e));
                 Action::None
@@ -1085,6 +1165,19 @@ impl App {
             _ => "%b %Y",
         };
         at.format(format).to_string()
+    }
+
+    /// Title of the day, or for old sessions the month, that a session is listed under.
+    pub fn day(&self, at_ms: i64) -> String {
+        let Some(at) = Local.timestamp_millis_opt(at_ms).single() else { return String::new() };
+        let format = match (self.now.date_naive() - at.date_naive()).num_days() {
+            ..=0 => "TODAY",
+            1 => "YESTERDAY",
+            2..7 => "%A",
+            7..300 => "%b %-d",
+            _ => "%b %Y",
+        };
+        at.format(format).to_string().to_uppercase()
     }
 
     pub fn started(&self, at_ms: i64) -> String {

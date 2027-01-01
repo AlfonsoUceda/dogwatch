@@ -1,4 +1,4 @@
-//! Draws the split view: agents and history on the left, the conversation on the right.
+//! Draws the split view: agents or history on the left, the conversation on the right.
 
 use crate::agents::Phase;
 use crate::app::{App, Dialog, Group, Item, chosen};
@@ -82,7 +82,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, view: &mut View) {
             list(frame, app, view, body);
         }
     } else {
-        let left = if w >= 100 { 40 } else { 33 };
+        let left = match w {
+            // Past sessions are told apart by their titles, so those get more room.
+            100.. if app.history && app.usage.is_none() => (w * 2 / 5).clamp(40, 64),
+            100.. => 40,
+            _ => 33,
+        };
         let pane = Rect::new(0, body.y, left, body.height);
         if app.usage.is_some() {
             usage_ui::list(frame, app, pane);
@@ -164,10 +169,15 @@ fn header(frame: &mut Frame, app: &App, area: Rect) {
             None => "history · all projects".into(),
         },
         None if app.indexing => "reading history…".into(),
+        None if app.history => format!("history · {}", sessions(app.past)),
         None if app.past == 1 => "1 past session".into(),
         None => format!("{} past sessions", app.past),
     };
     frame.render_widget(ends(left, vec![Span::styled(right, dim())], area.width as usize), area);
+}
+
+fn sessions(n: usize) -> String {
+    format!("{n} session{}", if n == 1 { "" } else { "s" })
 }
 
 fn footer(frame: &mut Frame, app: &App, area: Rect) {
@@ -238,6 +248,15 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         _ if app.reading && app.showing_changes() => {
             hints(&[("↑↓", "scroll"), ("←→", "file"), ("tab", "list"), ("d", "conversation")])
         }
+        _ if app.history => hints(&[
+            ("enter", "read"),
+            ("r", "continue"),
+            ("←→", "day"),
+            ("/", "search"),
+            ("a", "ask"),
+            ("?", "help"),
+            ("esc", "agents"),
+        ]),
         _ => {
             let mut keys = vec![
                 ("enter", "read"),
@@ -246,6 +265,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
                 ("x", "stop"),
                 ("n", "new"),
                 ("/", "search"),
+                ("h", "history"),
                 ("a", "ask"),
                 ("u", "usage"),
             ];
@@ -257,7 +277,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             keys.extend([("l", "logs"), ("c", "Claude Code"), ("tab", "pane"), ("?", "help")]);
             // At 80 columns not every key fits. The help lists these too.
-            for spare in ["tab", "c", "l", "u", "a", "n"] {
+            for spare in ["tab", "c", "l", "u", "a", "n", "h"] {
                 if hints(&keys).iter().map(Span::width).sum::<usize>() > area.width as usize {
                     keys.retain(|(key, _)| *key != spare);
                 }
@@ -344,8 +364,7 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         ];
         let top = Rect { height: 1, ..area };
         frame.render_widget(Paragraph::new(Line::from(field)).style(Style::new().bg(t.field)), top);
-        let n = app.items.len();
-        let count = format!("{n} session{}", if n == 1 { "" } else { "s" });
+        let count = sessions(app.items.len());
         let line =
             ends(vec![Span::styled(count, dim())], vec![Span::styled("newest first", dim())], width - 2);
         frame.render_widget(indent(line), Rect { y: area.y + 1, height: 1, ..area });
@@ -360,7 +379,8 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     let mut section = None;
     for (i, item) in app.items.iter().enumerate() {
         let start = rows.len();
-        let here = Some((item.project.is_none().then_some(item.group), item.project.as_ref()));
+        let day = item.session.as_ref().filter(|_| app.history).map(|s| app.day(s.updated_at));
+        let here = Some((item.project.is_none().then_some(item.group), item.project.as_ref(), day.clone()));
         if app.search.is_none() && !app.asking && section != here {
             let first = section.is_none();
             section = here;
@@ -371,11 +391,10 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
                 (_, Group::Idle) => ("IDLE", dim()),
                 (_, Group::Elsewhere) => ("OPEN IN ANOTHER TERMINAL", dim()),
                 (_, Group::Finished) => ("FINISHED", dim()),
-                (_, Group::History) => ("HISTORY", dim()),
+                (_, Group::History) => (day.as_deref().unwrap_or("HISTORY"), dim()),
             };
             let hint = match item.group {
-                Group::History => "/ search",
-                _ if !first => "",
+                _ if !first || app.history => "",
                 _ if app.by_project => "p by state",
                 _ => "p by project",
             };
@@ -397,12 +416,18 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         let bar = if selected { Span::styled("▌", Style::new().fg(bar_color)) } else { Span::raw(" ") };
         let name = if selected { bold(plain()) } else { plain() };
         let inner = width.saturating_sub(5);
+        // The history has its dates in the titles, which leaves room for the project.
+        let side = match app.history && app.search.is_none() && !app.asking {
+            true if width < 40 => String::new(),
+            true => fit_text(&folder(without_worktree(&item.cwd)), inner * 2 / 5),
+            false => item.time.clone(),
+        };
         let mut first =
             vec![bar.clone(), Span::raw(" "), Span::styled(symbol.to_string(), symbol_style), Span::raw(" ")];
         first.extend(
             ends(
                 highlight(&item.name.replace('\n', " "), app.query(), name),
-                vec![Span::styled(item.time.clone(), faint)],
+                vec![Span::styled(side, faint)],
                 inner,
             )
             .spans,
@@ -456,8 +481,11 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
             _ if app.asking => &["The sessions behind an answer", "show up here."],
             Some(_) if app.indexing => &["Still reading your history…"],
             Some(_) => &["Nothing found.", "Try fewer words, or the start", "of a word."],
-            None if app.indexing => &["Reading your history…"],
-            None => &["No agents or history yet.", "", "Press n to start an agent."],
+            None if app.history && app.indexing => &["Reading your history…"],
+            None if app.history => &["No past sessions yet."],
+            None if !app.listed => &["Looking for agents…"],
+            None if app.agents_error.is_some() => &[],
+            None => &["No agents yet.", "", "Press n to start one, or h", "to see your past sessions."],
         };
         rows.extend(text.iter().map(|l| Line::styled(format!(" {l}"), dim())));
     }
@@ -816,6 +844,7 @@ fn help(frame: &mut Frame, area: Rect) {
         ("x", "stop an agent, asks first"),
         ("n", "new agent; / there lists skills"),
         ("/", "search every conversation"),
+        ("h", "past sessions; ←→ by day"),
         ("a", "ask about your past sessions"),
         ("u", "tokens by session and project"),
         ("tab", "switch between the two panes"),
@@ -827,8 +856,7 @@ fn help(frame: &mut Frame, area: Rect) {
     lines.extend(rows.map(|(key, what)| {
         Line::from(vec![Span::styled(format!("{key:<11}"), bold(plain())), Span::styled(what, dim())])
     }));
-    let marks =
-        ["! needs you   ● working   ○ idle", "◇ open in another terminal", "✓ done   ✕ failed   - stopped"];
+    let marks = ["! needs you  ● working  ○ idle  ✓ done", "✕ failed  - stopped  ◇ other terminal"];
     lines.extend(marks.map(|m| Line::styled(m, dim())));
     frame.render_widget(Paragraph::new(lines), area);
 }
