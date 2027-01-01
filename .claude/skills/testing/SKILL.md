@@ -12,10 +12,16 @@ cargo test --locked
 cargo build --release
 ```
 
-## Use it with the real Claude Code
+## Use it with the real Claude Code, OpenCode and Codex
 
-`scripts/sandbox.sh` runs dogwatch and the real `claude` in a home of their own. A small program stands
-in for the model, so it needs no account and costs nothing. Linux only. Needs tmux, python3 and `claude`.
+`scripts/sandbox.sh` runs dogwatch and the real `claude`, `opencode` and `codex` in a home of their own. A small program stands
+in for the model, so it needs no account and costs nothing. Linux only. Needs tmux, python3 and
+`claude`. The other two are in it when they are on your `PATH`:
+
+```
+npm install --prefix ~/.cache/dogwatch-tools @opencode/cli @openai/codex
+export PATH=~/.cache/dogwatch-tools/node_modules/.bin:$PATH
+```
 
 ```
 s=.claude/skills/testing/scripts/sandbox.sh
@@ -33,7 +39,12 @@ $s stop                                   # ends all its processes and deletes i
 Each command prints the whole screen. A word in capitals in the prompt picks what the agent does:
 `PERM`, `LONGCMD`, `TWOASK`, `QUESTION`, `MULTIQ`, `OPENQ`, `PLANIT`, `WRITE`, `SLOW`, `LONG`, `FAIL` and
 `GIVEUP`. The top of `scripts/model.py` explains them. To test two versions at once, give each its own
-`SANDBOX` folder and `PORT`.
+`SANDBOX` folder and `PORT`. Codex refuses to run in `/tmp`, so the folder is in `~/.cache`.
+
+Run each case with all three tools. In the prompt of a new agent, `BTab` goes to the next one:
+`$s keys n BTab "type:PERM deploy" Enter wait:8`. For OpenCode and Codex, the words are `PERM`, `LONGCMD`,
+`TWOASK`, `QUESTION`, `MULTIQ`, `WRITE`, `SLOW`, `LONG` and `FAIL`. Codex asks about files only outside the
+project, with `WRITE OUTSIDE`, and asks questions only in plan mode.
 
 - Permissions and choices can be answered with `r` only for agents started with `n` in dogwatch, or after
   `$s run dogwatch answers on`.
@@ -43,11 +54,14 @@ Each command prints the whole screen. A word in capitals in the prompt picks wha
 - Read the whole screen. Cutting it with `grep` or `head` has hidden the bug before.
 - Stop only processes of the sandbox. Never use `pkill claude`, which ends the user's own agents.
 
+- OpenCode and Codex go on when a terminal closes. `$s run opencode service stop` and
+  `$s run codex app-server daemon stop` end them.
+
 ## Press random keys
 
 ```
 pip install pyte pillow
-python3 .claude/skills/testing/scripts/random_keys.py target/release/dogwatch --seed 1 --seconds 60
+python3 .claude/skills/testing/scripts/random_keys.py target/release/dogwatch --seed 1 --seconds 60 --all-tools
 ```
 
 Run a few seeds side by side. It reports a crash, with its message, or a freeze.
@@ -62,6 +76,10 @@ Try the ones that your change can touch.
 | Several pasted lines | The agent got one long line |
 | `esc`, an error, or `q` while sending | Typed text or the message was lost |
 | Two actions on one agent at once | A reply during a mode switch went to a copy of the agent |
+| OpenCode or Codex is off, was stopped, or hangs (`kill -STOP` on its program) | Should not hide the agents of the others |
+| A tool is not installed (take its link out of `bin/` in the sandbox) | Should be nowhere on screen |
+| A moved agent of Codex | It stayed in its old folder in the list |
+| `ctrl+z` in OpenCode or Codex | The screen stayed empty |
 | `claude` hangs or fails (`DOGWATCH_CLAUDE` can point to a script that sleeps) | The app froze |
 | The terminal is closed | dogwatch went on, with a busy processor |
 | The binary is replaced while it runs | `r` and `a` stopped working |
@@ -75,5 +93,5 @@ Try the ones that your change can touch.
 ## Report
 
 Repeat each bug in the app after you fix it, and give it a test. Say what you used: "the real Claude
-Code with a stand-in for the model, on Linux". That leaves real answers, desktop notifications and use
+Code, OpenCode and Codex with a stand-in for the model, on Linux". That leaves real answers, desktop notifications and use
 on a Mac untested, so say so when they matter.

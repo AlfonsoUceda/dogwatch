@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>dogwatch: watch over your Claude Code agents from the terminal</title>
-<meta name="description" content="A free, open source terminal app that shows which Claude Code agents need you, lets you answer them from one list, and searches all your past sessions.">
+<title>dogwatch: watch over your coding agents from the terminal</title>
+<meta name="description" content="A free, open source terminal app that shows which agents of Claude Code, OpenCode and Codex need you, lets you answer them from one list, and searches all your past sessions.">
 <meta name="theme-color" content="#ffc45c">
 <meta property="og:type" content="website">
 <meta property="og:title" content="dogwatch">
-<meta property="og:description" content="Watch over your Claude Code agents from the terminal.">
+<meta property="og:description" content="Watch over your agents of Claude Code, OpenCode and Codex from the terminal.">
 <meta property="og:url" content="https://alfonsouceda.github.io/dogwatch/">
 <meta property="og:image" content="https://alfonsouceda.github.io/dogwatch/site/social.png">
 <meta name="twitter:card" content="summary_large_image">
@@ -100,7 +100,7 @@ nav{gap:0 18px;font-size:16px}
     <div class="top">
       <div>
         <h1>Know which agent needs&nbsp;you</h1>
-        <p class="lead">dogwatch watches over your Claude Code agents from the terminal: the ones running now, and every past session, searchable across all your projects.</p>
+        <p class="lead">dogwatch watches over your agents of Claude Code, OpenCode and Codex from the terminal: the ones running now, and every past session, searchable across all your projects.</p>
         <div class="cmd"><code><span>cargo install</span> <span>--locked</span> <span>--git</span> https://github.com/<wbr>AlfonsoUceda/<wbr>dogwatch</code><button type="button">Copy</button></div>
         <p class="small">Free and open source, for macOS and Linux. <a href="#install">What you need first</a></p>
       </div>
@@ -121,9 +121,18 @@ nav{gap:0 18px;font-size:16px}
         <div class="key" aria-hidden="true">r</div>
         <h2>Answer without leaving the list</h2>
         <p>Agents waiting for you come first. Press <kbd>r</kbd> to allow a command, pick an option or send a reply. Write to one that is still working, and your message goes out when it finishes.</p>
-        <p>Agents you start with <code>claude</code> in another terminal can be answered here too, once you run <code>dogwatch answers on</code>.</p>
+        <p>Agents you start in another terminal can be answered here too. For Claude Code, run <code>dogwatch answers on</code> once.</p>
       </div>
       <div class="rec"><img loading="lazy" src="replies.gif" width="1084" height="798" alt="Allowing a push, choosing an option, refusing a command with a reason and replying to a question, all from the list"></div>
+    </section>
+    <section class="feat">
+      <div>
+        <div class="key" aria-hidden="true">n</div>
+        <h2>Claude Code, OpenCode and Codex in one list</h2>
+        <p>Use one of them or all three, with the same keys. Press <kbd>n</kbd> to start an agent, and <kbd>shift+tab</kbd> to pick its tool.</p>
+        <p>There is nothing to set up. dogwatch finds the tools that you have installed, and leaves out the others.</p>
+      </div>
+      <div class="rec"><img loading="lazy" src="tools.gif" width="1084" height="798" alt="Allowing an agent of OpenCode to change a file, answering a question of Codex, starting an agent of Codex and searching the sessions of all three"></div>
     </section>
     <section class="feat">
       <div>
@@ -169,7 +178,7 @@ nav{gap:0 18px;font-size:16px}
         <div><dt><kbd>n</kbd> Start an agent</dt><dd>From a new prompt, one you saved or a skill, in any of your projects.</dd></div>
         <div><dt><kbd>p</kbd> Group by project</dt><dd>Projects where an agent needs you come first.</dd></div>
         <div><dt><kbd>m</kbd> Move an agent</dt><dd>Send it to another project, along with its conversation.</dd></div>
-        <div><dt><kbd>shift+tab</kbd> Switch the mode</dt><dd>Manual, accept edits, plan or auto, without interrupting the agent.</dd></div>
+        <div><dt><kbd>shift+tab</kbd> Switch the mode</dt><dd>Let an agent plan first, or edit without asking, while it works.</dd></div>
         <div><dt><kbd>y</kbd> Copy</dt><dd>Take a message, several of them or a few lines. Dragging the mouse works too.</dd></div>
         <div><dt><kbd>h</kbd> Browse your history</dt><dd>Past sessions by day, on a screen of their own.</dd></div>
       </dl>
@@ -179,7 +188,7 @@ nav{gap:0 18px;font-size:16px}
   <section class="in data">
     <h2>Your history stays with you</h2>
     <div>
-      <p>dogwatch reads the transcripts that Claude Code already keeps on your computer. Its search index stays there too, readable only by you.</p>
+      <p>dogwatch reads the conversations that your tools already keep on your computer. Its search index stays there too, readable only by you.</p>
       <p>It makes no network requests of its own. <code>gh</code> reads your pull requests from GitHub if you have it, and asking your history a question sends it, with the parts Claude reads, to Claude through your own Claude Code.</p>
       <p><a href="https://github.com/AlfonsoUceda/dogwatch#your-data">Everything it reads and keeps</a></p>
     </div>
@@ -191,20 +200,20 @@ nav{gap:0 18px;font-size:16px}
       <div>
         <p>You need:</p>
         <ul>
-          <li><a href="https://code.claude.com/docs/en/agent-view">Claude Code</a> with background agents</li>
+          <li>at least one of <a href="https://code.claude.com/docs/en/agent-view">Claude Code</a>, <a href="https://opencode.ai">OpenCode</a> 2 and <a href="https://developers.openai.com/codex/cli">Codex</a></li>
           <li>Rust 1.89 or later</li>
           <li>a C compiler, for the bundled SQLite</li>
         </ul>
         <div class="cmd"><code><span>cargo install</span> <span>--locked</span> <span>--git</span> https://github.com/<wbr>AlfonsoUceda/<wbr>dogwatch</code><button type="button">Copy</button></div>
         <p>Then run <code><b>dogwatch</b></code>, and press <code><b>?</b></code> for all the keys.</p>
-        <p>This is an early version. So far it has been tested with the real Claude Code on Linux, with a stand-in for the model, so please <a href="https://github.com/AlfonsoUceda/dogwatch/issues">open an issue</a> if something is off.</p>
+        <p>This is an early version. So far it has been tested with the real Claude Code, OpenCode and Codex on Linux, with a stand-in for the model, so please <a href="https://github.com/AlfonsoUceda/dogwatch/issues">open an issue</a> if something is off.</p>
       </div>
     </div>
   </section>
 </main>
 
 <footer class="in">
-  <span>dogwatch is an independent project, not made by Anthropic.</span>
+  <span>dogwatch is an independent project, not made by Anthropic, OpenCode or OpenAI.</span>
   <a href="https://github.com/AlfonsoUceda/dogwatch#readme">Documentation</a>
   <a href="https://github.com/AlfonsoUceda/dogwatch/blob/main/LICENSE">MIT licence</a>
 </footer>

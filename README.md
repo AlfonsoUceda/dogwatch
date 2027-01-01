@@ -2,8 +2,9 @@
 
 # dogwatch
 
-Watch over your Claude Code agents from the terminal: the ones running now, and every
-past session, searchable across all your projects.
+Watch over your coding agents from the terminal: the ones running now, and every past session,
+searchable across all your projects. It works with Claude Code, OpenCode and Codex, and shows the
+ones that you have installed.
 
 ![Watching an agent work, going to another one that needs an answer, searching past sessions and showing token usage](docs/demo.gif)
 
@@ -13,7 +14,8 @@ past session, searchable across all your projects.
   opening the agent.
 - **Write while they work.** Your message waits in line, and goes out when the agent finishes.
 - **Stay in one place.** `enter` shows a conversation next to the list, and `r` continues it, so
-  there is no need to go to Claude Code and back.
+  there is no need to open the agent and come back.
+- **Mix your tools.** Agents of Claude Code, OpenCode and Codex share one list, with the same keys.
 - **See what they changed.** `d` shows the git branch and diff of an agent's folder. Comment on
   its lines, and the agent gets all of your comments at once.
 - **Follow their pull requests.** Each agent shows whether its pull request is open, passing its
@@ -25,21 +27,54 @@ past session, searchable across all your projects.
 - **Ask your history.** "How did I fix that login bug?" gets an answer, with the sessions it
   comes from.
 
-dogwatch is an early version. So far it has been tested with the real Claude Code on Linux, with
-a stand-in for the model, so please
+dogwatch is an early version. So far it has been tested with the real Claude Code, OpenCode and Codex
+on Linux, with a stand-in for the model, so please
 [open an issue](https://github.com/AlfonsoUceda/dogwatch/issues) if something is off.
 
 ## Install
 
-You need Rust 1.89 or later, a C compiler (for the bundled SQLite), and
-[Claude Code](https://code.claude.com/docs/en/agent-view) with background agents.
+You need Rust 1.89 or later, a C compiler (for the bundled SQLite), and at least one of these:
+
+- [Claude Code](https://code.claude.com/docs/en/agent-view) with background agents
+- [OpenCode](https://opencode.ai) 2
+- [Codex](https://developers.openai.com/codex/cli), tested with version 0.180
 
 ```
 cargo install --locked --git https://github.com/AlfonsoUceda/dogwatch
 ```
 
-Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
-`--claude <path>` or `DOGWATCH_CLAUDE`.
+Then run `dogwatch`. If one of them is not on your `PATH`, point to it with `--claude <path>`,
+`--opencode <path>` or `--codex <path>`, or with `DOGWATCH_CLAUDE`, `DOGWATCH_OPENCODE` or
+`DOGWATCH_CODEX`.
+
+## Claude Code, OpenCode and Codex
+
+dogwatch looks for the three tools when it starts, and leaves out the ones that are not installed: their
+agents, their history and their keys. With more than one, the agents share the list. The name of the tool is
+at the top of each conversation.
+
+![Allowing an agent of OpenCode to change a file, answering a question of Codex, starting an agent of Codex and searching the sessions of all three](docs/tools.gif)
+
+There is nothing to set up. dogwatch finds the agents that you start in the terminals of OpenCode and
+Codex, and you can answer and write to those here too. In the prompt of a new agent, `shift+tab` picks
+the tool. What you read in the rest of this page works with all three, except for this:
+
+| | Claude Code | OpenCode | Codex |
+| - | - | - | - |
+| Modes | manual, accept edits, plan, auto | build, plan | default, plan |
+| Logs (`l`) | Yes | No, but dogwatch shows why an agent failed | No, but dogwatch shows why an agent failed |
+| Ask your history (`a`) | Answers, and needs Claude Code | Is searched | Is searched |
+| [Archive](#keep-your-history-for-good) | Yes | No | No |
+| Git worktrees, and [what would be lost](#remove-an-agent) | Yes | No | No |
+
+- **OpenCode and Codex keep their agents in a program in the background.** Looking never starts it. It
+  starts when you start an agent, or write to one. While it is off, none of its agents can be at work.
+- **New messages of OpenCode** join the history while its program runs. What was read before stays.
+- **Removing** an agent of these two archives it there. The conversation stays in your history.
+- **Some things can only be answered in the tool itself**, with `c`: a question of Codex for a password,
+  and a form of OpenCode that has more than choices.
+- **Codex says no without a reason.** If you type one, it gets that as your next message.
+- **Agents that finished more than a day ago** are in the history only.
 
 ## Keys
 
@@ -47,13 +82,13 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | - | - |
 | `enter` | Read the conversation in the right pane; `esc` goes back |
 | `r` | Answer an agent that needs you, or write to any other one or to a past session |
-| `c` | Open the conversation in Claude Code; `ctrl+z` comes back |
+| `c` | Open the conversation in its own tool; `ctrl+z` comes back |
 | `←` `→`, `space`, `v`, `y` | In a conversation: choose a message, choose several, choose lines, copy |
 | `/` | Search every conversation; `ctrl+n` and `ctrl+p` step through matches |
 | `h` | Show your past sessions by day; `←` and `→` go from one day to the next |
 | `a` | Ask a question about your past sessions |
 | `u` | Show the tokens used, by session or by project |
-| `n` | Start a background agent, from a new prompt, a saved one or a skill; `tab` picks its project |
+| `n` | Start a background agent, from a new prompt, a saved one or a skill; `tab` picks its project, `shift+tab` its tool |
 | `m` | Move an agent to another project, with its conversation |
 | `shift+tab` | Switch an agent's permission mode, such as plan or accept edits |
 | `p` | Group the agents by project, or by state again |
@@ -61,7 +96,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `d` | Show what an agent changed; `←` and `→` step through the files |
 | `v`, `enter`, `s` | In what an agent changed: choose lines, comment on them, send all comments |
 | `o` | Open the agent's pull request in the browser |
-| `l` | Show an agent's logs |
+| `l` | Show the logs of an agent of Claude Code |
 | `x` | Stop an agent, or remove one that has finished (asks first) |
 | `tab` | Switch between the list and the conversation; in a search, keep to one project |
 | `?`, `q` | Help, quit. Agents keep running when you quit |
@@ -76,7 +111,7 @@ how many of those need you.
 `enter` works the same on agents, search results, the sources of an answer and the sessions in
 the usage. In those last three, press it first to use `r` and `c` on what you are reading.
 
-An agent that is open in another terminal can be read but not written to or opened, because
+An agent of Claude Code that is open in another terminal can be read but not written to or opened, because
 Claude Code has no way to attach to it. You can [answer what it asks](#answer-agents-that-you-start-elsewhere).
 
 ## Write to an agent
@@ -90,7 +125,7 @@ your message [when it finishes](#write-while-an-agent-works).
 `enter` sends it. For a new line, press `ctrl+j`, or `alt+enter` in terminals that pass it on. Text that
 you paste keeps its lines. The same goes for the prompt of a new agent.
 
-Your message shows up right away, and a spinner below it turns for as long as Claude works. If
+Your message shows up right away, and a spinner below it turns for as long as the agent works. If
 it could not be delivered, it goes away again, and `r` brings back what you typed.
 
 ### Write while an agent works
@@ -104,7 +139,7 @@ finishes. `r` brings it back to change it, and `esc` takes it out of the line.
 - **If the agent asks you something first**, your message keeps waiting, so that it is never taken as
   the answer.
 - **If the agent fails or you stop it**, your message stays there. Press `r` and `enter` to send it.
-- **If you quit dogwatch**, or go to Claude Code with `c`, messages wait until you are back.
+- **If you quit dogwatch**, or open an agent with `c`, messages wait until you are back.
 
 A command that an agent left running, such as a dev server, counts as work, so your message waits for
 that too. To send it right away, stop the agent with `x` first.
@@ -125,7 +160,7 @@ arrow does the same, in terminals that pass it on.
 For a part of a message, press `v`, go to the first line, press `v` again, go to the last one
 and press `y`.
 
-Claude's Markdown is drawn with its headings, tables and code, and copied as Claude wrote it. Inside
+Markdown is drawn with its headings, tables and code, and copied as the agent wrote it. Inside
 a code block you copy only the code, ready to paste.
 
 ![Dragging over a sentence to copy it, then copying a whole message, three messages and two lines of a command with the keys](docs/copy.gif)
@@ -134,10 +169,11 @@ While a conversation is on screen, dogwatch gets the mouse instead of your termi
 the way your terminal does, hold `shift`, or `option` in iTerm2 and `fn` in the Terminal app of
 macOS. Over SSH, dogwatch asks your terminal to copy, which some terminals don't allow.
 
-## Open Claude Code
+## Open an agent
 
-Only `c` leaves dogwatch. Inside the agent, `ctrl+z` brings you back. `←` works too, but it
-stops at Claude Code's own list of agents first, where `esc` gets you back to dogwatch. A past
+Only `c` leaves dogwatch. Inside the agent, `ctrl+z` brings you back, and the agent works on.
+
+In Claude Code `←` works too, but it stops at Claude Code's own list of agents first, where `esc` gets you back to dogwatch. A past
 session that you open this way becomes a background agent, under "Needs you" until you write
 something in it or stop it.
 
@@ -160,15 +196,17 @@ Press `r` on an agent that needs you:
 
 ![Allowing a push, choosing an option, refusing a command with a reason and replying to a question, all from the list](docs/replies.gif)
 
-You can still answer in Claude Code, with `c`. The first answer counts.
+You can still answer in the tool itself, with `c`. The first answer counts.
 
-Use `c` to approve a plan, allow what a subagent asks for or network access from the sandbox, or stop
+In Claude Code, use `c` to approve a plan, allow what a subagent asks for or network access from the sandbox, or stop
 being asked about a command.
 
-To deliver a typed reply, dogwatch stops the waiting agent and resumes it with your text. A
+To deliver a typed reply to Claude Code, dogwatch stops the waiting agent and resumes it with your text. A
 command that the agent left running in the background, such as a dev server, ends with that.
 
 ### Answer agents that you start elsewhere
+
+This section is about Claude Code. Agents of OpenCode and Codex can be answered wherever you started them.
 
 Permissions and questions with choices reach dogwatch through a
 [hook](https://code.claude.com/docs/en/hooks#permissionrequest). Agents that you start with `n` have it.
@@ -205,12 +243,12 @@ conversation. The line below the list says how many have left. `f` shows them ag
 it once more or quit.
 
 They stay in your history (`h`), where you can read them, search them and continue them with `r`. An
-agent that you continue returns to the list. dogwatch only hides them: Claude Code's own list of agents
-still has them, until you remove them.
+agent that you continue returns to the list. dogwatch only hides them: the
+tool itself still has them, until you remove them.
 
 ## Remove an agent
 
-`x` on an agent that has finished removes it, from Claude Code's own list too. The git worktree that
+`x` on an agent that has finished removes it, from the list of its tool too. The git worktree that
 Claude Code made for it goes with it. The conversation stays in your history, where `r` continues it in
 the project's main folder.
 
@@ -230,10 +268,10 @@ and `node_modules`.
 
 A new agent starts in the folder where you opened dogwatch. Press `tab` while you write its prompt
 to pick another one. The project of the selected agent or session comes right below, and then
-the ones that you used last with Claude Code. Type part of a name to find one.
+the ones that you used last. Type part of a name to find one.
 
 For a project that you have not used yet, type or paste its path, such as `~/code/new-app`. Claude
-Code has to [trust that folder](#open-claude-code) first.
+Code has to [trust that folder](#open-an-agent) first.
 
 ![Finding a project by part of its name and starting an agent there, then starting another one in a new folder by its path](docs/folders.gif)
 
@@ -258,16 +296,20 @@ Files never move. What the agent changed stays in the old project, committed or 
 ## Model, effort and mode
 
 Above each conversation, dogwatch shows the git branch, the model, the effort level and the
-[permission mode](https://code.claude.com/docs/en/permission-modes), as Claude Code last reported
+[permission mode](https://code.claude.com/docs/en/permission-modes), as its tool last reported
 them. What it did not report is left out.
 
-Press `shift+tab` on an agent to switch its mode: manual, accept edits, plan or auto. It takes about
+Press `shift+tab` on an agent to switch its mode: manual, accept edits, plan or auto in Claude Code, and
+[fewer](#claude-code-opencode-and-codex) in the other two. It takes about
 a second, uses no tokens, and does not interrupt an agent that is working. The agent keeps the mode
 until you switch it again.
 
 ![Switching a working agent from accept edits to plan mode, and another one to auto mode](docs/modes.gif)
 
 - **While an agent waits for your answer**, answer it first.
+
+The rest is about Claude Code:
+
 - **While it works**, dogwatch refuses a switch that would pass through a mode that allows more, such
   as from accept edits to manual, which goes through auto. Wait for the agent, or stop it with `x`.
 - **Auto mode** depends on your account and model. dogwatch says so when Claude Code does not offer it.
@@ -294,13 +336,13 @@ user data directory: `~/.local/share/dogwatch/` on Linux and
 
 Press `n` and type `/` to start an agent with one of your
 [skills](https://code.claude.com/docs/en/skills). dogwatch lists yours, the project's and the
-ones that come with Claude Code. Go through them with `↑` and `↓` or type part of a name, press
+ones that come with the tool. Go through them with `↑` and `↓` or type part of a name, press
 `enter` to pick one, add what it needs, and press `enter` again to start. `ctrl+s` saves the
 whole line as a prompt.
 
 ![Picking the fix-issue skill of a project from the list, adding an issue number and starting the agent](docs/skills.gif)
 
-The list comes from Claude Code, without using any tokens. Skills of plugins that only a project
+The list comes from the tool, without using any tokens. Skills of Claude Code plugins that only a project
 turns on can be missing from it, but work if you type their full name. Looking at the list runs none of the
 project's hooks or MCP servers.
 
@@ -377,7 +419,7 @@ another terminal.
 ## Ask your history
 
 Press `a` and ask something like "why did we drop Redis?". Claude Code searches your past
-sessions, reads the parts it needs, and answers with numbered sources. With the question
+sessions, also the ones of OpenCode and Codex, reads the parts it needs, and answers with numbered sources. With the question
 field empty, `enter` shows the selected source. Follow-up questions remember the earlier
 ones.
 
@@ -411,8 +453,8 @@ project shows its sessions, and `t` changes the period.
 
 ![Moving through the tokens used by each session, by each project, and by the sessions of one project](docs/usage.gif)
 
-The numbers come from the transcripts, so they cover the sessions that Claude Code or your
-archive still keeps. The work of subagents counts towards the session that started them. Most tokens are
+The numbers come from what each tool keeps, so they cover the sessions that are still there or in your
+archive. The work of subagents counts towards the session that started them. Most tokens are
 usually cache reads, the conversation so far being read again on each turn, which cost much less than the
 others. dogwatch shows tokens, not money or how much of your plan is left.
 
@@ -425,14 +467,15 @@ dogwatch show <session> [words]
 dogwatch ask "how did I fix that login bug?"
 dogwatch archive [on|off]    # keep sessions for good, or see what is kept
 dogwatch answers [on|off]    # answer agents that you start outside dogwatch too
-dogwatch open <id>           # attach to an agent, or resume a past session
+dogwatch open <id>           # open an agent or a past session in its tool
 dogwatch stop <id>
 ```
 
 ## Your data
 
-dogwatch reads the transcripts that Claude Code keeps in `~/.claude/projects`, and makes no
-network requests of its own. If `gh` is installed and signed in, it is run to read the pull requests
+dogwatch reads the transcripts that Claude Code keeps in `~/.claude/projects` and Codex in
+`~/.codex`, and asks the background programs of OpenCode and Codex on your own computer about their agents.
+It makes no other network requests of its own. If `gh` is installed and signed in, it is run to read the pull requests
 of your agents from GitHub. Its search index is a cache in your user cache directory
 (`dogwatch/`), readable only by you. It holds conversation text, which can include secrets
 that appeared in a session. Deleting it is safe.
@@ -443,7 +486,7 @@ A message that waits in line is a file in `waiting/`, in your user data
 directory, until it is sent.
 
 Asking a question is the exception: Claude Code then sends the question, and the parts of your
-history that it reads, to Claude. dogwatch does not save the question or the answer.
+history that it reads, to Claude. That can include conversations with OpenCode and Codex. dogwatch does not save the question or the answer.
 
 When Claude Code deletes a transcript, it leaves the index too, unless you turned on the
 archive. The archive is off by default. It holds complete transcripts, including the output of
@@ -458,7 +501,12 @@ script, everything stays. `dogwatch archive` prints the folder, where you can de
 
 | File | Does |
 | - | - |
-| `src/agents.rs` | Reads live agents from `claude agents --json`, the documented interface |
+| `src/tool.rs` | What dogwatch asks of Claude Code, OpenCode and Codex, and which of them are installed |
+| `src/opencode.rs` | Agents of OpenCode, through its background service |
+| `src/codex.rs` | Agents of Codex, through its daemon |
+| `src/rollout.rs`, `src/index_told.rs` | Read the conversations of Codex and OpenCode into the index |
+| `src/lend.rs` | Lends the terminal to OpenCode or Codex, and takes it back on `ctrl+z` |
+| `src/agents.rs` | Reads live agents of Claude Code from `claude agents --json`, the documented interface |
 | `src/transcript.rs` | Parses `~/.claude/projects` transcripts. The format is internal to Claude Code, so only this file knows it |
 | `src/index.rs` | Keeps a SQLite full-text index, reading only what was appended |
 | `src/ask.rs` | Runs `claude -p` to answer a question, and numbers its sources |
@@ -479,7 +527,7 @@ script, everything stays. `dogwatch archive` prints the folder, where you can de
 | `src/ui.rs`, `src/ui_changes.rs`, `src/ui_focus.rs`, `src/ui_help.rs`, `src/ui_projects.rs`, `src/ui_skills.rs`, `src/theme.rs` | Draw it |
 | `src/tui.rs` | Event loop, and background refresh every two seconds, or less often while nobody uses it |
 | `src/notify.rs` | Notices when an agent needs you or ends, and picks how to alert you |
-| `src/markdown.rs` | Draws Claude's Markdown, and keeps track of the text it came from |
+| `src/markdown.rs` | Draws the Markdown of an agent, and keeps track of the text it came from |
 | `src/select.rs`, `src/ui_select.rs`, `src/clipboard.rs` | Choose text in a conversation, with the keys or the mouse, and copy it |
 | `src/reply.rs`, `src/ui_reply.rs` | Answer an agent: the hook, the dialog and the delivery |
 | `src/everywhere.rs` | Adds the hook to your Claude Code settings, and takes it out again |

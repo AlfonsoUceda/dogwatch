@@ -100,7 +100,8 @@ impl Codex {
     /// `answer` gets the method and its parameters. It returns the result, and what the daemon says
     /// by itself after it.
     pub fn new(answer: impl Fn(&str, &Value) -> (Value, Vec<Value>) + Send + Sync + 'static) -> Codex {
-        let dir = tempfile::tempdir().unwrap();
+        // The path of a socket has to be short, and the usual folder of macOS is not.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let folder = dir.path().join("app-server-control");
         fs::create_dir(&folder).unwrap();
         let listener = UnixListener::bind(folder.join("app-server-control.sock")).unwrap();
