@@ -365,6 +365,15 @@ fn comes_back_from_a_tool_that_suspends_itself() {
     let mut stop = child.clone_killer();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(20));
+        let all = Command::new("ps").args(["-axo", "pid,ppid,pgid,tpgid,stat,command"]).output().unwrap();
+        let all = String::from_utf8_lossy(&all.stdout).into_owned();
+        eprintln!(
+            "{}",
+            all.lines()
+                .filter(|l| l.contains("dogwatch") || l.contains("codex"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
         let _ = stop.kill();
     });
     wait_for(&mut screen, "db-upgrade");
