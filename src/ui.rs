@@ -194,7 +194,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
     if let Some(notice) = &app.notice {
-        let line = fit(vec![Span::styled(notice.clone(), attention)], area.width as usize);
+        let line = fit(vec![Span::styled(notice.text.clone(), attention)], area.width as usize);
         frame.render_widget(Line::from(line), area);
         return;
     }
