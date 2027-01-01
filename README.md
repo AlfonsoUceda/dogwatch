@@ -152,7 +152,8 @@ it back; `ctrl+u` clears it. If you quit while a message is on its way, dogwatch
 
 Press `r` on an agent that needs you:
 
-- **It wants to run or change something.** dogwatch shows all of it. `y` allows it once, and
+- **It wants to run or change something.** dogwatch shows all of it, and says when a command would run
+  outside the sandbox. `y` allows it once, and
   `n` says no, with a reason if you type one.
 - **It asks a question with choices.** Press a number, or type your own answer.
 - **It asks anything else.** Type your reply and press `enter`.
@@ -196,7 +197,8 @@ the project's main folder.
 
 If the worktree has changes that are not committed, commits that are not pushed, or files that git
 ignores, nothing is removed yet. dogwatch shows what you would lose. Only `ctrl+x` deletes it then, `d`
-shows the changes, and any other key keeps everything.
+shows the changes, and any other key keeps everything. If a file changes while you decide, dogwatch
+deletes nothing and you can look again. It leaves changes in a git submodule to you.
 
 A message that waits for the agent, and comments on its changes that you did not send, go to its
 conversation in your history. `r` brings them back there.

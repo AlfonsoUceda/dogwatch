@@ -203,6 +203,17 @@ fn shows_what_would_happen_in_full() {
     assert_eq!((title.as_str(), body.as_str()), ("Wants to use mcp__shop__refund", "{\n  \"order\": 7\n}"));
     let (_, body) = describe(&request("Bash", json!({"command": "ls \u{202e}\x1b[8m; rm x\r\n\u{200b}"})));
     assert_eq!(body, "ls <U+202E><U+001B>[8m; rm x<U+000D>\n<U+200B>");
+
+    let free = json!({"command": "ls", "description": "List", "dangerouslyDisableSandbox": true,
+                      "run_in_background": true, "other": null});
+    let (title, body) = describe(&request("Bash", free));
+    assert_eq!(title, "Wants to run a command outside the sandbox");
+    assert_eq!(body, "ls\n\nrun_in_background: true");
+    let (title, body) =
+        describe(&request("Bash", json!({"command": "ls", "dangerouslyDisableSandbox": false})));
+    assert_eq!((title.as_str(), body.as_str()), ("Wants to run a command", "ls"));
+    let (_, body) = describe(&request("Write", json!({"file_path": "/a", "content": "x", "mode": "777"})));
+    assert_eq!(body, "+ x\n\nmode: \"777\"");
 }
 
 #[cfg(unix)]

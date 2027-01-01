@@ -7,7 +7,7 @@
 
 use crate::agents::{self, Agent, Phase};
 use crate::changes;
-use crate::transcript::clean;
+use crate::transcript::{self, clean};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,6 +32,8 @@ pub struct Loss {
     head: String,
     /// What git says about the files. Anything else there was not agreed to.
     status: Vec<u8>,
+    /// What these files held. Work that was added to them later was not agreed to either.
+    contents: u64,
     pub files: Vec<String>,
     /// What git ignores and no tool makes again, such as `.env`.
     pub ignored: Vec<String>,
@@ -42,7 +44,8 @@ pub struct Loss {
 impl Loss {
     #[cfg(test)]
     pub fn sample(files: Vec<String>, ignored: Vec<String>, commits: Vec<String>) -> Loss {
-        Loss { folder: PathBuf::new(), head: String::new(), status: Vec::new(), files, ignored, commits }
+        let (folder, head, status) = Default::default();
+        Loss { folder, head, status, contents: 0, files, ignored, commits }
     }
 
     pub fn describe(&self) -> String {
@@ -67,10 +70,25 @@ pub fn has_finished(agent: &Agent) -> bool {
     matches!(agent.phase(), Phase::Failed | Phase::Done | Phase::Stopped)
 }
 
-/// Removes an agent, unless that loses work. `worktree` is where it worked last, if that is known.
-pub fn remove(claude: &Path, id: &str, worktree: Option<&Path>) -> Result<Removed> {
-    check(claude, id, None)?;
+/// Removes an agent, unless that loses work. The worktree of another agent is left to Claude Code,
+/// which keeps it, and refuses while that agent runs.
+pub fn remove(claude: &Path, id: &str, transcript: Option<&Path>) -> Result<Removed> {
+    let agent = check(claude, id, None)?;
+    let worktree = match transcript.filter(|t| t.is_file()) {
+        Some(transcript) => transcript::worktree(transcript),
+        None => Some(PathBuf::from(&agent.cwd)),
+    };
     let worktree = worktree.and_then(|w| w.canonicalize().ok()).filter(|w| changes::is_own_worktree(w));
+    // The list does not always have the worktree of a stopped agent.
+    if worktree.is_none()
+        && !transcript.is_some_and(Path::is_file)
+        && changes::has_worktrees(Path::new(&agent.cwd))
+    {
+        bail!(
+            "its conversation was not found, so files that git ignores could be lost unseen. \
+             Look in its worktree, then run `claude rm {id}`."
+        );
+    }
     if let Some(worktree) = worktree
         && !changes::ignored(&worktree)?.is_empty()
     {
@@ -112,7 +130,7 @@ pub fn discard(claude: &Path, id: &str, agreed: &Loss) -> Result<Removed> {
 }
 
 /// Claude Code removes agents that are working too, and the list on screen can be seconds old.
-fn check(claude: &Path, id: &str, folder: Option<&Path>) -> Result<()> {
+fn check(claude: &Path, id: &str, folder: Option<&Path>) -> Result<Agent> {
     let agents = agents::list(claude)?;
     let agent = agents.iter().find(|a| a.id.as_deref() == Some(id)).context("it is no longer there.")?;
     if !has_finished(agent) {
@@ -125,7 +143,7 @@ fn check(claude: &Path, id: &str, folder: Option<&Path>) -> Result<()> {
     if agents.iter().any(|a| a.id.as_deref() != Some(id) && within(a)) {
         bail!("another agent is in its folder.");
     }
-    Ok(())
+    Ok(agent.clone())
 }
 
 /// Returns what Claude Code says when it refuses.
@@ -157,13 +175,24 @@ fn loss(why: &str) -> Result<Option<Loss>> {
 
 fn look(folder: &Path) -> Result<Loss> {
     let head = changes::text(folder, &["rev-parse", "--verify", "HEAD"]).context("it has no commits")?;
-    let status = changes::git(folder, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+    let status = |format| {
+        changes::git(folder, &["status", format, "-z", "--untracked-files=all", "--ignore-submodules=none"])
+    };
+    // Only this format tells submodules apart. What is in them cannot be undone from here.
+    if status("--porcelain=v2")?.split(|b| *b == 0).any(|e| e.get(5) == Some(&b'S') && e[1] == b' ') {
+        bail!("there are changes in a git submodule. Commit or undo them first.");
+    }
+    let status = status("--porcelain=v1")?;
     // Git lists every new file, and ends only other repositories with a slash.
     if status.split(|b| *b == 0).any(|e| e.starts_with(b"?? ") && e.ends_with(b"/")) {
         bail!("there is another git repository in its folder. Move it away first.");
     }
-    let files = changes::uncommitted(&status);
+    let mut paths: Vec<PathBuf> = changes::uncommitted(&status).into_iter().map(|(_, path)| path).collect();
     let ignored = changes::ignored(folder)?;
+    let names = |paths: &[PathBuf]| paths.iter().map(|p| clean(&p.to_string_lossy())).collect();
+    let (files, ignored_names) = (names(&paths), names(&ignored));
+    paths.extend(ignored);
+    let contents = changes::fingerprint(folder, &paths);
     let mut log = vec!["log".to_string(), "--format=%h %s".into(), "HEAD".into(), "--not".into()];
     // Its own branch goes with the worktree.
     let branch = changes::text(folder, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
@@ -171,7 +200,7 @@ fn look(folder: &Path) -> Result<Loss> {
     log.extend(["--branches", "--remotes", "--tags"].map(String::from));
     let log: Vec<&str> = log.iter().map(String::as_str).collect();
     let commits = String::from_utf8_lossy(&changes::git(folder, &log)?).lines().map(clean).collect();
-    Ok(Loss { folder: folder.into(), head, status, files, ignored, commits })
+    Ok(Loss { folder: folder.into(), head, status, contents, files, ignored: ignored_names, commits })
 }
 
 /// The value with which Claude Code deletes commits that are not pushed.

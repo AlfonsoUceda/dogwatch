@@ -8,6 +8,7 @@ struct Stub {
     _dir: tempfile::TempDir,
     root: PathBuf,
     worktree: PathBuf,
+    transcript: PathBuf,
     claude: PathBuf,
 }
 
@@ -35,7 +36,11 @@ git worktree remove "$w" && echo 'removed a1'
 "#;
         fs::write(&claude, script.replace("ROOT", root.to_str().unwrap())).unwrap();
         fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
-        let stub = Stub { _dir: dir, root, worktree, claude };
+        let transcript = root.join("a1.jsonl");
+        let state =
+            serde_json::json!({"type": "worktree-state", "worktreeSession": {"worktreePath": worktree}});
+        fs::write(&transcript, format!("{state}\n")).unwrap();
+        let stub = Stub { _dir: dir, root, worktree, transcript, claude };
         stub.list(DONE);
         git(&shop, &["init", "-q", "-b", "main"]);
         fs::write(shop.join("old.txt"), "old").unwrap();
@@ -62,7 +67,7 @@ git worktree remove "$w" && echo 'removed a1'
     }
 
     fn loses(&self) -> Loss {
-        match remove(&self.claude, "a1", Some(&self.worktree)).unwrap() {
+        match remove(&self.claude, "a1", Some(&self.transcript)).unwrap() {
             Removed::Loses(loss) => loss,
             Removed::Gone => panic!("removed without asking"),
         }
@@ -87,7 +92,7 @@ fn git(dir: &Path, args: &[&str]) {
 #[test]
 fn removes_an_agent_that_loses_nothing() {
     let stub = Stub::new();
-    assert_eq!(remove(&stub.claude, "a1", Some(&stub.worktree)).unwrap(), Removed::Gone);
+    assert_eq!(remove(&stub.claude, "a1", Some(&stub.transcript)).unwrap(), Removed::Gone);
     assert_eq!(stub.calls(), "rm a1\n");
     assert!(!stub.worktree.exists());
 }
@@ -143,10 +148,10 @@ fn an_agent_that_works_or_shares_its_folder_is_kept() {
     stub.list(&format!("{DONE},{other}"));
     assert!(stub.error(discard(&stub.claude, "a1", &loss)).contains("another agent"));
     stub.list(&DONE.replace("}", r#","status":"busy"}"#));
-    assert!(stub.error(remove(&stub.claude, "a1", Some(&stub.worktree))).contains("working again"));
+    assert!(stub.error(remove(&stub.claude, "a1", Some(&stub.transcript))).contains("working again"));
     assert!(stub.error(discard(&stub.claude, "a1", &loss)).contains("working again"));
     stub.list("");
-    assert!(stub.error(remove(&stub.claude, "a1", Some(&stub.worktree))).contains("no longer there"));
+    assert!(stub.error(remove(&stub.claude, "a1", Some(&stub.transcript))).contains("no longer there"));
     assert_eq!(stub.calls(), calls);
     assert!(stub.worktree.join("new file.txt").exists());
 }
@@ -156,7 +161,7 @@ fn other_reasons_and_repositories_are_left_to_you() {
     let stub = Stub::new();
     fs::write(stub.root.join("hook"), "").unwrap();
     assert_eq!(
-        stub.error(remove(&stub.claude, "a1", Some(&stub.worktree))),
+        stub.error(remove(&stub.claude, "a1", Some(&stub.transcript))),
         "The WorktreeRemove hook failed."
     );
     fs::remove_file(stub.root.join("hook")).unwrap();
@@ -164,7 +169,9 @@ fn other_reasons_and_repositories_are_left_to_you() {
     fs::create_dir(&inner).unwrap();
     git(&inner, &["init", "-q"]);
     git(&inner, &["commit", "-q", "--allow-empty", "-m", "x"]);
-    assert!(stub.error(remove(&stub.claude, "a1", Some(&stub.worktree))).contains("another git repository"));
+    assert!(
+        stub.error(remove(&stub.claude, "a1", Some(&stub.transcript))).contains("another git repository")
+    );
 }
 
 /// Lets git ignore some names, and writes files below a folder.
@@ -213,9 +220,9 @@ fn ignored_files_that_are_elsewhere_or_made_again_are_no_loss() {
     std::os::unix::fs::symlink(stub.root.join("shop/config"), stub.worktree.join("data")).unwrap();
     assert!(changes::ignored(&stub.worktree).unwrap().is_empty());
     fs::write(stub.worktree.join("config/local/keys"), "changed").unwrap();
-    assert_eq!(changes::ignored(&stub.worktree).unwrap(), ["config/"]);
+    assert_eq!(changes::ignored(&stub.worktree).unwrap(), [Path::new("config/")]);
     fs::write(stub.worktree.join("config/local/keys"), "secret").unwrap();
-    assert_eq!(remove(&stub.claude, "a1", Some(&stub.worktree)).unwrap(), Removed::Gone);
+    assert_eq!(remove(&stub.claude, "a1", Some(&stub.transcript)).unwrap(), Removed::Gone);
 }
 
 #[test]
@@ -226,4 +233,73 @@ fn nothing_is_undone_when_it_cannot_be_removed() {
     fs::write(stub.root.join("hook"), "").unwrap();
     assert!(stub.error(discard(&stub.claude, "a1", &loss)).contains("hook failed"));
     assert!(stub.worktree.join("new file.txt").exists());
+}
+
+#[test]
+fn a_short_old_name_does_not_hide_the_next_file() {
+    let stub = Stub::new();
+    stub.commit("a.c");
+    stub.commit("main.rs");
+    git(&stub.worktree, &["mv", "a.c", "b.c"]);
+    fs::write(stub.worktree.join("main.rs"), "more").unwrap();
+    assert_eq!(stub.loses().files, ["b.c", "main.rs"]);
+}
+
+#[test]
+fn ignored_files_are_found_without_a_transcript() {
+    let stub = Stub::new();
+    ignore(&stub, "*.env\n", &stub.worktree, &["my.env"]);
+    let gone = stub.root.join("gone.jsonl");
+    // The list has the project, as it can for a stopped agent.
+    for transcript in [None, Some(gone.as_path())] {
+        assert!(stub.error(remove(&stub.claude, "a1", transcript)).contains("run `claude rm a1`"));
+    }
+    stub.list(&DONE.replace("ROOT/shop", "ROOT/shop/.claude/worktrees/brave-fox"));
+    let Removed::Loses(loss) = remove(&stub.claude, "a1", None).unwrap() else { panic!("removed") };
+    assert_eq!(loss.ignored, ["my.env"]);
+    assert_eq!(stub.calls(), "");
+}
+
+#[test]
+fn an_agent_without_a_transcript_goes_where_no_worktree_is() {
+    let stub = Stub::new();
+    git(&stub.root.join("shop"), &["worktree", "remove", stub.worktree.to_str().unwrap()]);
+    fs::write(&stub.claude, "#!/bin/sh\n[ \"$1\" = agents ] && exec cat \"${0%/*}/list\"\nexit 0\n").unwrap();
+    assert_eq!(remove(&stub.claude, "a1", None).unwrap(), Removed::Gone);
+}
+
+#[test]
+fn work_added_to_the_same_files_is_kept() {
+    let stub = Stub::new();
+    ignore(&stub, "data\n", &stub.worktree, &["data/orders.db"]);
+    stub.change();
+    for file in ["old.txt", "new file.txt", "data/orders.db"] {
+        let loss = stub.loses();
+        fs::write(stub.worktree.join(file), "more work").unwrap();
+        assert!(stub.error(discard(&stub.claude, "a1", &loss)).contains("no longer the same"), "{file}");
+        assert_eq!(fs::read_to_string(stub.worktree.join(file)).unwrap(), "more work");
+    }
+    let loss = stub.loses();
+    assert_eq!(discard(&stub.claude, "a1", &loss).unwrap(), Removed::Gone);
+}
+
+#[test]
+fn nothing_is_undone_next_to_a_changed_submodule() {
+    let stub = Stub::new();
+    let lib = stub.root.join("lib");
+    fs::create_dir(&lib).unwrap();
+    git(&lib, &["init", "-q"]);
+    fs::write(lib.join("l"), "l").unwrap();
+    git(&lib, &["add", "l"]);
+    git(&lib, &["commit", "-q", "-m", "x"]);
+    let add =
+        ["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", lib.to_str().unwrap(), "lib"];
+    git(&stub.worktree, &add);
+    git(&stub.worktree, &["commit", "-q", "-m", "Add lib"]);
+    stub.change();
+    // One without changes is no obstacle.
+    assert_eq!(stub.loses().files, ["old.txt", "new file.txt"]);
+    fs::write(stub.worktree.join("lib/l"), "edited").unwrap();
+    assert!(stub.error(remove(&stub.claude, "a1", Some(&stub.transcript))).contains("git submodule"));
+    assert_eq!(fs::read_to_string(stub.worktree.join("old.txt")).unwrap(), "new");
 }
