@@ -608,7 +608,10 @@ impl Loop {
         let due = match &self.changes {
             None => true,
             Some((_, None)) => false,
-            Some((last, Some(at))) => *last != target || at.elapsed() > REFRESH,
+            Some((last, Some(at))) => {
+                // A large diff keeps git busy, so this waits as long as listing the agents does.
+                *last != target || at.elapsed() > pace(self.used.elapsed(), &self.app.agents)
+            }
         };
         if due {
             self.changes = Some((target.clone(), None));

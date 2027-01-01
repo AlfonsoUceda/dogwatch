@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use chrono::{Local, NaiveDate, TimeZone};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -37,6 +38,35 @@ pub struct Index {
     pub folder: PathBuf,
     projects: PathBuf,
     archive: Option<Archive>,
+    searched: Last<String, Vec<Session>>,
+    counted: Last<String, HashMap<i64, usize>>,
+    matched: Last<(i64, String), Vec<i64>>,
+}
+
+/// The last answer to a question about the index. The interface asks the same again and again,
+/// and a short word takes a while to look for in a long history.
+struct Last<Q, A>(RefCell<Option<(Stamp, Q, A)>>);
+
+impl<Q: PartialEq, A: Clone> Last<Q, A> {
+    /// Finds the answer, unless the question and the index are still the same.
+    fn get(&self, index: &Index, question: Q, find: impl FnOnce() -> Result<A>) -> Result<A> {
+        // Asked before finding, so that what comes in between is found next time.
+        let now = index.stamp()?;
+        if let Some((stamp, asked, answer)) = &*self.0.borrow()
+            && (*stamp, asked) == (now, &question)
+        {
+            return Ok(answer.clone());
+        }
+        let answer = find()?;
+        *self.0.borrow_mut() = Some((now, question, answer.clone()));
+        Ok(answer)
+    }
+}
+
+impl<Q, A> Default for Last<Q, A> {
+    fn default() -> Self {
+        Last(RefCell::new(None))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,7 +163,15 @@ impl Index {
         }
         tx.commit()?;
         let folder = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        Ok(Index { db, folder, projects: projects.to_path_buf(), archive: None })
+        Ok(Index {
+            db,
+            folder,
+            projects: projects.to_path_buf(),
+            archive: None,
+            searched: Last::default(),
+            counted: Last::default(),
+            matched: Last::default(),
+        })
     }
 
     pub fn with_archive(self, archive: Archive) -> Index {
@@ -449,6 +487,10 @@ impl Index {
 
     /// Sessions where every word of the query appears somewhere, newest first.
     pub fn search(&self, query: &str) -> Result<Vec<Session>> {
+        self.searched.get(self, query.into(), || self.find_sessions(query))
+    }
+
+    fn find_sessions(&self, query: &str) -> Result<Vec<Session>> {
         let mut sql = String::from(
             "SELECT row, id, cwd, branch, CASE WHEN title <> '' THEN title ELSE prompt END, updated_at
              FROM sessions WHERE EXISTS (SELECT 1 FROM messages WHERE session = sessions.row)",
@@ -578,6 +620,10 @@ impl Index {
 
     /// How many messages contain any of the words, per session row.
     pub fn hits(&self, query: &str) -> Result<HashMap<i64, usize>> {
+        self.counted.get(self, query.into(), || self.count_hits(query))
+    }
+
+    fn count_hits(&self, query: &str) -> Result<HashMap<i64, usize>> {
         let Some(any) = any_term(query) else { return Ok(HashMap::new()) };
         let mut q = self.db.prepare_cached(
             "SELECT session, count(*) FROM messages
@@ -589,6 +635,10 @@ impl Index {
 
     /// Ids of the messages in one session that contain any of the words, oldest first.
     pub fn matches(&self, session: i64, query: &str) -> Result<Vec<i64>> {
+        self.matched.get(self, (session, query.into()), || self.find_matches(session, query))
+    }
+
+    fn find_matches(&self, session: i64, query: &str) -> Result<Vec<i64>> {
         let Some(any) = any_term(query) else { return Ok(Vec::new()) };
         let mut q = self.db.prepare_cached(
             "SELECT id FROM messages WHERE session = ?
@@ -870,6 +920,27 @@ mod tests {
     fn append(path: &Path, text: &str) {
         let mut f = fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
         f.write_all(text.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_repeated_search_finds_what_another_connection_added() {
+        let (tmp, mut index, dir) = setup();
+        append(&dir.join("s1.jsonl"), &line("user", "refund", 1));
+        index.refresh().unwrap();
+        let found = |index: &Index| {
+            let sessions = index.search("refund").unwrap();
+            let hits: usize = index.hits("refund").unwrap().values().sum();
+            (sessions.len(), hits, index.matches(1, "refund").unwrap().len())
+        };
+        assert_eq!([found(&index), found(&index)], [(1, 1, 1); 2]);
+        append(&dir.join("s1.jsonl"), &line("user", "refund again", 2));
+        append(&dir.join("s2.jsonl"), &line("user", "another refund", 2));
+        let mut other = Index::open(&tmp.path().join("i.db"), &tmp.path().join("projects")).unwrap();
+        other.refresh().unwrap();
+        assert_eq!(found(&index), (2, 3, 2));
+        fs::remove_file(dir.join("s2.jsonl")).unwrap();
+        index.refresh().unwrap();
+        assert_eq!(found(&index), (1, 2, 2));
     }
 
     #[test]
