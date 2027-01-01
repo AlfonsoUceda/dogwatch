@@ -44,7 +44,7 @@ fn press(reply: &mut Reply, keys: &str) -> Option<Answer> {
 fn decision(answer: Option<Answer>) -> Value {
     match answer.expect("nothing was sent").to {
         To::Hook { output, .. } => output["hookSpecificOutput"]["decision"].clone(),
-        To::Agent { .. } => panic!("went to the agent"),
+        _ => panic!("went to the agent"),
     }
 }
 
@@ -99,12 +99,12 @@ fn a_request_reaches_the_list_and_its_answer_the_hook() {
         assert_eq!(fs::metadata(&folder).unwrap().permissions().mode() & 0o777, 0o700);
     }
     let answer = press(&mut open(Some(asked)), "y").unwrap();
-    answer.send(Path::new("/no/such/claude")).unwrap();
+    answer.send(Path::new("/no/such/claude"), None).unwrap();
     running.join().unwrap();
     let said: Value = serde_json::from_slice(&out.lock().unwrap()).unwrap();
     assert_eq!(said["hookSpecificOutput"]["decision"], json!({"behavior": "allow"}));
     // The same answer cannot be given twice.
-    assert!(answer.send(Path::new("/no/such/claude")).is_err());
+    assert!(answer.send(Path::new("/no/such/claude"), None).is_err());
     out.lock().unwrap().clear();
 
     // Answered inside the agent, which is working again.
@@ -181,9 +181,9 @@ fn leaves_other_prompts_to_claude_code() {
         Reply::new("x", agent, "").err().unwrap().to_string()
     };
     let prompt = Agent { waiting_for: Some("sandbox request".into()), ..waiting(None) };
-    assert!(refused(&prompt).contains("inside the agent"));
+    assert!(refused(&prompt).contains("Press c"));
     assert!(refused(&Agent { id: None, ..waiting(None) }).contains("another terminal"));
-    assert!(refused(&Agent { state: Some("done".into()), ..waiting(None) }).contains("not waiting"));
+    assert!(refused(&Agent { state: Some("working".into()), ..waiting(None) }).contains("still working"));
 
     let plan = r#"{"session_id":"s1","tool_name":"ExitPlanMode","tool_input":{"plan":"x"}}"#;
     let dir = tempfile::tempdir().unwrap();
@@ -204,4 +204,35 @@ fn shows_what_would_happen_in_full() {
     assert_eq!((title.as_str(), body.as_str()), ("Wants to use mcp__shop__refund", "{\n  \"order\": 7\n}"));
     let (_, body) = describe(&request("Bash", json!({"command": "ls \u{202e}\x1b[8m; rm x\r\n\u{200b}"})));
     assert_eq!(body, "ls <U+202E><U+001B>[8m; rm x<U+000D>\n<U+200B>");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_past_session_continues_in_the_background_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let claude = dir.path().join("claude");
+    let listing = |agents: &str| {
+        let args = dir.path().join("args");
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = agents ] && echo '{agents}' && exit\necho \"$*\" > '{}'\necho 'backgrounded · b1'\n",
+            args.display()
+        );
+        fs::write(&claude, script).unwrap();
+        fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let past = Session {
+        row: 1,
+        id: "s1".into(),
+        cwd: dir.path().to_string_lossy().into_owned(),
+        branch: String::new(),
+        title: String::new(),
+        updated_at: 0,
+    };
+    let answer = press(&mut Reply::past("x", &past, ""), "go on\n").unwrap();
+    listing("[]");
+    answer.send(&claude, Some(&past)).unwrap();
+    assert_eq!(fs::read_to_string(dir.path().join("args")).unwrap(), "--resume s1 --bg -- go on\n");
+    listing(r#"[{"id":"b1","sessionId":"s1","cwd":"/","kind":"background"}]"#);
+    assert!(answer.send(&claude, Some(&past)).is_err());
 }

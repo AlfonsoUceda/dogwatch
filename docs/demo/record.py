@@ -263,7 +263,7 @@ case "$1" in
     [ -f "$file" ] || file="{root}/no.skills"
     cat "$file" ;;
 agents) cat "{root}/agents.json" ;;
---bg) mv "{self.next}"/*.jsonl "{self.projects}" && mv "{self.next}/agents.json" "{root}" ;;
+--bg) mv "{self.next}"/*.jsonl "{self.projects}" && mv "{self.next}/agents.json" "{root}" && cat "{self.next}/id" ;;
 --resume) echo "backgrounded · bg${{2#agent-}}" ;;
 esac
 ''')
@@ -304,6 +304,7 @@ esac
         self.say(session, messages, cwd, "main", time.time())
         (self.projects / f"{session}.jsonl").rename(self.next / f"{session}.jsonl")
         (self.next / "agents.json").write_text(json.dumps(list(self.agents.values())))
+        (self.next / "id").write_text(f"backgrounded · {self.agents[name]['id']}\n")
 
     def append(self, session, lines):
         with open(self.projects / f"{session}.jsonl", "a") as file:
