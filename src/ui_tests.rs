@@ -494,6 +494,48 @@ fn many_saved_prompts_fit_a_small_window() {
 }
 
 #[test]
+fn titles_states_in_large_projects() {
+    let mut s = Screen::new(80, 24, true, true);
+    let mut agents = s.app.agents.clone();
+    for a in &mut agents {
+        let small = a.name.as_deref() == Some("upgrade-postgres-16");
+        a.project = if small { "/home/me/infra" } else { "/home/me/code/shop" }.into();
+    }
+    s.app.set_agents(Ok(agents.clone())).unwrap();
+    s.press(KeyCode::Char('p'));
+    let list = |s: &mut Screen| -> String {
+        let text = s.text();
+        let rows = text.lines().skip(2).map(|l| l.split('│').next().unwrap().trim_end());
+        rows.take_while(|l| !l.is_empty()).map(|l| format!("{l}\n")).collect()
+    };
+    let expected = r#"
+ infra                p by state
+  ! upgrade-postgres-16      41m
+    question
+ shop
+  needs you
+▌ ! fix-refund-rounding      12m
+▌   permission
+  working
+  ● search-index-rebuild      8m
+  open in another terminal
+  ◇ docs-rewrite              1h
+  finished
+  ✕ import-csv-orders         2h
+  ✓ rename-env-vars           3h
+"#
+    .trim_start_matches('\n');
+    let text = list(&mut s);
+    assert_eq!(text, expected, "\n{text}");
+
+    // Below four agents the symbols are enough.
+    agents.retain(|a| !matches!(a.name.as_deref(), Some("import-csv-orders" | "docs-rewrite")));
+    s.app.set_agents(Ok(agents)).unwrap();
+    let text = list(&mut s);
+    assert!(!text.contains("  working\n") && !text.contains("  finished\n"), "{text}");
+}
+
+#[test]
 fn selection_follows_a_conversation_between_groups() {
     let mut s = Screen::new(80, 24, true, true);
     let mut agents = s.app.agents.clone();
