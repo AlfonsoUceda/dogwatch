@@ -25,7 +25,7 @@ fn request(tool: &str, input: Value) -> Request {
 
 /// Opens the dialog as if all of the request had been on screen.
 fn open(request: Option<Request>) -> Reply {
-    let mut reply = Reply::new("x", &waiting(request), "").unwrap();
+    let mut reply = Reply::new("x", &waiting(request), vec![]).unwrap();
     reply.below = 0;
     reply
 }
@@ -134,7 +134,7 @@ fn a_request_reaches_the_list_and_its_answer_the_hook() {
 #[test]
 fn allows_only_what_was_on_screen_and_says_no_with_a_reason() {
     let ask = || Some(request("Bash", json!({"command": "git push"})));
-    let mut reply = Reply::new("x", &waiting(ask()), "").unwrap();
+    let mut reply = Reply::new("x", &waiting(ask()), vec![]).unwrap();
     assert!(press(&mut reply, "y").is_none());
     reply.below = 3;
     assert!(press(&mut reply, "y\n").is_none());
@@ -178,7 +178,7 @@ fn a_question_without_choices_gets_a_message() {
 fn leaves_other_prompts_to_claude_code() {
     let refused = |agent: &Agent| {
         assert!(!can_answer(agent));
-        Reply::new("x", agent, "").err().unwrap().to_string()
+        Reply::new("x", agent, vec![]).err().unwrap().to_string()
     };
     let prompt = Agent { waiting_for: Some("sandbox request".into()), ..waiting(None) };
     assert!(refused(&prompt).contains("Press c"));
@@ -229,7 +229,7 @@ fn a_past_session_continues_in_the_background_once() {
         title: String::new(),
         updated_at: 0,
     };
-    let answer = press(&mut Reply::past("x", &past, ""), "go on\n").unwrap();
+    let answer = press(&mut Reply::past("x", &past, vec![]), "go on\n").unwrap();
     listing("[]");
     answer.send(&claude, Some(&past)).unwrap();
     assert_eq!(fs::read_to_string(dir.path().join("args")).unwrap(), "--resume s1 --bg -- go on\n");

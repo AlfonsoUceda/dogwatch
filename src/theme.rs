@@ -17,6 +17,8 @@ pub struct Theme {
     pub merged: Color,
     pub waiting: Color,
     pub waiting_text: Color,
+    pub broken: Color,
+    pub broken_text: Color,
     pub field: Color,
 }
 
@@ -39,6 +41,8 @@ pub fn theme() -> &'static Theme {
             merged: c(0xc3a6ff),
             waiting: c(0x3a2f16),
             waiting_text: c(0xf3e3c0),
+            broken: c(0x3a1f1f),
+            broken_text: c(0xf5d9d5),
             field: c(0x1a2434),
         }
     })
