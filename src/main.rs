@@ -3,6 +3,7 @@ mod app;
 mod archive;
 mod ask;
 mod changes;
+mod clipboard;
 mod history_tools;
 mod index;
 mod notify;
