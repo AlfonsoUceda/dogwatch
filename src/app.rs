@@ -4,6 +4,7 @@ use crate::agents::{self, Agent, Phase};
 use crate::ask::{self, Answer, Step};
 use crate::changes::{Changes, Target};
 use crate::index::{Index, Message, PREVIEW_LIMIT, Session};
+use crate::modes::{self, Mode, Switched};
 use crate::open;
 use crate::projects::{self, Picker, Project};
 use crate::prompts;
@@ -11,7 +12,7 @@ use crate::pulls::{Pull, Wanted};
 use crate::relocate::{Move, Moved};
 use crate::reply::{self, Next, Reply};
 use crate::skills::{self, Skill};
-use crate::transcript::{Role, without_worktree};
+use crate::transcript::{Role, Settings, without_worktree};
 use crate::ui::folder;
 use crate::usage::Screen;
 use anyhow::{Context, Result};
@@ -99,6 +100,16 @@ pub enum Dialog {
         id: String,
         name: String,
     },
+    Mode {
+        /// The agent, and its conversation.
+        id: String,
+        session: String,
+        name: String,
+        /// The one it is in, if that is known.
+        now: Option<Mode>,
+        /// Position in `Mode::CHOICES`.
+        at: usize,
+    },
     NewAgent {
         prompt: String,
         /// The folder that it starts in.
@@ -141,6 +152,7 @@ pub struct Preview {
     pub current: usize,
     /// Claude Code deleted this session, and the archive has it.
     pub archived: bool,
+    pub settings: Settings,
     /// Whether the messages go on to the end of the conversation.
     pub to_end: bool,
 }
@@ -196,6 +208,12 @@ pub enum Action {
     /// Move an agent to this folder.
     Move(Move, String),
     Logs(String),
+    /// Switch an agent, with its id and its conversation, to a mode.
+    Switch {
+        id: String,
+        session: String,
+        to: Mode,
+    },
     Ask {
         question: String,
         earlier: Vec<(String, String)>,
@@ -558,7 +576,8 @@ impl App {
                 0
             };
         let archived = row.map_or(Ok(false), |row| self.index.is_archived(row))?;
-        self.preview = Preview { messages: Vec::new(), matches, current, archived, to_end: true };
+        let settings = row.map_or(Ok(Settings::default()), |row| self.index.settings(row))?;
+        self.preview = Preview { messages: Vec::new(), matches, current, archived, to_end: true, settings };
         self.load_messages()
     }
 
@@ -762,6 +781,7 @@ impl App {
             }
             KeyCode::Char('h') => self.toggle_history()?,
             KeyCode::Tab => self.reading = !self.reading,
+            KeyCode::BackTab => self.choose_mode(),
             KeyCode::Esc if self.history && !self.reading => self.toggle_history()?,
             KeyCode::Esc if self.history => self.reading = false,
             KeyCode::Esc => (self.reading, self.diff) = (false, false),
@@ -820,6 +840,7 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => return Ok(self.scroll_to(0)),
             KeyCode::End | KeyCode::Char('G') => return Ok(self.scroll_to(usize::MAX)),
             KeyCode::Char('r') => self.reply(),
+            KeyCode::BackTab => self.choose_mode(),
             KeyCode::Char('c') => return Ok(self.open()),
             KeyCode::Char('?') => self.dialog = Dialog::Help,
             KeyCode::Char('q') => return Ok(Action::Quit),
@@ -1126,6 +1147,26 @@ impl App {
                     return Action::Stop(id);
                 }
             }
+            Dialog::Mode { id, session, now, at, .. } => {
+                let count = Mode::CHOICES.len();
+                match code {
+                    KeyCode::Down | KeyCode::Char('j') => *at = (*at + 1).min(count - 1),
+                    KeyCode::Up | KeyCode::Char('k') => *at = at.saturating_sub(1),
+                    // The key that goes around in Claude Code does it here too.
+                    KeyCode::BackTab | KeyCode::Tab => *at = (*at + 1) % count,
+                    KeyCode::Esc => self.dialog = Dialog::None,
+                    KeyCode::Enter => {
+                        let (id, session, now) = (id.clone(), session.clone(), *now);
+                        let to = Mode::CHOICES[*at];
+                        self.dialog = Dialog::None;
+                        if now == Some(to) {
+                            return self.say(format!("It is already in {}.", to.label()));
+                        }
+                        return Action::Switch { id, session, to };
+                    }
+                    _ => {}
+                }
+            }
             Dialog::Move { moving, picker, .. } => match code {
                 KeyCode::Esc => self.dialog = Dialog::None,
                 KeyCode::Enter => {
@@ -1284,6 +1325,56 @@ impl App {
                 self.fail(format!("Not started: {e:#} Press n to try again."));
             }
         }
+    }
+
+    /// The mode of the selected conversation, if Claude Code reported one that is known here.
+    pub fn mode(&self) -> Option<Mode> {
+        Mode::parse(self.preview.settings.mode.as_deref()?)
+    }
+
+    /// Whether the mode of the selected agent can be switched.
+    pub fn can_switch(&self) -> bool {
+        self.current().and_then(|i| i.agent.as_ref()).is_some_and(|a| modes::check(a).is_ok())
+    }
+
+    fn choose_mode(&mut self) {
+        let Some(item) = self.current() else { return };
+        let Some(agent) = &item.agent else {
+            self.say("Only agents can switch modes. Continue this session with r first.".into());
+            return;
+        };
+        if let Err(e) = modes::check(agent) {
+            self.say(e.to_string());
+            return;
+        }
+        if self.is_sending(&item.key) {
+            self.say("Your last message is still on its way.".into());
+            return;
+        }
+        let (Some(id), Some(session)) = (agent.id.clone(), agent.session_id.clone()) else { return };
+        let (name, now) = (item.name.replace('\n', " "), self.mode());
+        let at = Mode::CHOICES.iter().position(|m| Some(*m) == now).unwrap_or(0);
+        self.dialog = Dialog::Mode { id, session, name, now, at };
+    }
+
+    /// Notes the mode that an agent was seen in.
+    pub fn saw_mode(&mut self, session: &str, mode: Mode) -> Result<()> {
+        self.index.set_mode(session, mode.id())?;
+        self.reload()
+    }
+
+    /// An agent was switched to another mode, or not.
+    pub fn switched(&mut self, session: &str, done: Switched) -> Result<()> {
+        if let Some(mode) = done.mode {
+            self.saw_mode(session, mode)?;
+        }
+        match (done.result, done.mode) {
+            (Ok(()), Some(mode)) => self.say(format!("Switched to {}.", mode.label())),
+            (Ok(()), None) => Action::None,
+            (Err(e), Some(mode)) => self.fail(format!("It is in {}: {e:#}.", mode.label())),
+            (Err(e), None) => self.fail(format!("Not switched: {e:#}.")),
+        };
+        Ok(())
     }
 
     fn browse(&mut self) -> Action {

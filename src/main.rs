@@ -7,6 +7,7 @@ mod clipboard;
 mod history_tools;
 mod index;
 mod markdown;
+mod modes;
 mod notify;
 mod open;
 mod projects;

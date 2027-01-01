@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -201,7 +201,16 @@ pub fn run(command: &mut Command, timeout: Duration) -> Result<Output> {
 /// Like `run`, for a command that reads a few lines of input.
 pub fn run_with(command: &mut Command, input: &str, timeout: Duration) -> Result<Output> {
     let deadline = Instant::now() + timeout;
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = loop {
+        match command.spawn() {
+            // The program is being written, as in an update or a test. That takes a moment.
+            Err(e) if e.kind() == ErrorKind::ExecutableFileBusy && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            child => break child?,
+        }
+    };
     if let Some(mut stdin) = child.stdin.take() {
         // A command that ends without reading it says why in its own output.
         let _ = stdin.write_all(input.as_bytes());
