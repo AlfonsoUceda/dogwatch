@@ -1256,6 +1256,30 @@ fn writes_to_finished_agents_and_past_sessions() {
     assert_eq!(s.app.current().unwrap().key, "webhook");
 }
 
+#[test]
+fn draws_markdown_and_finds_words_in_it() {
+    let mut s = Screen::new(100, 24, false, true);
+    s.press(KeyCode::Char('h'));
+    s.app.preview.messages = vec![crate::index::Message {
+        id: 1,
+        role: Role::Assistant,
+        text: "The **re**fund is `rounded`:\n\n```\nround(sum)\n```".into(),
+    }];
+    s.app.preview_version += 1;
+    let text = s.text();
+    assert!(text.contains("claude The refund is rounded:") && !text.contains("```"), "{text}");
+    let spans = markdown::rows("The **re**fund", 40, plain()).remove(0).spans;
+    let found = highlight_spans(spans, "refund");
+    assert_eq!(found.iter().map(|s| s.content.as_ref()).collect::<Vec<_>>(), ["The ", "refund"]);
+
+    s.press(KeyCode::Char('a'));
+    s.write("why?");
+    s.press(KeyCode::Enter);
+    s.app.finish_asking(Ok("It was **twice** [session:refund]:\n- `refund.rs`".into())).unwrap();
+    let text = s.text();
+    assert!(text.contains("claude It was twice [1]:") && text.contains("• refund.rs"), "{text}");
+}
+
 const LONG: &[Turn] = &[
     ("user", "How do I run it?"),
     (
@@ -1335,10 +1359,10 @@ fn copies_what_the_mouse_was_dragged_over() {
     // The list is not part of it.
     s.mouse(MouseEventKind::Down(MouseButton::Left), (5, 5));
     assert!(s.app.pressed.is_none());
-    // Spaces at the start of a line, wide characters, and a row that was cut.
+    // Indented code, wide characters, and a row that was cut.
     s.say("docs", LONG);
     s.app.show("docs").unwrap();
-    assert_eq!(copied(s.drag("    cargo build", "日")), "    cargo build\n    cargo run -- \"día 日");
+    assert_eq!(copied(s.drag("    cargo build", "日")), "cargo build\ncargo run -- \"día 日");
     let Action::Copy(text) = s.drag("Bash  cargo", "…") else { panic!() };
     assert_eq!(text, "Bash  cargo build --release --locked --target x86_64-unknown-linux-musl");
     // A click chooses the message, and copies nothing.
@@ -1373,10 +1397,10 @@ fn chooses_messages_and_lines_with_the_keys() {
     s.press(KeyCode::Char('v'));
     s.press(KeyCode::Down);
     assert!(s.text().contains("v unmark"));
-    assert_eq!(copied(s.press(KeyCode::Char('y'))), "    cargo build\n    cargo run -- \"día 日本\" end");
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), "cargo build\ncargo run -- \"día 日本\" end");
     // It stays on the same text in another width, and a cut row is copied whole.
     s.terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
-    assert_eq!(copied(s.press(KeyCode::Char('y'))), "    cargo build\n    cargo run -- \"día 日本\" end");
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), "cargo build\ncargo run -- \"día 日本\" end");
     s.press(KeyCode::End);
     s.press(KeyCode::Up);
     s.press(KeyCode::Char('v'));
@@ -1447,6 +1471,44 @@ fn what_is_chosen_stays_in_place_while_the_conversation_grows() {
         assert!(s.app.shown.area.is_empty(), "{key}");
         s.press(KeyCode::Esc);
     }
+}
+
+#[test]
+fn copies_the_original_of_drawn_markdown() {
+    let mut s = Screen::new(100, 40, true, true);
+    let said = "**Cause:** it *rounds* `twice()`.\n\n- one\n- two\n\n| Name | What it does |\n|-|-|\n| refund | gives the money back to everyone who asked for it in the last thirty days |\n| sum | adds |\n\n```sh\nmake check\n```\n\nEnd.";
+    s.say("refund", &[("assistant", said)]);
+    let copied = |action| match action {
+        Action::Copy(text) => text,
+        _ => panic!("did not copy"),
+    };
+    assert_eq!(copied(s.drag("Cause", "rounds")), "Cause: it rounds");
+    assert_eq!(copied(s.drag("twice()", "twice()")), "twice()");
+    s.text();
+    assert_eq!(s.marked(), "twice()");
+    assert_eq!(copied(s.drag("• one", "• two")), "- one\n- two");
+    assert_eq!(copied(s.drag("make check", "End")), "make check\n\nEnd");
+
+    // Lines: a row of the table is one line, also when its cells wrap.
+    s.press(KeyCode::Char('v'));
+    s.press(KeyCode::Char('G'));
+    let mut lines = Vec::new();
+    for _ in 0..12 {
+        let line = match s.press(KeyCode::Char('y')) {
+            Action::Copy(text) => text,
+            _ => String::new(),
+        };
+        lines.push(line);
+        s.press(KeyCode::Up);
+    }
+    lines.retain(|l| !l.is_empty());
+    let all: Vec<&str> =
+        said.lines().filter(|l| !l.is_empty() && !l.contains("```") && !l.contains("|-")).collect();
+    lines.reverse();
+    assert!(lines.ends_with(&all.iter().map(|l| l.to_string()).collect::<Vec<_>>()), "{lines:#?}");
+    s.press(KeyCode::End);
+    s.press(KeyCode::Right);
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), said);
 }
 
 #[test]

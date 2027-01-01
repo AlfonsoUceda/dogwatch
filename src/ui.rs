@@ -1,9 +1,10 @@
 //! Draws the split view: agents or history on the left, the conversation on the right.
 
 use crate::agents::Phase;
-use crate::app::select::{Row, Selection};
+use crate::app::select::{Row, Selection, cells};
 use crate::app::{App, Dialog, Group, Item, chosen};
 use crate::index::terms;
+use crate::markdown;
 use crate::pulls::{Checks, Pull, Stage};
 use crate::theme::theme;
 use crate::transcript::{Role, without_worktree};
@@ -703,23 +704,34 @@ fn conversation(
         };
         let start = lines.len();
         let is_current = current == Some(&m.id);
-        let row = |text: &str, first: bool| {
+        let styled_row = |spans: Vec<Span<'static>>, first: bool| {
             let who = if first { speaker } else { "" };
-            let mut spans = vec![Span::styled(format!("{who:<SPEAKER$}"), speaker_style)];
-            spans.extend(highlight(text, query, style));
-            Line::from(fit(spans, width))
+            let mut all = vec![Span::styled(format!("{who:<SPEAKER$}"), speaker_style)];
+            all.extend(highlight_spans(spans, query));
+            Line::from(fit(all, width))
         };
+        let row = |text: &str, first: bool| styled_row(vec![Span::styled(text.to_string(), style)], first);
         let tool = m.role == Role::Tool;
         if tool && query.is_empty() {
             // One line per tool call keeps the conversation readable.
             let cut = SPEAKER + m.text.replace('\n', " ").width() > width;
-            rows.push(Some(Row { message: m.id, text: 0..m.text.len(), tool, cut }));
+            let cells = cells(&m.text, 0);
+            rows.push(Some(Row { message: m.id, text: 0..m.text.len(), cells, tool, cut }));
             lines.push(row(&m.text.replace('\n', " "), true));
             continue;
         }
-        for (i, (text, source)) in wrapped(&m.text, &options).into_iter().enumerate() {
-            lines.push(row(&text, i == 0));
-            rows.push(Some(Row { message: m.id, text: source, tool, cut: false }));
+        if m.role == Role::Assistant {
+            for (i, row) in markdown::rows(&m.text, options.width, style).into_iter().enumerate() {
+                lines.push(styled_row(row.spans, i == 0));
+                let (text, cells) = (row.source, row.cells);
+                rows.push(Some(Row { message: m.id, text, cells, tool, cut: false }));
+            }
+        } else {
+            for (i, (text, source)) in wrapped(&m.text, &options).into_iter().enumerate() {
+                lines.push(row(&text, i == 0));
+                let cells = cells(&text, source.start);
+                rows.push(Some(Row { message: m.id, text: source, cells, tool, cut: false }));
+            }
         }
         if is_current {
             // Point at the line that holds the match, not only at its message.
@@ -800,33 +812,38 @@ fn questions(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
 
     let mut lines: Vec<Line> = Vec::new();
     let mut latest = 0;
-    let mut say = |speaker: &str, color, text: &str, style: Style| {
-        let mut speaker = speaker;
-        for paragraph in text.split('\n') {
-            for part in textwrap::wrap(paragraph, width.saturating_sub(SPEAKER).max(10)) {
-                let who = Span::styled(format!("{speaker:<SPEAKER$}"), bold(Style::new().fg(color)));
-                lines.push(Line::from(fit(vec![who, Span::styled(part.to_string(), style)], width)));
-                speaker = "";
-            }
+    let room = width.saturating_sub(SPEAKER).max(10);
+    let mut add = |speaker: &str, color, rows: Vec<Vec<Span<'static>>>| {
+        for (i, row) in rows.into_iter().enumerate() {
+            let who = if i == 0 { speaker } else { "" };
+            let mut spans = vec![Span::styled(format!("{who:<SPEAKER$}"), bold(Style::new().fg(color)))];
+            spans.extend(row);
+            lines.push(Line::from(fit(spans, width)));
         }
         lines.len()
     };
+    let words = |text: &str, style: Style| {
+        let parts = text.split('\n').flat_map(|paragraph| textwrap::wrap(paragraph, room));
+        parts.map(|part| vec![Span::styled(part.into_owned(), style)]).collect::<Vec<_>>()
+    };
     for e in &ask.talk {
-        latest = say("", t.dim, "", dim()) - 1;
-        say("you", t.working, &e.question, plain());
-        say("", t.dim, "", dim());
+        latest = add("", t.dim, words("", dim())) - 1;
+        add("you", t.working, words(&e.question, plain()));
+        add("", t.dim, words("", dim()));
         match &e.answer {
             None => {
                 for step in e.steps.iter().rev().take(5).rev() {
-                    say("", t.dim, &fit_text(step, width.saturating_sub(SPEAKER)), dim());
+                    add("", t.dim, words(&fit_text(step, room), dim()));
                 }
-                say("claude", t.done, if e.steps.is_empty() { "Starting…" } else { "Looking…" }, dim());
+                let now = if e.steps.is_empty() { "Starting…" } else { "Looking…" };
+                add("claude", t.done, words(now, dim()));
             }
             Some(Ok(answer)) => {
-                say("claude", t.done, &answer.text, plain());
+                let rows = markdown::rows(&answer.text, room, plain());
+                add("claude", t.done, rows.into_iter().map(|r| r.spans).collect());
             }
             Some(Err(why)) => {
-                say("claude", t.failed, why, Style::new().fg(t.failed));
+                add("claude", t.failed, words(why, Style::new().fg(t.failed)));
             }
         }
     }
@@ -964,48 +981,39 @@ fn help(frame: &mut Frame, area: Rect) {
 
 /// Marks the words that the search matched: from the start of a word, ignoring case and accents.
 fn highlight(text: &str, query: &str, style: Style) -> Vec<Span<'static>> {
+    highlight_spans(vec![Span::styled(text.to_string(), style)], query)
+}
+
+/// Like `highlight`. A word can be partly bold, so this looks at the text of all spans together.
+fn highlight_spans(spans: Vec<Span<'static>>, query: &str) -> Vec<Span<'static>> {
     let wanted: Vec<Vec<char>> = terms(query)
         .flat_map(|t| t.split(|c: char| !c.is_alphanumeric()))
         .filter(|t| !t.is_empty())
         .map(|t| t.chars().map(fold).collect())
         .collect();
     if wanted.is_empty() {
-        return vec![Span::styled(text.to_string(), style)];
+        return spans;
     }
     let hit = bold(Style::new().fg(theme().background).bg(theme().attention));
-    let chars: Vec<char> = text.chars().collect();
-    let mut spans = Vec::new();
-    let mut plain = String::new();
+    let mut chars: Vec<(char, Style)> =
+        spans.iter().flat_map(|s| s.content.chars().map(|c| (c, s.style))).collect();
     let mut i = 0;
     while i < chars.len() {
-        let word_start = chars[i].is_alphanumeric() && (i == 0 || !chars[i - 1].is_alphanumeric());
+        let word_start = chars[i].0.is_alphanumeric() && (i == 0 || !chars[i - 1].0.is_alphanumeric());
         let length = wanted
             .iter()
             .filter(|w| {
                 word_start
                     && w.len() <= chars.len() - i
-                    && w.iter().zip(&chars[i..]).all(|(a, b)| *a == fold(*b))
+                    && w.iter().zip(&chars[i..]).all(|(a, (b, _))| *a == fold(*b))
             })
             .map(Vec::len)
             .max();
-        match length {
-            Some(n) => {
-                if !plain.is_empty() {
-                    spans.push(Span::styled(std::mem::take(&mut plain), style));
-                }
-                spans.push(Span::styled(chars[i..i + n].iter().collect::<String>(), hit));
-                i += n;
-            }
-            None => {
-                plain.push(chars[i]);
-                i += 1;
-            }
-        }
+        chars[i..i + length.unwrap_or(0)].iter_mut().for_each(|(_, style)| *style = hit);
+        i += length.unwrap_or(1);
     }
-    if !plain.is_empty() || spans.is_empty() {
-        spans.push(Span::styled(plain, style));
-    }
-    spans
+    let same = chars.chunk_by(|(_, a), (_, b)| a == b);
+    same.map(|part| Span::styled(part.iter().map(|(c, _)| c).collect::<String>(), part[0].1)).collect()
 }
 
 /// Lower case without accents, the way the index compares words.

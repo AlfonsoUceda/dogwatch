@@ -5,6 +5,7 @@
 
 use super::{Action, App, Dialog};
 use crate::index::Message;
+use crate::markdown;
 use crate::transcript::Role;
 use crate::ui::SPEAKER;
 use anyhow::Result;
@@ -44,9 +45,18 @@ pub enum Selection {
 pub struct Row {
     pub message: i64,
     pub text: Range<usize>,
+    pub cells: Vec<Cell>,
     pub tool: bool,
     /// The row was too narrow to show all of it.
     pub cut: bool,
+}
+
+/// A character of a message on the screen. What is only drawn, such as a border, has none.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cell {
+    /// The bytes of the message, without the Markdown signs around them.
+    pub source: Range<usize>,
+    pub columns: Range<usize>,
 }
 
 /// Where the conversation is on the screen, for the keys and the mouse to find things in it.
@@ -66,10 +76,13 @@ impl Shown {
         start..start + self.rows[start..].iter().take_while(|r| is(r)).count()
     }
 
-    /// The row that shows a place.
-    pub fn row_at(&self, place: Place) -> Option<usize> {
+    /// The rows that show a place. More than one if they all show the same row of a table.
+    pub fn rows_at(&self, place: Place) -> Option<Range<usize>> {
         let starts = |r: &Row| Place { message: r.message, at: r.text.start };
-        self.rows.iter().rposition(|r| r.as_ref().is_some_and(|r| starts(r) <= place))
+        let last = self.rows.iter().rposition(|r| r.as_ref().is_some_and(|r| starts(r) <= place))?;
+        let start = self.rows[last].as_ref().map(starts);
+        let same = self.rows[..last].iter().rev().take_while(|r| r.as_ref().map(starts) == start);
+        Some(last - same.count()..last + 1)
     }
 
     fn is_visible(&self, rows: &Range<usize>) -> bool {
@@ -77,21 +90,16 @@ impl Shown {
     }
 }
 
-/// The columns of a text that a range of its bytes takes up.
-pub fn columns(text: &str, range: Range<usize>) -> Range<usize> {
-    let upto = |end: usize| cells(text).take_while(|(at, _, _)| at.start < end).map(|(_, _, w)| w).sum();
-    upto(range.start)..upto(range.end)
-}
-
-/// The characters of a text as the screen shows them: bytes, column and width.
-fn cells(text: &str) -> impl Iterator<Item = (Range<usize>, usize, usize)> {
+/// The characters of a text that is shown as it is. It starts at a byte of its message.
+pub fn cells(text: &str, start: usize) -> Vec<Cell> {
     let mut column = 0;
-    text.grapheme_indices(true).map(move |(at, c)| {
+    let cell = |(at, c): (usize, &str)| {
         // Line breaks in a tool call are shown as spaces.
         let width = if c == "\n" { 1 } else { c.width() };
         column += width;
-        (at..at + c.len(), column - width, width)
-    })
+        Cell { source: start + at..start + at + c.len(), columns: column - width..column }
+    };
+    text.grapheme_indices(true).map(cell).collect()
 }
 
 impl App {
@@ -184,11 +192,11 @@ impl App {
 
     fn move_line(&mut self, step: isize) {
         let Some(Selection::Lines { mark, cursor }) = self.selection else { return };
-        let rows: Vec<&Row> = self.shown.rows.iter().flatten().collect();
         let place = |r: &Row| Place { message: r.message, at: r.text.start };
-        let Some(at) = rows.iter().rposition(|r| place(r) <= cursor) else { return };
-        let to = at.saturating_add_signed(step).min(rows.len() - 1);
-        let cursor = place(rows[to]);
+        let mut places: Vec<Place> = self.shown.rows.iter().flatten().map(place).collect();
+        places.dedup();
+        let Some(at) = places.iter().rposition(|p| *p <= cursor) else { return };
+        let cursor = places[at.saturating_add_signed(step).min(places.len() - 1)];
         self.choose(Selection::Lines { mark, cursor });
     }
 
@@ -202,7 +210,7 @@ impl App {
             Selection::Lines { mark, cursor } => {
                 let mark = mark.unwrap_or(cursor);
                 let last = mark.max(cursor);
-                let row = self.shown.rows[self.shown.row_at(last)?].as_ref()?;
+                let row = self.shown.rows[self.shown.rows_at(last)?.start].as_ref()?;
                 (mark.min(cursor), Place { message: row.message, at: row.text.end })
             }
             Selection::Text { from, to } => (from.0.min(to.0), from.1.max(to.1)),
@@ -224,7 +232,9 @@ impl App {
         let mut text = String::new();
         let mut previous = None;
         for m in &self.preview.messages {
-            let Some(part) = self.chosen_part(m).and_then(|part| m.text.get(part)) else { continue };
+            let Some(part) = self.chosen_part(m).filter(|p| m.text.get(p.clone()).is_some()) else {
+                continue;
+            };
             // Apart in the same way as on the screen.
             match previous {
                 None => {}
@@ -232,7 +242,10 @@ impl App {
                 Some(_) => text.push_str("\n\n"),
             }
             previous = Some(m.role);
-            text.push_str(part);
+            match m.role {
+                Role::Assistant => text.push_str(&markdown::part(&m.text, part)),
+                _ => text.push_str(&m.text[part]),
+            }
         }
         text
     }
@@ -338,16 +351,23 @@ impl App {
             let place = Place { message: row.message, at };
             return Some((place, place));
         };
-        let place = |at: usize| Place { message: row.message, at: row.text.start + at };
+        let place = |at: usize| Place { message: row.message, at };
+        let (start, end) = (place(row.text.start), place(row.text.end));
         let Some(column) = (x as usize).checked_sub(area.x as usize + SPEAKER) else {
-            return Some((place(0), place(0)));
+            return Some((start, start));
         };
-        let text = &self.message(row.message)?.text.get(row.text.clone())?;
-        let end = place(text.len());
         if row.cut && column + SPEAKER + 1 >= area.width as usize {
             return Some((end, end));
         }
-        let found = cells(text).find(|(_, start, width)| (*start..start + width).contains(&column));
-        Some(found.map_or((end, end), |(bytes, _, _)| (place(bytes.start), place(bytes.end))))
+        // On a border or the sign of a list, that is the character before it.
+        let after = row.cells.partition_point(|c| c.columns.start <= column);
+        Some(match after.checked_sub(1).map(|i| &row.cells[i]) {
+            Some(cell) if cell.columns.contains(&column) => {
+                (place(cell.source.start), place(cell.source.end))
+            }
+            Some(_) if after == row.cells.len() => (end, end),
+            Some(before) => (place(before.source.end), place(before.source.end)),
+            None => (start, start),
+        })
     }
 }

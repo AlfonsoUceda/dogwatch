@@ -81,6 +81,9 @@ With the keyboard, press `enter` to go to the conversation and then `←` to cho
 copies it. For a part of it, press `v`, go to the first line, press `v` again, go to the last one
 and press `y`.
 
+Claude's Markdown is drawn with its headings, tables and code, and copied as Claude wrote it. Inside
+a code block you copy only the code, ready to paste.
+
 ![Dragging over a sentence to copy it, then copying a whole message and two lines of a command with the keys](docs/copy.gif)
 
 While a conversation is on screen, dogwatch gets the mouse instead of your terminal. To select
@@ -312,6 +315,7 @@ Unlike the index, the archive can be the only copy of an old session.
 | `src/ui.rs`, `src/ui_changes.rs`, `src/ui_projects.rs`, `src/ui_skills.rs`, `src/theme.rs` | Draw it |
 | `src/tui.rs` | Event loop, and background refresh every two seconds |
 | `src/notify.rs` | Notices when an agent needs you or ends, and picks how to alert you |
+| `src/markdown.rs` | Draws Claude's Markdown, and keeps track of the text it came from |
 | `src/select.rs`, `src/ui_select.rs`, `src/clipboard.rs` | Choose text in a conversation, with the keys or the mouse, and copy it |
 | `src/reply.rs`, `src/ui_reply.rs` | Answer an agent: the hook, the dialog and the delivery |
 | `src/open.rs` | Opens Claude Code, attaching or resuming, so a conversation is never opened twice |
