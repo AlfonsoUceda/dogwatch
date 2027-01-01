@@ -44,6 +44,30 @@ pub fn theme() -> &'static Theme {
     })
 }
 
+/// A colour moved towards the background, by so many percent.
+pub fn fade(color: Color, percent: u32) -> Color {
+    let mix = |from: [u8; 3], to: [u8; 3]| {
+        let part = |i: usize| (from[i] as u32 * (100 - percent) + to[i] as u32 * percent) / 100;
+        part(0) << 16 | part(1) << 8 | part(2)
+    };
+    match (color, theme().background) {
+        (Color::Rgb(r, g, b), Color::Rgb(to_r, to_g, to_b)) => {
+            Color::from_u32(mix([r, g, b], [to_r, to_g, to_b]))
+        }
+        (Color::Indexed(from), Color::Indexed(to)) if from >= 16 && to >= 16 => {
+            Color::Indexed(nearest(mix(indexed(from), indexed(to))))
+        }
+        _ => color,
+    }
+}
+
+/// What a colour of the 256-colour palette looks like. The first 16 are up to the terminal.
+fn indexed(i: u8) -> [u8; 3] {
+    let level = |n: u8| if n == 0 { 0 } else { 55 + 40 * n };
+    let n = i - 16;
+    if n < 216 { [level(n / 36), level(n / 6 % 6), level(n % 6)] } else { [8 + 10 * (n - 216); 3] }
+}
+
 /// Closest colour of the 256-colour palette, for terminals such as older macOS Terminal
 /// versions that cannot show 24-bit colour.
 fn nearest(rgb: u32) -> u8 {
@@ -69,5 +93,13 @@ mod tests {
         assert_eq!(super::nearest(0xffffff), 231);
         assert_eq!(super::nearest(0xff0000), 196);
         assert_eq!(super::nearest(0x080808), 232);
+    }
+
+    #[test]
+    fn palette_colours_are_their_own_nearest() {
+        for i in [17, 110, 188, 232, 255] {
+            let [r, g, b] = super::indexed(i).map(u32::from);
+            assert_eq!(super::nearest(r << 16 | g << 8 | b), i);
+        }
     }
 }
