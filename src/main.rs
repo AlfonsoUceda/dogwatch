@@ -142,8 +142,10 @@ fn run(cli: Cli) -> Result<()> {
         claude: cli.claude,
         opencode: OpenCode { program: cli.opencode, service: opencode::default_service() },
         codex: Codex::new(cli.codex, codex::default_home()),
-    };
-    let open_index = || Ok(open_index()?.with_tools(tools.clone()));
+    }
+    .only_installed();
+    let installed = tools.installed();
+    let open_index = || Ok(open_index()?.with_tools(tools.clone()).only(&installed));
     let history = || history(open_index()?);
     let Some(command) = cli.command else { return tui::run(tools.clone(), cli.notify, open_index) };
     let mut out = io::stdout().lock();
@@ -151,15 +153,16 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Agents => {
             let agents = list_agents(&tools)?;
             if agents.is_empty() {
-                writeln!(out, "No agents. Start one with: claude --bg \"your prompt\"")?;
+                writeln!(out, "No agents. Press n in dogwatch to start one.")?;
             }
             for a in agents {
+                // Who has one tool needs no column for it.
+                let tool = if installed.len() > 1 { format!("{:<9} ", a.tool.id()) } else { String::new() };
                 let what = a.waiting_for.as_deref().unwrap_or("");
                 writeln!(
                     out,
-                    "{:<12} {:<9} {:<10} {:<9} {:<30} {}  {}",
+                    "{:<12} {tool}{:<10} {:<9} {:<30} {}  {}",
                     a.phase().label(),
-                    a.tool.id(),
                     a.id.as_deref().unwrap_or("-"),
                     age(a.started_at),
                     one_line(a.name.as_deref().unwrap_or("(unnamed)"), 30),
@@ -183,7 +186,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Ask { question } => {
             let index = history()?;
-            let (_running, output) = ask::start(&tools.claude, &index.folder, &question.join(" "), &[])?;
+            let (_running, output) = ask::start(&tools, &index.folder, &question.join(" "), &[])?;
             // On the error stream, so that a pipe gets the answer only.
             let progress = Progress::start("Looking for an answer");
             let raw =

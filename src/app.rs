@@ -566,7 +566,7 @@ impl App {
     pub fn tool(&self) -> Tool {
         let item = self.current();
         let agent = item.and_then(|i| i.agent.as_ref()).map(|a| a.tool);
-        agent.or_else(|| item?.session.as_ref().map(|s| s.tool)).unwrap_or_default()
+        agent.or_else(|| item?.session.as_ref().map(|s| s.tool)).unwrap_or(self.installed[0])
     }
 
     /// Rebuilds the list from the agents and the index, keeping the selection.
@@ -1031,6 +1031,9 @@ impl App {
                 self.cover();
                 self.search = Some(Search { query: String::new(), project: None });
                 self.search_again()?;
+            }
+            KeyCode::Char('a') if !self.can_ask() => {
+                return Ok(self.fail("Asking your history needs Claude Code.".into()));
             }
             KeyCode::Char('a') => {
                 self.cover();
@@ -1994,6 +1997,11 @@ impl App {
                 self.say(e.to_string());
             }
         }
+    }
+
+    /// Whether Claude Code is there to answer questions about the history.
+    pub fn can_ask(&self) -> bool {
+        self.installed.contains(&Tool::Claude)
     }
 
     pub fn offers_answers(&self) -> bool {

@@ -105,6 +105,18 @@ impl Tools {
         found
     }
 
+    /// Leaves alone the tools that are not installed, whatever they once kept on this computer.
+    pub fn only_installed(mut self) -> Tools {
+        let installed = self.installed();
+        if !installed.contains(&Tool::OpenCode) {
+            self.opencode.service = None;
+        }
+        if !installed.contains(&Tool::Codex) {
+            self.codex.home = None;
+        }
+        self
+    }
+
     fn has(&self, tool: Tool) -> bool {
         match tool {
             Tool::Claude => is_program(&self.claude),

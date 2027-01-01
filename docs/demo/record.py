@@ -27,6 +27,8 @@ from pathlib import Path
 import pyte
 from PIL import Image, ImageDraw, ImageFont
 
+import others
+
 COLS, ROWS = 80, 24
 MINUTE, HOUR, DAY = 60, 3600, 86400
 BACKGROUND, TEXT = "10161f", "d5dde8"
@@ -327,7 +329,16 @@ done
         self.env = {
             "PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(self.home), "XDG_CACHE_HOME": str(root / "cache"),
             "CLAUDE_CONFIG_DIR": str(self.home / ".claude"), "DOGWATCH_CLAUDE": str(claude),
+            "DOGWATCH_OPENCODE": str(root / "opencode"), "DOGWATCH_CODEX": str(root / "codex"),
             "DISPLAY": ":0", "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8"}
+
+    def add_other_tools(self):
+        """Installs OpenCode and Codex. Without this, the recordings have Claude Code only."""
+        for name in ("opencode", "codex"):
+            program = self.root / name
+            program.write_text("#!/bin/sh\nread -r line\n")
+            program.chmod(0o755)
+        return others.OpenCode(self.home), others.Codex(self.home)
 
     def add_session(self, session, project, branch, at, title, messages):
         cwd = self.home / "code" / project
@@ -1002,6 +1013,79 @@ def modes(clip):
     clip.happen(2.2, "it starts its next task in that mode")
 
 
+DARK = """\
+--- src/theme.css
++++ src/theme.css
+@@ -1,3 +1,6 @@
+ :root { --page: #ffffff; --text: #1b1b1b; }
++@media (prefers-color-scheme: dark) {
++  :root { --page: #14171c; --text: #e6e9ee; }
++}
+ body { background: var(--page); }
+"""
+
+
+def add_other_agents(world):
+    """One of OpenCode that asks to change a file, and one of Codex at work."""
+    code = world.home / "code"
+    opencode, codex = world.add_other_tools()
+    dark = opencode.add("Add a dark theme", code / "storefront", 9 * MINUTE,
+                        ("user", "Add a dark theme that follows the system."), ("read", "src/theme.css"),
+                        ("assistant", "All colours are variables already, so one block is enough."),
+                        ("edit", "src/theme.css"))
+    opencode.ask(dark, "src/theme.css", DARK)
+    slow = codex.add("Speed up the checkout tests", code / "checkout-api", 15 * MINUTE,
+                     ("user", "The checkout tests take six minutes. Make them faster."),
+                     ("shell", "cargo test -- --report-time"),
+                     ("assistant", "Most of the time goes to the database, which each test makes anew."))
+    return opencode, codex, dark, slow
+
+
+def tools(clip):
+    world = clip.world
+    for name in ("docs-rewrite", "import-csv-orders"):
+        del world.agents[name]
+    world.update_agent("upgrade-postgres-17", state="working", status="busy", waitingFor=None)
+    world.update_agent("fix-refund-rounding", state="done", status="idle", waitingFor=None)
+    opencode, codex, dark, slow = add_other_agents(world)
+    # Starts again, so that it finds the other two from the beginning.
+    clip.terminal.close()
+    clip.terminal.__init__(clip.terminal.process.args[0], world.env)
+    clip.terminal.wait(3)
+    clip.note = "Claude Code, OpenCode and Codex in one list"
+    clip.hold(3)
+    clip.press("r", 3.5, "an agent of OpenCode asks: see what it wants to change")
+    clip.press("y", 1.2, "allow it, once", 1)
+    opencode.say(dark, ("assistant", "The theme is in. I'll check the contrast of each page next."),
+                 ("shell", "npm run contrast"))
+    clip.happen(2, "it carries on")
+    codex.ask(slow, "How should the tests share a database?",
+              [("One for all tests", "Fastest, and tests must clean up"), ("One per file", "Slower, and keeps them apart")])
+    clip.happen(1.5, "now an agent of Codex needs you")
+    clip.press("g", 1.5, "go to it")
+    clip.press("r", 2.5, "it asks a question")
+    clip.press("1", 1.2, "choose an option")
+    clip.press("\r", 1.2, "send", 1)
+    codex.say(slow, ("assistant", "One for all, then. Each test will run in a transaction that it takes back."))
+    clip.happen(2, "it carries on")
+    clip.press("n", 1.2, "start a new agent")
+    clip.press(MODE, 1, "choose its tool")
+    clip.press(MODE, 1.2)
+    clip.type("Check the links")
+    codex.next = "Check the links"
+    clip.hold(0.8)
+    clip.press("\r", 1, "start it", 1)
+    key = list(codex.threads)[-1]
+    codex.say(key, ("shell", "npx linkinator docs/"), ("assistant", "Two links are broken. I'll fix both."))
+    clip.happen(2.5, "the agent is working")
+    clip.press("/", 0.5, "search what you did with all three")
+    clip.type("theme")
+    clip.hold(1.5)
+    clip.press("\x15", 0.3, "")
+    clip.type("database")
+    clip.press(DOWN, 2, "next session")
+
+
 def usage(clip):
     clip.press("u", 0.8, "tokens by session")
     for _ in range(3):
@@ -1042,7 +1126,8 @@ def main():
     args = parser.parse_args()
     scenes = {"copy": copy, "demo": tour, "diff": diff, "folders": folders, "history": history, "line": line,
               "modes": modes, "move": move,
-              "projects": projects, "prompts": prompts, "pulls": pulls, "replies": replies, "review": review, "skills": skills, "search": search, "usage": usage}
+              "projects": projects, "prompts": prompts, "pulls": pulls, "replies": replies, "review": review, "skills": skills, "search": search, "tools": tools,
+              "usage": usage}
     with ProcessPoolExecutor() as pool:
         films = [pool.submit(film, name, scene, args.binary.resolve(), Painter(args.fonts, 22), args.out)
                  for name, scene in scenes.items() if not args.only or name in args.only]

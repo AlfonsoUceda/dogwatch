@@ -2,6 +2,7 @@
 
 use super::{bold, dim, plain};
 use crate::theme::theme;
+use crate::tool::Tool;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -10,6 +11,11 @@ use ratatui::widgets::Paragraph;
 
 /// Width of a column, with the space after it. From two of them on, the groups go side by side.
 const COLUMN: u16 = 39;
+
+const LOGS: &str = "its logs";
+const ASK: &str = "ask your history";
+const NEW: &str = "new; tab project, / skills";
+const NEW_OF_TOOLS: &str = "new; shift+tab tool, / skills";
 
 type Keys = (&'static str, &'static [(&'static str, &'static str)]);
 
@@ -20,11 +26,11 @@ const AGENTS: Keys = (
         ("c", "open it, ctrl+z returns"),
         ("d", "what it changed, ←→ by file"),
         ("o", "its pull request"),
-        ("l", "its logs"),
+        ("l", LOGS),
         ("x", "stop it, or remove it after"),
         ("m", "move it to another project"),
         ("shift+tab", "its permission mode"),
-        ("n", "new; shift+tab tool, / skills"),
+        ("n", NEW_OF_TOOLS),
     ],
 );
 const CONVERSATION: Keys = (
@@ -35,12 +41,7 @@ const CHANGES: Keys =
     ("In its changes", &[("v", "choose lines"), ("enter", "comment on them"), ("s", "send your comments")]);
 const FIND: Keys = (
     "Find",
-    &[
-        ("/", "search everything"),
-        ("h", "past sessions, ←→ by day"),
-        ("a", "ask your history"),
-        ("u", "tokens used"),
-    ],
+    &[("/", "search everything"), ("h", "past sessions, ←→ by day"), ("a", ASK), ("u", "tokens used")],
 );
 const MOVE: Keys = (
     "Move around",
@@ -56,14 +57,15 @@ const MOVE: Keys = (
     ],
 );
 
-pub fn draw(frame: &mut Frame, top: &mut usize, below: &mut usize, area: Rect) {
+/// `tools` are the installed ones, and the keys that need another one are left out.
+pub fn draw(frame: &mut Frame, tools: &[Tool], top: &mut usize, below: &mut usize, area: Rect) {
     let wide = area.width >= 2 * COLUMN - 1;
     let columns: &[&[Keys]] = if wide {
         &[&[AGENTS, CONVERSATION], &[CHANGES, FIND, MOVE]]
     } else {
         &[&[AGENTS, CONVERSATION, CHANGES, FIND, MOVE]]
     };
-    let mut columns: Vec<Vec<Line>> = columns.iter().map(|groups| column(groups)).collect();
+    let mut columns: Vec<Vec<Line>> = columns.iter().map(|groups| column(groups, tools)).collect();
     // The signs are below the longest column.
     let keys = columns.iter().map(Vec::len).max().unwrap_or(0);
     columns[0].resize(keys, Line::default());
@@ -85,11 +87,14 @@ fn title(text: &'static str) -> Line<'static> {
     Line::styled(text, bold(Style::new().fg(theme().working)))
 }
 
-fn column(groups: &[Keys]) -> Vec<Line<'static>> {
+fn column(groups: &[Keys], tools: &[Tool]) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for (name, keys) in groups {
         lines.push(title(name));
-        lines.extend(keys.iter().map(|(key, what)| {
+        let claude = tools.contains(&Tool::Claude);
+        let keys = keys.iter().filter(|(_, what)| claude || ![LOGS, ASK].contains(what));
+        lines.extend(keys.map(|(key, what)| {
+            let what = if *what == NEW_OF_TOOLS && tools.len() < 2 { &NEW } else { what };
             Line::from(vec![Span::styled(format!("{key:<10}"), bold(plain())), Span::styled(*what, dim())])
         }));
         lines.push(Line::default());

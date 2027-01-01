@@ -48,6 +48,8 @@ pub struct Index {
     archive: Option<Archive>,
     /// The other tools with a history.
     tools: Option<Tools>,
+    /// What keeps the sessions of tools that are not installed out of each answer, in SQL.
+    shown: String,
     told: told::Told,
     searched: Last<String, Vec<Session>>,
     counted: Last<String, HashMap<i64, usize>>,
@@ -192,6 +194,7 @@ impl Index {
             projects: projects.to_path_buf(),
             archive: None,
             tools: None,
+            shown: "1".into(),
             told: told::Told::default(),
             searched: Last::default(),
             counted: Last::default(),
@@ -206,6 +209,13 @@ impl Index {
     /// Reads the history of the other tools too.
     pub fn with_tools(self, tools: Tools) -> Index {
         Index { tools: Some(tools), ..self }
+    }
+
+    /// Leaves out the sessions of all other tools. They stay in the index, for when it is used
+    /// with those again.
+    pub fn only(self, tools: &[Tool]) -> Index {
+        let names: Vec<String> = tools.iter().map(|t| format!("'{}'", t.id())).collect();
+        Index { shown: format!("sessions.tool IN ({})", names.join(", ")), ..self }
     }
 
     /// Brings the index up to date, reading only what was appended since last time.
@@ -500,10 +510,14 @@ impl Index {
         const QUARTER: i64 = 15 * 60 * 1000;
         // Adding up here is much faster than in SQL, where finding the day of each row and looking
         // for its copies take most of the time. In this order, copies follow each other.
-        let mut q = self.db.prepare_cached(
+        let shown = match self.shown.as_str() {
+            "1" => String::new(),
+            shown => format!("WHERE session IN (SELECT row FROM sessions WHERE {shown})"),
+        };
+        let mut q = self.db.prepare_cached(&format!(
             "SELECT id, session, at, model, subagent, input, output, cache_write, cache_read
-             FROM usage ORDER BY id, session",
-        )?;
+             FROM usage {shown} ORDER BY id, session",
+        ))?;
         let mut rows = q.query([])?;
         let mut last = Vec::new();
         // No time zone changes its day within a quarter of an hour.
@@ -539,10 +553,11 @@ impl Index {
 
     /// Every session, also those without a conversation to show.
     pub fn sessions(&self) -> Result<Vec<Session>> {
-        let mut q = self.db.prepare_cached(
+        let mut q = self.db.prepare_cached(&format!(
             "SELECT row, id, cwd, branch, CASE WHEN title <> '' THEN title ELSE prompt END, updated_at, tool
-             FROM sessions",
-        )?;
+             FROM sessions WHERE {}",
+            self.shown
+        ))?;
         let rows = q.query_map([], session_from_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -553,9 +568,10 @@ impl Index {
     }
 
     fn find_sessions(&self, query: &str) -> Result<Vec<Session>> {
-        let mut sql = String::from(
+        let mut sql = format!(
             "SELECT row, id, cwd, branch, CASE WHEN title <> '' THEN title ELSE prompt END, updated_at, tool
-             FROM sessions WHERE EXISTS (SELECT 1 FROM messages WHERE session = sessions.row)",
+             FROM sessions WHERE {} AND EXISTS (SELECT 1 FROM messages WHERE session = sessions.row)",
+            self.shown
         );
         let mut args = Vec::new();
         for term in terms(query) {
@@ -633,8 +649,11 @@ impl Index {
         Ok(self
             .db
             .query_row(
-                "SELECT row, id, cwd, branch, CASE WHEN title <> '' THEN title ELSE prompt END, updated_at, tool
-                 FROM sessions WHERE id = ? ORDER BY updated_at DESC LIMIT 1",
+                &format!(
+                    "SELECT row, id, cwd, branch, CASE WHEN title <> '' THEN title ELSE prompt END, updated_at, tool
+                     FROM sessions WHERE id = ? AND {} ORDER BY updated_at DESC LIMIT 1",
+                    self.shown
+                ),
                 [id],
                 session_from_row,
             )

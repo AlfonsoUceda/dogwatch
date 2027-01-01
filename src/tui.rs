@@ -645,7 +645,7 @@ impl Loop {
     fn ask(&mut self, question: &str, earlier: &[(String, String)]) -> Result<()> {
         self.question += 1;
         let number = self.question;
-        match ask::start(&self.app.tools.claude, &self.app.index.folder, question, earlier) {
+        match ask::start(&self.app.tools, &self.app.index.folder, question, earlier) {
             Ok((running, output)) => {
                 self.running = Some(running);
                 let send = self.send.clone();

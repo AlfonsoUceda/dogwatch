@@ -434,15 +434,14 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             ("esc", "clear"),
         ]),
         _ if app.reading && app.showing_changes() => changes::keys(app),
-        _ if app.history => hints(&[
-            ("enter", "read"),
-            ("r", "continue"),
-            ("←→", "day"),
-            ("/", "search"),
-            ("a", "ask"),
-            ("?", "help"),
-            ("esc", "agents"),
-        ]),
+        _ if app.history => {
+            let mut keys = vec![("enter", "read"), ("r", "continue"), ("←→", "day"), ("/", "search")];
+            if app.can_ask() {
+                keys.push(("a", "ask"));
+            }
+            keys.extend([("?", "help"), ("esc", "agents")]);
+            hints(&keys)
+        }
         _ => {
             let mut keys = vec![
                 ("enter", "read"),
@@ -473,6 +472,9 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             if !app.can_switch() {
                 keys.retain(|(key, _)| *key != "shift+tab");
+            }
+            if !app.can_ask() {
+                keys.retain(|(key, _)| *key != "a");
             }
             if app.can_end().is_none() {
                 keys.retain(|(key, _)| *key != "x");
@@ -529,9 +531,9 @@ fn mark(item: &Item) -> (&'static str, Style) {
 }
 
 /// The tool of an agent or a session, where it is another one than Claude Code.
-fn other_tool(item: &Item) -> String {
+fn other_tool(item: &Item) -> Option<&'static str> {
     let tool = item.agent.as_ref().map(|a| a.tool).or(item.session.as_ref().map(|s| s.tool));
-    tool.filter(|t| *t != Tool::Claude).map_or(String::new(), |t| format!(" · {}", t.name()))
+    tool.filter(|t| *t != Tool::Claude).map(Tool::name)
 }
 
 /// Short reason for the list, and a full sentence for the conversation.
@@ -551,7 +553,8 @@ fn waiting(item: &Item) -> (String, String) {
 fn archive_state(frame: &mut Frame, app: &App, area: Rect) -> Rect {
     /// Rows that the list keeps, whatever there is to say below it.
     const LIST: u16 = 10;
-    let Some(archive) = app.archive.as_ref().filter(|_| app.history && app.search.is_none() && !app.asking)
+    let Some(archive) =
+        app.archive.as_ref().filter(|_| app.can_ask() && app.history && app.search.is_none() && !app.asking)
     else {
         return area;
     };
@@ -730,11 +733,12 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
                 1 => "1 hit".into(),
                 n => format!("{n} hits"),
             };
-            Some((folder(without_worktree(&item.cwd)) + &other_tool(item), hits))
+            let tool = other_tool(item).map(|t| format!(" · {t}"));
+            Some((folder(without_worktree(&item.cwd)) + &tool.unwrap_or_default(), hits))
         } else if item.group == Group::NeedsYou {
             let reason = waiting(item).0;
             let place = item.project.is_none().then(|| format!(" · {}", folder(without_worktree(&item.cwd))));
-            Some((reason + &place.unwrap_or_default() + &other_tool(item), String::new()))
+            Some((reason + &place.unwrap_or_default(), other_tool(item).unwrap_or_default().into()))
         } else {
             None
         };
@@ -858,7 +862,7 @@ fn tail(text: &str, width: usize) -> String {
 
 fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     match &mut app.dialog {
-        Dialog::Help { top, below } => return help::draw(frame, top, below, area),
+        Dialog::Help { top, below } => return help::draw(frame, &app.installed, top, below, area),
         dialog @ Dialog::Discard { .. } => return remove::draw(frame, dialog, area),
         dialog @ Dialog::Mode { .. } => return modes::draw(frame, dialog, area),
         Dialog::Reply(reply) => return reply::draw(frame, reply, area),

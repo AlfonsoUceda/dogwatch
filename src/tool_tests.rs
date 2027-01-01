@@ -108,8 +108,10 @@ fn a_waiting_agent_names_its_tool_in_the_list() {
     own.waiting_for = Some("permission prompt".into());
     s.list(vec![asks, own]);
     let text = s.text();
-    assert!(text.contains("permission · shop · OpenCode"), "{text}");
-    assert!(!text.contains("shop · Claude"), "{text}");
+    let named = |tool: &str| {
+        text.lines().any(|l| l.contains("permission · shop ") && l.split('┃').next().unwrap().contains(tool))
+    };
+    assert!(named("OpenCode") && !named("Claude"), "{text}");
     assert!(text.contains("Only OpenCode can show what it asks."), "{text}");
 }
 
@@ -229,4 +231,44 @@ fn a_past_session_goes_on_with_its_next_message() {
     // One that left the list comes back.
     assert_eq!(idle.asked("thread/unarchive").len(), 1);
     assert_eq!(idle.asked("turn/start")[0]["input"][0]["text"], "go on");
+}
+
+#[test]
+fn a_tool_that_is_not_installed_is_nowhere_on_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("codex");
+    fs::write(&program, "").unwrap();
+    let all = |codex: &Path| Tools {
+        claude: "/no/such/claude".into(),
+        opencode: OpenCode { program: "/no/such/opencode".into(), service: Some("/made/up".into()) },
+        codex: Codex::new(codex.into(), Some("/made/up".into())),
+    };
+    // The files of a tool can still be there when it is gone.
+    let tools = all(&program).only_installed();
+    assert_eq!(tools.installed(), [Tool::Codex]);
+    assert!(tools.codex.is_on() && !tools.opencode.is_on());
+    // Without any, what is wrong with Claude Code has to show.
+    assert_eq!(all(Path::new("/no/such/codex")).only_installed().installed(), [Tool::Claude]);
+
+    let mut s = Screen::new();
+    s.app.installed = vec![Tool::Codex];
+    for key in [None, Some('?'), Some('x'), Some('h'), Some('x'), Some('n')] {
+        key.map(|k| s.press(KeyCode::Char(k)));
+        let text = s.text();
+        assert!(!text.contains("Claude") && !text.contains("OpenCode"), "{text}");
+        assert!(!text.contains("ask your history") && !text.contains("a ask"), "{text}");
+        assert!(!text.contains("shift+tab tool") && !text.contains("logs"), "{text}");
+    }
+}
+
+#[test]
+fn the_history_of_a_tool_that_is_not_installed_is_left_out() {
+    let s = Screen::new();
+    let index = s.app.index;
+    assert_eq!((index.search("rounding").unwrap().len(), index.sessions().unwrap().len()), (1, 1));
+    let index = index.only(&[Tool::Claude, Tool::OpenCode]);
+    assert!(index.search("").unwrap().is_empty() && index.sessions().unwrap().is_empty());
+    assert!(index.usage().unwrap().is_empty() && index.by_id(CODEX).unwrap().is_none());
+    // It was not deleted, for when the tool is back.
+    assert_eq!(index.only(&[Tool::Codex]).sessions().unwrap().len(), 1);
 }

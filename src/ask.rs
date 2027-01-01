@@ -3,6 +3,7 @@
 
 use crate::history_tools::{READ, SEARCH};
 use crate::index::Index;
+use crate::tool::{Tool, Tools};
 use crate::transcript::clean;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Local;
@@ -78,15 +79,15 @@ pub struct Output(ChildStdout, ChildStderr);
 /// `earlier` holds questions and answers from the same conversation, oldest first.
 /// `folder` is where Claude Code runs: one without a project, so that none is loaded.
 pub fn start(
-    claude: &Path,
+    with: &Tools,
     folder: &Path,
     question: &str,
     earlier: &[(String, String)],
 ) -> Result<(Running, Output)> {
     let tools = crate::agents::program().context("could not find the dogwatch program")?;
-    let mut child = command(claude, folder, tools)
+    let mut child = command(with, folder, tools)
         .spawn()
-        .with_context(|| format!("could not run {}", claude.display()))?;
+        .with_context(|| format!("could not run {}", with.claude.display()))?;
     let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     let running = Running(child);
     let (Some(mut stdin), Some(stdout), Some(stderr)) = pipes else { bail!("could not talk to claude") };
@@ -96,16 +97,34 @@ pub fn start(
     Ok((running, Output(stdout, stderr)))
 }
 
-fn command(claude: &Path, folder: &Path, tools: &Path) -> Command {
+fn command(with: &Tools, folder: &Path, tools: &Path) -> Command {
     // Claude Code may start the tools with a reduced environment, and they must find the same index and archive.
-    let env: serde_json::Map<String, Value> =
-        ["CLAUDE_CONFIG_DIR", "XDG_CACHE_HOME", "XDG_DATA_HOME", "HOME"]
-            .iter()
-            .filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?.into())))
-            .collect();
+    let env: serde_json::Map<String, Value> = [
+        "CLAUDE_CONFIG_DIR",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "HOME",
+        "PATH",
+        "CODEX_HOME",
+        "XDG_STATE_HOME",
+    ]
+    .iter()
+    .filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?.into())))
+    .collect();
+    // And the same programs, because only the history of those that are installed is shown.
+    let program = |tool: Tool| with.program(tool).to_string_lossy();
+    let args = json!([
+        "history-tools",
+        "--claude",
+        program(Tool::Claude),
+        "--opencode",
+        program(Tool::OpenCode),
+        "--codex",
+        program(Tool::Codex)
+    ]);
     let servers = json!({"mcpServers": {"dogwatch": {
-        "type": "stdio", "command": tools, "args": ["history-tools"], "env": env}}});
-    let mut cmd = Command::new(claude);
+        "type": "stdio", "command": tools, "args": args, "env": env}}});
+    let mut cmd = Command::new(&with.claude);
     cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence"])
         // No built-in tools and no other servers: it can read the history and nothing else.
         .args(["--tools", "", "--strict-mcp-config", "--mcp-config", &servers.to_string()])
