@@ -594,6 +594,15 @@ fn pass_on(request: &Request, output: &Value) -> Result<()> {
     bail!("the agent did not take it");
 }
 
+/// The settings of a tool that its description leaves out, one on each line.
+fn others(input: &Value, shown: &[&str]) -> String {
+    let fields = input.as_object().into_iter().flatten();
+    let set = fields.filter(|(name, value)| {
+        !shown.contains(&name.as_str()) && !value.is_null() && **value != Value::Bool(false)
+    });
+    set.map(|(name, value)| format!("\n{name}: {value}")).collect()
+}
+
 /// What a tool would do, in words and in full.
 pub fn describe(request: &Request) -> (String, String) {
     let input = &request.tool_input;
@@ -601,14 +610,23 @@ pub fn describe(request: &Request) -> (String, String) {
     let marked = |sign: &str, text: &str| text.lines().map(|l| format!("{sign} {l}\n")).collect::<String>();
     let (title, body) = match request.tool_name.as_str() {
         "Bash" | "PowerShell" if input["command"].is_string() => {
-            ("Wants to run a command".into(), field("command").to_string())
+            let outside = "dangerouslyDisableSandbox";
+            let free = !matches!(input[outside], Value::Null | Value::Bool(false));
+            let title =
+                if free { "Wants to run a command outside the sandbox" } else { "Wants to run a command" };
+            // The dialog shows the description apart.
+            let rest = others(input, &["command", "description", outside]);
+            let gap = if rest.is_empty() { "" } else { "\n" };
+            (title.into(), field("command").to_string() + gap + &rest)
         }
         "Write" if input["content"].is_string() => {
-            (format!("Wants to write {}", field("file_path")), marked("+", field("content")))
+            let rest = others(input, &["file_path", "content"]);
+            (format!("Wants to write {}", field("file_path")), marked("+", field("content")) + &rest)
         }
         "Edit" if input["new_string"].is_string() => {
             let every = if input["replace_all"] == true { "\nEverywhere in the file.\n" } else { "" };
-            let change = marked("-", field("old_string")) + &marked("+", field("new_string")) + every;
+            let rest = others(input, &["file_path", "old_string", "new_string", "replace_all"]);
+            let change = marked("-", field("old_string")) + &marked("+", field("new_string")) + every + &rest;
             (format!("Wants to edit {}", field("file_path")), change)
         }
         tool => (format!("Wants to use {tool}"), serde_json::to_string_pretty(input).unwrap_or_default()),

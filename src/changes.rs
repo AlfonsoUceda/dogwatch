@@ -6,6 +6,7 @@ use crate::transcript;
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -145,7 +146,7 @@ pub fn is_own_worktree(dir: &Path) -> bool {
 
 /// The entries that git ignores in a worktree, except for the ones that are the same in the main
 /// checkout, where Claude Code can have copied them from. Ends folders with a slash.
-pub fn ignored(worktree: &Path) -> Result<Vec<String>> {
+pub fn ignored(worktree: &Path) -> Result<Vec<PathBuf>> {
     let args = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"];
     let out = git(worktree, &args)?;
     // A bare repository has no files to compare with.
@@ -158,7 +159,33 @@ pub fn ignored(worktree: &Path) -> Result<Vec<String>> {
     let paths = listed.iter().filter(|path| !inside(path));
     let paths = paths.filter(|path| !can_be_made_again(path));
     let own = paths.filter(|path| !is_copy(&worktree.join(path), main.map(|m| m.join(path)).as_deref()));
-    Ok(own.map(|path| transcript::clean(&path.to_string_lossy())).collect())
+    Ok(own.cloned().collect())
+}
+
+/// Whether Claude Code made worktrees in the repository of a folder.
+pub fn has_worktrees(dir: &Path) -> bool {
+    let project = checkout(dir).ok().and_then(|c| Some(c.repository.parent()?.join(".claude/worktrees")));
+    project.and_then(|made| fs::read_dir(made).ok()).is_some_and(|mut entries| entries.next().is_some())
+}
+
+/// Changes when something is written to these files, or to what is in these folders. Goes by size
+/// and time, because there can be gigabytes.
+pub fn fingerprint(folder: &Path, paths: &[PathBuf]) -> u64 {
+    fn add(path: &Path, hasher: &mut DefaultHasher) {
+        path.hash(hasher);
+        let Ok(meta) = fs::symlink_metadata(path) else { return };
+        if !meta.is_dir() {
+            (meta.len(), meta.modified().ok()).hash(hasher);
+            return;
+        }
+        let mut entries: Vec<PathBuf> =
+            fs::read_dir(path).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        entries.sort();
+        entries.iter().for_each(|entry| add(entry, hasher));
+    }
+    let mut hasher = DefaultHasher::new();
+    paths.iter().for_each(|path| add(&folder.join(path), &mut hasher));
+    hasher.finish()
 }
 
 /// Whether a path is what tools leave behind and make again: packages, builds, caches and logs.
@@ -354,15 +381,17 @@ fn diff(top: &Path, from: &str) -> Result<(String, bool)> {
     Ok((String::from_utf8_lossy(&out).into_owned(), cut))
 }
 
-/// The files with uncommitted work, from `git status --porcelain -z`.
-pub fn uncommitted(status: &[u8]) -> Vec<String> {
-    let mut entries = status.split(|b| *b == 0).filter(|e| e.len() > 3);
+/// The files with uncommitted work and their two letters, from `git status --porcelain -z`.
+pub fn uncommitted(status: &[u8]) -> Vec<(&[u8], PathBuf)> {
+    let mut entries = status.split(|b| *b == 0);
     let mut files = Vec::new();
     while let Some(entry) = entries.next() {
-        if entry[..2].iter().any(|b| b"RC".contains(b)) {
+        let Some((state, path)) = entry.split_at_checked(3) else { continue };
+        if state.iter().any(|b| b"RC".contains(b)) {
+            // Followed by the path it had before, which can be shorter than any entry.
             entries.next();
         }
-        files.push(transcript::clean(&String::from_utf8_lossy(&entry[3..])));
+        files.push((&state[..2], bytes_to_path(path)));
     }
     files
 }
@@ -371,13 +400,7 @@ pub fn uncommitted(status: &[u8]) -> Vec<String> {
 fn parse_status(out: &[u8], no_commits: bool) -> (usize, Vec<PathBuf>) {
     let mut count = 0;
     let mut new = Vec::new();
-    let mut entries = out.split(|b| *b == 0).filter(|e| e.len() > 3);
-    while let Some(entry) = entries.next() {
-        let (state, path) = (&entry[..2], bytes_to_path(&entry[3..]));
-        if state.contains(&b'R') || state.contains(&b'C') {
-            // Followed by the path it had before.
-            entries.next();
-        }
+    for (state, path) in uncommitted(out) {
         // Worktrees of other agents, in a repository that does not ignore them.
         if state == b"??" && path.starts_with(".claude/worktrees") {
             continue;
