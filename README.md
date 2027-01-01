@@ -316,6 +316,9 @@ least once within those 30 days. The archive cannot bring back what was deleted 
 turned it on. It leaves out the separate transcripts of subagents, so their tokens can go
 missing from the usage of old sessions.
 
+The history screen (`h`) shows below the list whether the archive is on, how many sessions it
+holds, their size and their folder.
+
 ## Usage
 
 Press `u` to see which sessions used the most tokens. `tab` switches to projects, `enter` on a

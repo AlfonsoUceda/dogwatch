@@ -1,6 +1,7 @@
 //! What the screen shows and how keys change it. Nothing here touches the terminal.
 
 use crate::agents::{self, Agent, Phase};
+use crate::archive;
 use crate::ask::{self, Answer, Step};
 use crate::changes::{Changes, Target};
 use crate::index::{Index, Message, PREVIEW_LIMIT, Session};
@@ -285,6 +286,8 @@ pub struct App {
     pub indexing: bool,
     pub items: Vec<Item>,
     pub past: usize,
+    /// The state of the archive, once it has been looked at.
+    pub archive: Option<archive::Summary>,
     pub selected: usize,
     /// Whether the agents have been listed, or failed to be.
     pub listed: bool,
@@ -382,6 +385,7 @@ impl App {
             indexing: true,
             items: Vec::new(),
             past: 0,
+            archive: None,
             selected: 0,
             listed: false,
             by_project,

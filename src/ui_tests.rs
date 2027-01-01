@@ -3,6 +3,7 @@
 use super::*;
 use crate::agents::Agent;
 use crate::app::Action;
+use crate::archive::Summary;
 use crate::changes::{Changes, DiffLine, FileChange, Kind};
 use crate::index::Index;
 use chrono::{DateTime, Duration, Local, TimeZone};
@@ -1052,6 +1053,35 @@ fn says_when_a_session_is_only_in_the_archive() {
     fs::remove_file(s._dir.path().join("projects/p/refund.jsonl")).unwrap();
     s.app.reload().unwrap();
     assert!(s.text().contains("from your archive"));
+}
+
+#[test]
+fn history_shows_the_state_of_the_archive() {
+    let mut s = Screen::new(100, 24, true, true);
+    let root = "/home/me/.local/share/dogwatch/archive/-home-me--claude-projects";
+    s.app.archive = Some(Summary { on: true, sessions: 244, bytes: 218_900_000, root: Some(root.into()) });
+    assert!(!s.text().contains("archive on"), "only the history has it");
+    s.press(KeyCode::Char('h'));
+    let text = s.text();
+    let left: Vec<String> = text.lines().map(|l| l.chars().take(40).collect::<String>()).collect();
+    let at = left.iter().position(|l| l.contains("archive on · 244 sessions · 218.9 MB")).expect(&text);
+    let path: String = left[at + 1..22].iter().map(|l| l.trim()).collect();
+    assert_eq!(path, root.replacen("/home/me", "~", 1), "{text}");
+
+    // A search covers it, and a small window keeps its rows for the list.
+    s.press(KeyCode::Char('/'));
+    assert!(!s.text().contains("archive on"));
+    s.press(KeyCode::Esc);
+    s.terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
+    let text = s.text();
+    assert!(text.contains("archive on") && !text.contains("~/.local"), "{text}");
+    s.terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+    assert!(!s.text().contains("archive on"));
+
+    s.terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    s.app.archive = Some(Summary { on: false, sessions: 0, bytes: 0, root: None });
+    let text = s.text();
+    assert!(text.contains("archive off") && !text.contains("0 sessions"), "{text}");
 }
 
 #[test]
