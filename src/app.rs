@@ -188,7 +188,6 @@ pub struct App {
     pub history: bool,
     /// Whether the left pane lists the pinned messages. It can be above the history.
     pub pinned: bool,
-    stub: Option<i64>,
     /// The past session continued last. Once it runs, it is found among the agents.
     opened: Option<String>,
     /// What was selected on each screen that the current one covers.
@@ -257,7 +256,6 @@ impl App {
             by_project,
             history: false,
             pinned: false,
-            stub: None,
             opened: None,
             covered: Vec::new(),
             search: None,
@@ -465,14 +463,6 @@ impl App {
             self.reload_at(before)?;
         }
         Ok(())
-    }
-
-    pub fn chosen_message(&self) -> Option<&Message> {
-        self.preview.messages.iter().find(|m| Some(m.id) == self.stub)
-    }
-    pub fn choose_message(&mut self, id: i64) -> Result<bool> {
-        self.stub = Some(id);
-        Ok(true)
     }
 
     fn toggle_pinned(&mut self) -> Result<()> {
