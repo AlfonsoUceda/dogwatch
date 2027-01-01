@@ -23,8 +23,8 @@ past session, searchable across all your projects.
 - **Ask your history.** "How did I fix that login bug?" gets an answer, with the sessions it
   comes from.
 
-dogwatch is an early version. So far its agent commands have only been tested with a
-stand-in for Claude Code, so please
+dogwatch is an early version. So far it has been tested with the real Claude Code on Linux, with
+a stand-in for the model, so please
 [open an issue](https://github.com/AlfonsoUceda/dogwatch/issues) if something is off.
 
 ## Install
@@ -398,7 +398,7 @@ script, everything stays. `dogwatch archive` prints the folder, where you can de
 | `src/skills.rs` | Asks Claude Code which skills an agent can start with |
 | `src/usage.rs`, `src/usage_ui.rs` | Add up and draw the usage screen |
 | `src/app.rs` | What the screen shows and what each key does |
-| `src/ui.rs`, `src/ui_changes.rs`, `src/ui_help.rs`, `src/ui_projects.rs`, `src/ui_skills.rs`, `src/theme.rs` | Draw it |
+| `src/ui.rs`, `src/ui_changes.rs`, `src/ui_focus.rs`, `src/ui_help.rs`, `src/ui_projects.rs`, `src/ui_skills.rs`, `src/theme.rs` | Draw it |
 | `src/tui.rs` | Event loop, and background refresh every two seconds, or less often while nobody uses it |
 | `src/notify.rs` | Notices when an agent needs you or ends, and picks how to alert you |
 | `src/markdown.rs` | Draws Claude's Markdown, and keeps track of the text it came from |
