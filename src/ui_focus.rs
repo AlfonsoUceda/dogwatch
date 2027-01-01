@@ -15,7 +15,7 @@ const FADED: u32 = 40;
 pub fn on_right(app: &App) -> bool {
     match app.dialog {
         Dialog::None => app.reading || app.asking,
-        Dialog::Stop { .. } => app.reading,
+        Dialog::Stop { .. } | Dialog::ConfirmMove { .. } => app.reading,
         _ => true,
     }
 }
