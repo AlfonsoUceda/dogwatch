@@ -325,6 +325,8 @@ pub struct App {
     pub past: usize,
     /// The state of the archive, once it has been looked at.
     pub archive: Option<archive::Summary>,
+    /// Whether `dogwatch answers on` would let you answer more agents.
+    offers_answers: bool,
     pub selected: usize,
     /// Whether the agents have been listed, or failed to be.
     pub listed: bool,
@@ -447,6 +449,7 @@ impl App {
             items: Vec::new(),
             past: 0,
             archive: None,
+            offers_answers: false,
             selected: 0,
             listed: false,
             by_project,
@@ -1934,6 +1937,15 @@ impl App {
                 self.say(e.to_string());
             }
         }
+    }
+
+    pub fn offers_answers(&self) -> bool {
+        self.offers_answers
+    }
+
+    pub fn set_offers_answers(&mut self, offers: bool) {
+        self.preview_version += u64::from(self.offers_answers != offers);
+        self.offers_answers = offers;
     }
 
     /// How many texts you typed are kept only until dogwatch quits.

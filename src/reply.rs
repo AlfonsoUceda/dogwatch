@@ -1,8 +1,8 @@
 //! Answers an agent without opening it, in the two ways that Claude Code documents.
 //!
 //! Permission prompts and questions with choices are answered by a `PermissionRequest` hook,
-//! which dogwatch gives to the agents it starts. Claude Code runs it next to its own prompt,
-//! and the first answer counts. The hook leaves the request in a file, holds a lock on it
+//! which dogwatch gives to the agents it starts, and with `everywhere.rs` to all others too.
+//! Claude Code runs it next to its own prompt, and the first answer counts. The hook leaves the request in a file, holds a lock on it
 //! while it waits, and passes on the answer that appears beside it.
 //!
 //! Any other question ended the agent's turn, so the answer is its next prompt: the agent
@@ -13,6 +13,7 @@ use crate::agents::{self, Agent, Phase};
 use crate::app::edit;
 use crate::archive::{create_private, create_private_dir};
 use crate::index::{Message, Session};
+use crate::transcript::Call;
 use anyhow::{Context, Result, bail};
 use ratatui::crossterm::event::KeyCode;
 use serde::Deserialize;
@@ -36,6 +37,11 @@ pub struct Request {
     pub tool_name: String,
     #[serde(default)]
     pub tool_input: Value,
+    /// The conversation that it is from, and the subagent in it, if it is from one.
+    #[serde(default)]
+    transcript_path: PathBuf,
+    #[serde(default)]
+    agent_id: Option<String>,
     #[serde(skip)]
     file: PathBuf,
     #[serde(skip, default = "SystemTime::now")]
@@ -46,16 +52,27 @@ fn folder() -> Option<PathBuf> {
     Some(crate::index::default_folder()?.join("requests"))
 }
 
+/// The hook as Claude Code starts it. When two settings have the same one, it runs once.
+pub fn handler() -> Option<Value> {
+    let program = agents::program()?;
+    Some(json!({"type": "command", "command": program, "args": ["hook", folder()?], "timeout": PATIENCE}))
+}
+
+/// Whether the session that started the hook shows its prompts to somebody. `claude -p`, and programs
+/// that use Claude Code, would wait for the hook and not go on.
+pub fn is_watched(entrypoint: Option<&str>) -> bool {
+    entrypoint == Some("cli")
+}
+
 /// Settings for a new agent that make it send its requests here.
 pub fn settings() -> Option<String> {
-    let program = agents::program()?;
-    let hook =
-        json!({"type": "command", "command": program, "args": ["hook", folder()?], "timeout": PATIENCE});
+    let hook = handler()?;
     Some(json!({"hooks": {"PermissionRequest": [{"hooks": [hook]}]}}).to_string())
 }
 
 /// The hook: waits for an answer to the request in `input`, and writes it to `out`.
-/// Stops when `wanted` says that nobody waits for it any more, or its file is removed.
+/// Stops when `wanted` says that nobody waits for it any more, its file is removed, or the
+/// transcript has a result. Claude Code does not tell it that you answered in its own prompt.
 pub fn hook(
     folder: &Path,
     mut input: impl Read,
@@ -65,10 +82,15 @@ pub fn hook(
     let mut text = String::new();
     input.read_to_string(&mut text)?;
     let request: Request = serde_json::from_str(&text)?;
+    // Claude Code shows the prompt of a subagent only after its hooks, so waiting here would hide it.
+    if request.agent_id.is_some() {
+        return Ok(());
+    }
     // A plan needs reading in full, which is what opening the agent is for.
     if request.tool_name == "ExitPlanMode" {
         return Ok(());
     }
+    let mut call = Call::new(request.transcript_path, request.tool_name, request.tool_input);
     create_private_dir(folder)?;
     let file = folder.join(format!("{}.json", std::process::id()));
     let new = file.with_extension("new");
@@ -79,7 +101,7 @@ pub fn hook(
     let _ = fs::remove_file(answer_to(&file));
     fs::rename(&new, &file)?;
 
-    while wanted() && file.exists() {
+    while wanted() && file.exists() && !call.is_over() {
         if let Ok(answer) = fs::read(answer_to(&file)) {
             out.write_all(&answer)?;
             out.flush()?;
@@ -180,7 +202,7 @@ pub struct Reply {
     pub waits: Option<&'static str>,
     /// Whether it answers what the agent asked.
     asked: bool,
-    /// The agent, or `None` for a past session.
+    /// The agent, or `None` for a past session and for an agent in another terminal.
     id: Option<String>,
     session: String,
     /// The end of the conversation, which shows above the request.
@@ -242,10 +264,9 @@ enum To {
 
 /// Whether `Reply::new` can answer this agent.
 pub fn can_answer(agent: &Agent) -> bool {
-    agent.id.is_some()
-        && agent.session_id.is_some()
+    agent.session_id.is_some()
         && agent.phase() == Phase::NeedsInput
-        && (agent.request.is_some() || !is_prompt(agent))
+        && (agent.request.is_some() || agent.id.is_some() && !is_prompt(agent))
 }
 
 /// Whether Claude Code shows a prompt that a new message would not answer.
@@ -265,13 +286,15 @@ pub fn can_write(agent: &Agent) -> bool {
 
 impl Reply {
     pub fn new(name: &str, agent: &Agent, mut earlier: Vec<Message>) -> Result<Reply> {
-        let Some(id) = &agent.id else {
-            bail!("It is open in another terminal. Answer it there.");
-        };
+        let asked = agent.phase() == Phase::NeedsInput;
+        // The hook takes an answer there too. A message would need a way to attach to it.
+        if agent.id.is_none() && !can_answer(agent) {
+            let what = if asked { "Answer" } else { "Write to" };
+            bail!("It is open in another terminal. {what} it there.");
+        }
         let Some(session) = &agent.session_id else {
             bail!("It has no conversation to continue.");
         };
-        let asked = agent.phase() == Phase::NeedsInput;
         if asked && !can_answer(agent) {
             bail!("Only Claude Code can show what it asks. Press c to open it.");
         }
@@ -301,7 +324,7 @@ impl Reply {
             waited: false,
             waits: None,
             asked,
-            id: Some(id.clone()),
+            id: agent.id.clone(),
             session: session.clone(),
             earlier,
             top: None,
@@ -340,7 +363,8 @@ impl Reply {
 
     /// Whether it continues a session that is no agent.
     pub fn is_past(&self) -> bool {
-        self.id.is_none()
+        // An agent in another terminal has no id either, but asks for something.
+        self.id.is_none() && !self.asked
     }
 
     /// Whether what you type is a message of its own, and not an answer.

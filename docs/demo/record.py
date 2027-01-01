@@ -288,6 +288,10 @@ stop) exec python3 "{root}/stop.py" "$2" ;;
 esac
 ''')
         claude.chmod(0o755)
+        # As after `dogwatch answers on`, which dogwatch would offer otherwise.
+        hook = {"type": "command", "command": "dogwatch", "args": ["hook", "/made-up/dogwatch/requests"]}
+        (self.home / ".claude" / "settings.json").write_text(
+            json.dumps({"hooks": {"PermissionRequest": [{"hooks": [hook]}]}}))
         # An agent that was stopped has no process, which dogwatch waits for.
         (root / "stop.py").write_text(f'''import json, os, sys
 agents = json.load(open("{root}/agents.json"))
@@ -405,7 +409,8 @@ done
         """Runs dogwatch's hook the way Claude Code does when an agent needs an answer."""
         request = {"session_id": self.agents[name]["sessionId"], "tool_name": tool, "tool_input": tool_input}
         hook = subprocess.Popen([binary, "hook", self.root / "cache" / "dogwatch" / "requests"],
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.env)
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                env=self.env | {"CLAUDE_CODE_ENTRYPOINT": "cli"})
         hook.stdin.write(json.dumps(request).encode())
         hook.stdin.close()
         waiting = "input needed" if tool == "AskUserQuestion" else "permission prompt"

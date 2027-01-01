@@ -185,18 +185,66 @@ fn last_worktree(path: &Path) -> Option<Value> {
     sessions.last()
 }
 
-/// The pull request that Claude Code linked to a session last, looking only at what comes after
-/// `start`. Moves that to the end of the last complete line.
-pub fn last_pull_request(path: &Path, start: &mut u64) -> Option<String> {
+/// The complete lines after `start`, which moves along with them.
+fn lines_after<'a>(path: &Path, start: &'a mut u64) -> Option<impl Iterator<Item = Vec<u8>> + use<'a>> {
     let mut file = File::open(path).ok()?;
     file.seek(SeekFrom::Start(*start)).ok()?;
     let mut reader = BufReader::new(file);
-    let lines = std::iter::from_fn(|| {
+    Some(std::iter::from_fn(move || {
         let mut line = Vec::new();
         reader.read_until(b'\n', &mut line).ok()?;
         line.ends_with(b"\n").then(|| *start += line.len() as u64)?;
         Some(line)
-    });
+    }))
+}
+
+/// A tool that waits for a permission, followed in its transcript.
+pub struct Call {
+    path: PathBuf,
+    tool: String,
+    input: Value,
+    read: u64,
+    /// The calls of this tool with this input that have no result yet.
+    open: Vec<String>,
+}
+
+impl Call {
+    pub fn new(path: PathBuf, tool: String, input: Value) -> Call {
+        const TAIL: u64 = 1 << 20;
+        let read = path.metadata().map_or(0, |m| m.len().saturating_sub(TAIL));
+        let mut call = Call { path, tool, input, read, open: Vec::new() };
+        // The same call can have been made before, and have its result.
+        call.is_over();
+        call
+    }
+
+    /// Whether the call got its result since the last look: it ran, or was refused.
+    pub fn is_over(&mut self) -> bool {
+        if self.path.metadata().map_or(0, |m| m.len()) <= self.read {
+            return false;
+        }
+        let mut over = false;
+        for line in lines_after(&self.path, &mut self.read).into_iter().flatten() {
+            let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
+            for block in v["message"]["content"].as_array().into_iter().flatten() {
+                let id = |key: &str| block[key].as_str().unwrap_or_default();
+                if block["type"] == "tool_use" && block["name"] == *self.tool && block["input"] == self.input
+                {
+                    self.open.push(id("id").into());
+                } else if let Some(i) = self.open.iter().position(|open| open == id("tool_use_id")) {
+                    self.open.remove(i);
+                    over = true;
+                }
+            }
+        }
+        over && self.open.is_empty()
+    }
+}
+
+/// The pull request that Claude Code linked to a session last, looking only at what comes after
+/// `start`. Moves that to the end of the last complete line.
+pub fn last_pull_request(path: &Path, start: &mut u64) -> Option<String> {
+    let lines = lines_after(path, start)?;
     // Reading every line as JSON would be slow in a long session.
     let links = lines.filter(|line| line.windows(9).take(200).any(|w| w == b"\"pr-link\""));
     let urls = links.filter_map(|line| {

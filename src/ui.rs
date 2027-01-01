@@ -1177,17 +1177,23 @@ fn end(app: &App, item: &Item, width: usize, previous: Option<Role>) -> Vec<Line
     // An answer that is on its way needs nothing more from you.
     if progress.is_none() && item.group == Group::NeedsYou {
         let away = item.agent.as_ref().is_some_and(|a| a.id.is_none());
-        let what = if away {
-            ["It is open in another terminal.", "Go there to answer."]
-        } else if item.agent.as_ref().is_some_and(crate::reply::can_answer) {
-            ["Press r to answer it here.", ""]
-        } else {
-            ["Only Claude Code can show what it asks.", "Press c to open it, and ctrl+z to return."]
+        let here = item.agent.as_ref().is_some_and(crate::reply::can_answer);
+        let what = match (here, away) {
+            (true, _) => ["Press r to answer it here.", ""],
+            (_, true) => ["It is open in another terminal.", "Go there to answer."],
+            _ => ["Only Claude Code can show what it asks.", "Press c to open it, and ctrl+z to return."],
         };
+        // The hook does not carry other prompts, such as network access from the sandbox.
+        let permission =
+            item.agent.as_ref().is_some_and(|a| a.waiting_for.as_deref() == Some("permission prompt"));
+        let offer = (!here && permission && app.offers_answers())
+            .then_some("To answer agents like this here from now on, run: dogwatch answers on");
         let boxed = Style::new().bg(t.waiting).fg(t.waiting_text);
         lines.push(Line::default());
         lines.push(filled(&format!("! {}", waiting(item).1), width, bold(boxed.fg(t.attention))));
         lines.extend(what.iter().filter(|w| !w.is_empty()).map(|w| filled(w, width, boxed)));
+        let offer = offer.map(|o| textwrap::wrap(o, width.saturating_sub(2).max(10))).unwrap_or_default();
+        lines.extend(offer.iter().map(|o| filled(o, width, boxed)));
     }
     let failed = item.agent.as_ref().filter(|a| a.phase() == Phase::Failed);
     if let (None, Some(agent)) = (progress, failed) {

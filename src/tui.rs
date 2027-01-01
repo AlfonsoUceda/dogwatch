@@ -7,6 +7,7 @@ use crate::archive;
 use crate::ask::{self, Running, Step};
 use crate::changes::{self, Changes, Target};
 use crate::clipboard;
+use crate::everywhere;
 use crate::index::{self, Index, Session};
 use crate::modes::{self, Mode, Switched};
 use crate::notify::{self, Channel, Route, Watch};
@@ -59,6 +60,8 @@ enum Update {
     /// A pass over the transcripts ended; says whether it changed anything.
     Indexed(Result<bool>),
     Archive(Option<archive::Summary>),
+    /// Whether `dogwatch answers on` would let you answer more agents.
+    Answers(bool),
     ArchiveFailed(anyhow::Error),
     /// The agent with this key was stopped, or not.
     Stopped(String, Result<()>),
@@ -239,6 +242,7 @@ fn watch_history(mut index: Index, send: Sender<Update>, paused: Arc<AtomicBool>
         loop {
             if !paused.load(Ordering::Relaxed) {
                 let _ = send.send(Update::Archive(index.archive_summary()));
+                let _ = send.send(Update::Answers(everywhere::is_offered()));
                 if send.send(Update::Indexed(index.refresh())).is_err() {
                     return;
                 }
@@ -333,6 +337,7 @@ impl Loop {
                         }
                     }
                     Update::Archive(summary) => self.app.archive = summary,
+                    Update::Answers(offered) => self.app.set_offers_answers(offered),
                     Update::ArchiveFailed(e) => {
                         self.app.notice = Some(Notice::error(format!("Can't save to the archive: {e:#}")));
                     }

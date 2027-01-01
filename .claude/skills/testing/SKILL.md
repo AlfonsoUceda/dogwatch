@@ -35,7 +35,8 @@ Each command prints the whole screen. A word in capitals in the prompt picks wha
 `GIVEUP`. The top of `scripts/model.py` explains them. To test two versions at once, give each its own
 `SANDBOX` folder and `PORT`.
 
-- Permissions and choices can be answered with `r` only for agents started with `n` in dogwatch.
+- Permissions and choices can be answered with `r` only for agents started with `n` in dogwatch, or after
+  `$s run dogwatch answers on`.
 - An agent gets its final name, "label ...", some seconds after it starts. Wait before you look for it.
 - `claude stop` returns before the process has ended.
 - Letters after a refused `r` or `n` act as commands. Look at the screen before you type.
