@@ -83,8 +83,8 @@ pub fn start(
     question: &str,
     earlier: &[(String, String)],
 ) -> Result<(Running, Output)> {
-    let tools = std::env::current_exe().context("could not find the dogwatch program")?;
-    let mut child = command(claude, folder, &tools)
+    let tools = crate::agents::program().context("could not find the dogwatch program")?;
+    let mut child = command(claude, folder, tools)
         .spawn()
         .with_context(|| format!("could not run {}", claude.display()))?;
     let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());

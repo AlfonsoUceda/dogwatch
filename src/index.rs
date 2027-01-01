@@ -72,7 +72,7 @@ pub fn default_path(projects: &Path) -> Result<PathBuf> {
 impl Index {
     pub fn open(path: &Path, projects: &Path) -> Result<Index> {
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
+            fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
         }
         archive::create_private(path).with_context(|| format!("could not create {}", path.display()))?;
         let mut db = Connection::open(path)
@@ -133,15 +133,14 @@ impl Index {
         let mut present: HashSet<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         let mut changed = false;
         for path in &files {
-            // One unreadable transcript should not hide all the others.
-            changed |= self.update(path).unwrap_or(false);
+            changed |= readable(self.update(path))?;
             for agent in subagents(path) {
-                changed |= self.update_subagent(path, &agent).unwrap_or(false);
+                changed |= readable(self.update_subagent(path, &agent))?;
             }
         }
         for path in &archived {
             if present.insert(path.to_string_lossy().into_owned()) {
-                changed |= self.update_archived(path).unwrap_or(false);
+                changed |= readable(self.update_archived(path))?;
             }
         }
         let known: Vec<(i64, String)> = {
@@ -586,6 +585,42 @@ impl Index {
 }
 
 /// The row of a transcript, and how much of it was read.
+/// Leaves out a transcript that cannot be read, which should not hide all the others.
+/// When the index itself cannot be written, that goes for every transcript.
+fn readable(update: Result<bool>) -> Result<bool> {
+    use rusqlite::ErrorCode::{CannotOpen, DiskFull, ReadOnly, SystemIoFailure};
+    match update {
+        Err(e) if is_damaged(&e) => Err(e),
+        Err(e) if matches!(code(&e), Some(CannotOpen | DiskFull | ReadOnly | SystemIoFailure)) => Err(e),
+        other => Ok(other.unwrap_or(false)),
+    }
+}
+
+/// Whether something failed because the file of the index is damaged.
+pub fn is_damaged(e: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    matches!(code(e), Some(DatabaseCorrupt | NotADatabase))
+}
+
+fn code(e: &anyhow::Error) -> Option<rusqlite::ErrorCode> {
+    e.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code)
+}
+
+/// Deletes the file of an index, which the next one that opens it makes again.
+pub fn delete(path: &Path) -> Result<()> {
+    for end in ["-wal", "-shm", ""] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(end);
+        match fs::remove_file(&file) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("could not delete {}", path.display()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn stored(db: &Connection, path: &Path) -> rusqlite::Result<Option<(i64, i64)>> {
     db.query_row("SELECT row, offset FROM sessions WHERE path = ?", [path.to_string_lossy()], |r| {
         Ok((r.get(0)?, r.get(1)?))
@@ -745,6 +780,21 @@ mod tests {
         let s = index.by_id("s1").unwrap().unwrap();
         assert_eq!((s.title.as_str(), s.cwd.as_str()), ("Fix the checkout", "/work/shop"));
         assert_eq!(index.messages(s.row, None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_full_disk_is_reported_and_leaves_what_was_indexed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("projects/p");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("s1.jsonl"), line("user", "first", 1)).unwrap();
+        let mut index = Index::open(&tmp.path().join("i.db"), &tmp.path().join("projects")).unwrap();
+        index.refresh().unwrap();
+        index.db.pragma_update(None, "max_page_count", 1).unwrap();
+        let long: String = (0..20_000).map(|i| format!("word{i} ")).collect();
+        fs::write(folder.join("s2.jsonl"), line("user", &long, 2)).unwrap();
+        assert!(index.refresh().unwrap_err().to_string().contains("full"));
+        assert_eq!(index.search("first").unwrap().len(), 1);
     }
 
     #[test]

@@ -88,7 +88,18 @@ enum Switch {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    // So that new agents find it also after an update.
+    let _ = agents::program();
+    let result = run(Cli::parse()).or_else(|e| {
+        if !index::is_damaged(&e) {
+            return Err(e);
+        }
+        // Everything in the index comes from the transcripts.
+        eprintln!("dogwatch: the search index was damaged, so it is made again");
+        index::delete(&index::default_path(&projects()?)?)?;
+        run(Cli::parse())
+    });
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         // The reader went away, as in `dogwatch history | head`.
         Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) => {
@@ -220,8 +231,12 @@ fn run(cli: Cli) -> Result<()> {
 
 fn history() -> Result<Index> {
     let mut index = open_index()?;
-    index.refresh()?;
     // A full disk should not get in the way of reading the history.
+    match index.refresh() {
+        Err(e) if index::is_damaged(&e) => return Err(e),
+        Err(e) => eprintln!("dogwatch: could not bring the history up to date: {e:#}"),
+        Ok(_) => {}
+    }
     if let Err(e) = index.save_transcripts() {
         eprintln!("dogwatch: could not save to the archive: {e:#}");
     }

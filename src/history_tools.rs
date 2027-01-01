@@ -1,7 +1,7 @@
 //! The two read-only tools that the answering agent gets, served over MCP on standard
 //! input and output. `ask.rs` has Claude Code start this as `dogwatch history-tools`.
 
-use crate::index::Index;
+use crate::index::{Index, is_damaged};
 use crate::transcript::Role;
 use anyhow::{Context, Result, bail};
 use chrono::{Days, Local, NaiveDate, TimeZone};
@@ -88,7 +88,12 @@ fn call(index: &mut Option<Index>, open: &impl Fn() -> Result<Index>, params: &V
         Some(index) => index,
         None => {
             let mut opened = open()?;
-            opened.refresh()?;
+            // What is in the index can still be searched when a full disk stops it from growing.
+            if let Err(e) = opened.refresh()
+                && is_damaged(&e)
+            {
+                return Err(e);
+            }
             index.insert(opened)
         }
     };

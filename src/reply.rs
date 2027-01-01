@@ -48,7 +48,7 @@ fn folder() -> Option<PathBuf> {
 
 /// Settings for a new agent that make it send its requests here.
 pub fn settings() -> Option<String> {
-    let program = std::env::current_exe().ok()?;
+    let program = agents::program()?;
     let hook =
         json!({"type": "command", "command": program, "args": ["hook", folder()?], "timeout": PATIENCE});
     Some(json!({"hooks": {"PermissionRequest": [{"hooks": [hook]}]}}).to_string())
