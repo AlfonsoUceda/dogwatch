@@ -46,6 +46,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `enter` | Read the conversation in the right pane; `esc` goes back |
 | `r` | Answer an agent that needs you, or write to one that is done or to a past session |
 | `c` | Open the conversation in Claude Code; `ctrl+z` comes back |
+| `←` `→`, `v`, `y` | In a conversation: choose a message, choose lines in it, copy |
 | `/` | Search every conversation; `ctrl+n` and `ctrl+p` step through matches |
 | `h` | Show your past sessions by day; `←` and `→` go from one day to the next |
 | `a` | Ask a question about your past sessions |
@@ -69,6 +70,22 @@ Claude Code has no way to attach to it.
 `r` on an agent that is done, or on a past session, sends your next message. dogwatch continues
 the conversation as a background agent, which joins the list. While an agent is working, wait
 for it or stop it with `x` first.
+
+## Copy from a conversation
+
+Drag the mouse over any piece of a conversation to copy it. The list beside it stays out of it,
+and a sentence that takes several rows comes out as one line. Hold the mouse below or above the
+conversation to keep going.
+
+With the keyboard, press `enter` to go to the conversation and then `←` to choose a message. `y`
+copies it. For a part of it, press `v`, go to the first line, press `v` again, go to the last one
+and press `y`.
+
+![Dragging over a sentence to copy it, then copying a whole message and two lines of a command with the keys](docs/copy.gif)
+
+While a conversation is on screen, dogwatch gets the mouse instead of your terminal. To select
+the way your terminal does, hold `shift`, or `option` in iTerm2 and `fn` in the Terminal app of
+macOS. Over SSH, dogwatch asks your terminal to copy, which some terminals don't allow.
 
 ## Open Claude Code
 
@@ -282,6 +299,7 @@ Unlike the index, the archive can be the only copy of an old session.
 | `src/ui.rs`, `src/ui_changes.rs`, `src/ui_skills.rs`, `src/theme.rs` | Draw it |
 | `src/tui.rs` | Event loop, and background refresh every two seconds |
 | `src/notify.rs` | Notices when an agent needs you or ends, and picks how to alert you |
+| `src/select.rs`, `src/ui_select.rs`, `src/clipboard.rs` | Choose text in a conversation, with the keys or the mouse, and copy it |
 | `src/reply.rs`, `src/ui_reply.rs` | Answer an agent: the hook, the dialog and the delivery |
 | `src/open.rs` | Opens Claude Code, attaching or resuming, so a conversation is never opened twice |
 

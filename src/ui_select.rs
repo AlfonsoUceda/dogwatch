@@ -28,7 +28,13 @@ pub fn draw(frame: &mut Frame, app: &App) {
         let Some(row) = row else { continue };
         let line = Rect { y: area.y + (i - app.shown.top) as u16, height: 1, ..area };
         if chosen.contains(&i) {
-            frame.buffer_mut().set_style(line, Style::new().bg(t.selected));
+            for at in line.positions() {
+                // Words that the search matched are dark on their own colour.
+                let cell = &mut frame.buffer_mut()[at];
+                if cell.bg != t.attention {
+                    cell.set_bg(t.selected);
+                }
+            }
             // There is always an empty column before the conversation.
             let bar = Rect { x: area.x - 1, width: 1, ..line };
             frame.render_widget(Span::styled("▌", Style::new().fg(t.working).bg(t.selected)), bar);

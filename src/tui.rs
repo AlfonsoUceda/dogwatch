@@ -246,15 +246,15 @@ impl Loop {
                     }
                     Update::BrowserFailed(e) => self.app.notice = Some(format!("{e:#}")),
                     Update::Copied(text, done) => {
-                        let lines = match text.lines().count() {
-                            1 => "1 line".into(),
-                            n => format!("{n} lines"),
+                        let much = match text.chars().count() {
+                            1 => "1 character".into(),
+                            n => format!("{n} characters"),
                         };
                         self.app.notice = Some(if done {
-                            format!("Copied {lines}.")
+                            format!("Copied {much}.")
                         } else {
                             clipboard::ask_terminal(&mut io::stdout(), &text)?;
-                            format!("Asked your terminal to copy {lines}. Some terminals don't allow it.")
+                            format!("Asked your terminal to copy {much}. Some terminals don't allow it.")
                         });
                     }
                     Update::Pulls(pulls) => self.app.pulls = pulls,

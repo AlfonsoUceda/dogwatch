@@ -31,7 +31,7 @@ COLS, ROWS = 80, 24
 MINUTE, HOUR, DAY = 60, 3600, 86400
 BACKGROUND, TEXT = "10161f", "d5dde8"
 BAR, KEY = "1a2434", "ffc45c"
-UP, DOWN, RIGHT, ESC, NEXT_MATCH, SAVE = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b", "\x0e", "\x13"
+UP, DOWN, RIGHT, LEFT, ESC, NEXT_MATCH, SAVE = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D", "\x1b", "\x0e", "\x13"
 
 # (name, project, started, fields of `claude agents --json`, conversation)
 AGENTS = [
@@ -276,10 +276,15 @@ esac
         gh.write_text(f'#!/bin/sh\ncat "{self.pulls}/${{3##*/}}" 2>/dev/null && exit\n'
                       'echo "no pull requests found" >&2\nexit 1\n')
         gh.chmod(0o755)
+        # And for the clipboard, to show what was copied.
+        self.clipboard = root / "clipboard"
+        xclip = tools / "xclip"
+        xclip.write_text(f'#!/bin/sh\ncat > "{self.clipboard}"\n')
+        xclip.chmod(0o755)
         self.env = {
             "PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(self.home), "XDG_CACHE_HOME": str(root / "cache"),
             "CLAUDE_CONFIG_DIR": str(self.home / ".claude"), "DOGWATCH_CLAUDE": str(claude),
-            "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8"}
+            "DISPLAY": ":0", "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8"}
 
     def add_session(self, session, project, branch, at, title, messages):
         cwd = self.home / "code" / project
@@ -402,7 +407,7 @@ class Painter:
         self.height = round(size * 1.32)
         self.pad = size
 
-    def paint(self, screen, key, note):
+    def paint(self, screen, key, note, mouse=None):
         """The screen, with a bar below it for the key just pressed and what is going on."""
         w, h, pad = self.width, self.height, self.pad
         bottom, bar = ROWS * h + 2 * pad, 2 * h
@@ -425,6 +430,11 @@ class Painter:
                 if bg != BACKGROUND:
                     draw.rectangle((left, top, left + w - 1, top + h - 1), fill=f"#{bg}")
                 self.glyph(draw, cell, left, top, f"#{fg}")
+        if mouse:
+            x, y = pad + (mouse[0] + 0.5) * w, pad + (mouse[1] + 0.5) * h
+            arrow = [(0, 0), (0, 17), (4, 13), (7, 20), (10, 19), (7, 12), (12, 12)]
+            points = [(x + dx * w / 10, y + dy * w / 10) for dx, dy in arrow]
+            draw.polygon(points, fill="#ffffff", outline="#000000")
         return image
 
     def glyph(self, draw, cell, left, top, color):
@@ -454,9 +464,10 @@ class Clip:
         self.world = world
         self.frames = []
         self.key = self.note = ""
+        self.mouse = None
 
     def hold(self, seconds):
-        image = self.painter.paint(self.terminal.screen, self.key, self.note)
+        image = self.painter.paint(self.terminal.screen, self.key, self.note, self.mouse)
         self.frames.append((image, int(seconds * 1000)))
 
     def press(self, keys, hold, note=None, settle=0.4):
@@ -470,6 +481,32 @@ class Clip:
         for letter in text:
             self.terminal.press(letter, 0.35)
             self.hold(0.12)
+
+    def drag(self, start, end, hold, note):
+        """Drags the mouse from the start of one text on screen to the end of another."""
+        find = lambda text: next((row.index(text), y) for y, row in enumerate(self.terminal.screen.display)
+                                 if text in row)
+        (x, y), (to_x, to_y) = find(start), find(end)
+        to_x += len(end) - 1
+        self.key, self.note, self.mouse = "", note, (x, y)
+        self.hold(0.8)
+        self.terminal.press(f"\x1b[<0;{x + 1};{y + 1}M", 0.1)
+        steps = 12
+        for step in range(1, steps + 1):
+            self.mouse = (round(x + (to_x - x) * step / steps), round(y + (to_y - y) * step / steps))
+            self.terminal.press(f"\x1b[<32;{self.mouse[0] + 1};{self.mouse[1] + 1}M", 0.1)
+            self.hold(0.09)
+        self.terminal.press(f"\x1b[<0;{to_x + 1};{to_y + 1}m")
+        self.hold(hold)
+        self.mouse = None
+
+    def pasted(self, hold):
+        """Shows what is on the clipboard now."""
+        self.key = "paste"
+        text = self.world.clipboard.read_text()
+        self.note = text if len(text) < 68 else text[:66] + "…"
+        self.note = self.note.replace("\n", " ↵ ")
+        self.hold(hold)
 
     def happen(self, hold, note, wait=2.6):
         """Films what dogwatch shows after something changed. Leaves out the wait for its refresh."""
@@ -565,6 +602,33 @@ def projects(clip):
     world.update_agent("flaky-login-test", state="blocked", status="waiting", waitingFor="permission prompt")
     clip.happen(2.5, "it needs you, so its project moves up")
     clip.press("p", 1.5, "back to grouping by state")
+
+
+def copy(clip):
+    clip.world.update_agent("fix-refund-rounding", state="working", status="busy", waitingFor=None)
+    clip.world.agent_says("fix-refund-rounding", ("assistant",
+        "You can check it yourself. This runs only the new test:\n\n"
+        "    export RUST_BACKTRACE=1\n    cargo test --test refund"))
+    clip.terminal.wait(2.6)
+    clip.note = "the conversation is next to the list"
+    clip.hold(1.2)
+    clip.drag("Found it.", "at the end", 1.5, "drag over any piece of it, which copies it")
+    clip.pasted(2.8)
+    clip.terminal.press(ESC)
+    clip.terminal.press(ESC)
+    clip.press("\r", 1, "or with the keys: enter goes to the conversation")
+    clip.press(LEFT, 1, "choose a message")
+    clip.press(LEFT, 1)
+    clip.press("y", 1.5, "copy all of it")
+    clip.pasted(2.2)
+    clip.press(RIGHT, 0.8, "go to the next one")
+    clip.press("v", 1.2, "choose lines in it")
+    for _ in range(3):
+        clip.press(DOWN, 0.4, "go to the first one")
+    clip.press("v", 0.8, "mark from here")
+    clip.press(DOWN, 1)
+    clip.press("y", 1.5, "copy them")
+    clip.pasted(3)
 
 
 def pulls(clip):
@@ -745,7 +809,7 @@ def usage(clip):
     clip.press(DOWN, 1.4)
 
 
-NAMES = {UP: "↑", DOWN: "↓", RIGHT: "→", ESC: "esc", NEXT_MATCH: "ctrl+n", "\t": "tab", "\r": "enter",
+NAMES = {UP: "↑", DOWN: "↓", RIGHT: "→", LEFT: "←", ESC: "esc", NEXT_MATCH: "ctrl+n", "\t": "tab", "\r": "enter",
          "\x15": "ctrl+u", SAVE: "ctrl+s"}
 
 
@@ -767,12 +831,13 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--fonts", type=Path, default=Path("/usr/share/fonts/truetype/jetbrains-mono"))
+    parser.add_argument("--only", help="record one of them")
     args = parser.parse_args()
-    scenes = {"demo": tour, "diff": diff, "history": history, "projects": projects, "prompts": prompts,
+    scenes = {"copy": copy, "demo": tour, "diff": diff, "history": history, "projects": projects, "prompts": prompts,
               "pulls": pulls, "replies": replies, "skills": skills, "search": search, "usage": usage}
     with ProcessPoolExecutor() as pool:
         films = [pool.submit(film, name, scene, args.binary.resolve(), Painter(args.fonts, 22), args.out)
-                 for name, scene in scenes.items()]
+                 for name, scene in scenes.items() if args.only in (None, name)]
         for done in films:
             done.result()
 

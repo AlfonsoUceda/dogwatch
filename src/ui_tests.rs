@@ -8,7 +8,7 @@ use crate::index::Index;
 use chrono::{DateTime, Duration, Local, TimeZone};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::fs;
 
 struct Screen {
@@ -1108,4 +1108,207 @@ fn writes_to_finished_agents_and_past_sessions() {
     s.app.set_agents(Ok(agents)).unwrap();
     assert!(!s.app.history);
     assert_eq!(s.app.current().unwrap().key, "webhook");
+}
+
+const LONG: &[Turn] = &[
+    ("user", "How do I run it?"),
+    (
+        "assistant",
+        "Two steps, and the second one takes a while the first time you run it:\n\n    cargo build\n    cargo run -- \"día 日本\" end",
+    ),
+    ("Bash", "cargo build --release --locked --target x86_64-unknown-linux-musl"),
+    ("assistant", "It runs."),
+];
+
+impl Screen {
+    /// Adds to the conversation of a session.
+    fn say(&mut self, session: &str, turns: &[Turn]) {
+        let path = self._dir.path().join(format!("projects/p/{session}.jsonl"));
+        let mut text = fs::read_to_string(&path).unwrap_or_default();
+        for (who, said) in turns {
+            let (kind, content) = match *who {
+                "user" | "assistant" => (*who, serde_json::json!(said)),
+                tool => (
+                    "assistant",
+                    serde_json::json!([{"type": "tool_use", "name": tool, "input": {"command": said}}]),
+                ),
+            };
+            let line = serde_json::json!({"type": kind, "cwd": "/x", "timestamp": now().to_rfc3339(),
+                "message": {"content": content}});
+            text += &format!("{line}\n");
+        }
+        fs::write(path, text).unwrap();
+        self.app.index.refresh().unwrap();
+        self.app.reload().unwrap();
+    }
+
+    fn mouse(&mut self, kind: MouseEventKind, (column, row): (u16, u16)) -> Action {
+        self.app.mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }).unwrap()
+    }
+
+    /// Drags from the start of one text on screen to the end of another.
+    fn drag(&mut self, from: &str, to: &str) -> Action {
+        let text = self.text();
+        let find = |wanted: &str| {
+            let (y, line) = text.lines().enumerate().find(|(_, l)| l.contains(wanted)).unwrap();
+            let x = line[..line.find(wanted).unwrap()].width();
+            (x as u16, y as u16)
+        };
+        let (start, (x, y)) = (find(from), find(to));
+        self.mouse(MouseEventKind::Down(MouseButton::Left), start);
+        let end = (x + to.width() as u16 - 1, y);
+        self.mouse(MouseEventKind::Drag(MouseButton::Left), end);
+        self.mouse(MouseEventKind::Up(MouseButton::Left), end)
+    }
+
+    fn marked(&self) -> String {
+        let buffer = self.terminal.backend().buffer();
+        buffer.content().iter().filter(|c| c.bg == theme().working).map(|c| c.symbol()).collect()
+    }
+}
+
+fn copied(action: Action) -> String {
+    let Action::Copy(text) = action else { panic!("nothing was copied") };
+    text
+}
+
+#[test]
+fn copies_what_the_mouse_was_dragged_over() {
+    let mut s = Screen::new(80, 24, true, true);
+    // Across two rows: no list, no speaker and no line break of the wrapping.
+    assert_eq!(copied(s.drag("cent off", "Find")), "cent off on split payments. Find");
+    s.text();
+    assert_eq!(s.marked(), "cent off on splitpayments. Find");
+    // Backwards, and over several messages.
+    assert_eq!(copied(s.drag("cargo test", "once, a")), "at the end.\n\nEdit  src/refund.rs\nBash  c");
+    assert!(s.text().contains("y copy again"));
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), "at the end.\n\nEdit  src/refund.rs\nBash  c");
+    s.press(KeyCode::Esc);
+    assert!(s.app.selection.is_none() && s.app.reading);
+
+    // The list is not part of it.
+    s.mouse(MouseEventKind::Down(MouseButton::Left), (5, 5));
+    assert!(s.app.pressed.is_none());
+    // Spaces at the start of a line, wide characters, and a row that was cut.
+    s.say("docs", LONG);
+    s.app.show("docs").unwrap();
+    assert_eq!(copied(s.drag("    cargo build", "日")), "    cargo build\n    cargo run -- \"día 日");
+    let Action::Copy(text) = s.drag("Bash  cargo", "…") else { panic!() };
+    assert_eq!(text, "Bash  cargo build --release --locked --target x86_64-unknown-linux-musl");
+    // A click chooses the message, and copies nothing.
+    let text = s.text();
+    let y = text.lines().position(|l| l.contains("It runs.")).unwrap() as u16;
+    s.mouse(MouseEventKind::Down(MouseButton::Left), (50, y));
+    assert!(matches!(s.mouse(MouseEventKind::Up(MouseButton::Left), (50, y)), Action::None));
+    assert_eq!(s.app.chosen_message().unwrap().text, "It runs.");
+}
+
+#[test]
+fn chooses_messages_and_lines_with_the_keys() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.say("docs", LONG);
+    s.app.show("docs").unwrap();
+    s.press(KeyCode::Enter);
+    assert!(matches!(s.press(KeyCode::Char('y')), Action::None));
+    assert!(s.text().contains("Choose a message with"));
+    s.press(KeyCode::Left);
+    assert_eq!(s.app.chosen_message().unwrap().text, "It runs.");
+    // Skips the tool.
+    s.press(KeyCode::Left);
+    let text = s.text();
+    assert!(text.contains("│▌claude Two steps") && text.contains("y copy"), "{text}");
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), LONG[1].1);
+
+    s.press(KeyCode::Char('v'));
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), "Two steps, and the second one takes a");
+    for _ in 0..3 {
+        s.press(KeyCode::Down);
+    }
+    s.press(KeyCode::Char('v'));
+    s.press(KeyCode::Down);
+    assert!(s.text().contains("v unmark"));
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), "    cargo build\n    cargo run -- \"día 日本\" end");
+    // It stays on the same text in another width, and a cut row is copied whole.
+    s.terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), "    cargo build\n    cargo run -- \"día 日本\" end");
+    s.press(KeyCode::End);
+    s.press(KeyCode::Up);
+    s.press(KeyCode::Char('v'));
+    s.press(KeyCode::Char('v'));
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), format!("Bash  {}", LONG[2].1));
+    // Escape lets go first, and leaves after that.
+    s.press(KeyCode::Esc);
+    assert!(s.app.reading && s.app.selection.is_none());
+    s.press(KeyCode::Esc);
+    assert!(!s.app.reading);
+
+    // The same in a search result.
+    s.press(KeyCode::Char('/'));
+    s.write("discount");
+    s.press(KeyCode::Enter);
+    s.press(KeyCode::Left);
+    s.press(KeyCode::Left);
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), CURRENCY[1].1);
+    // The matched word keeps its own colour.
+    s.text();
+    assert!(s.highlighted().contains(&"discount".into()));
+}
+
+#[test]
+fn what_is_chosen_stays_in_place_while_the_conversation_grows() {
+    let mut s = Screen::new(80, 24, true, true);
+    let many: Vec<Turn> = (0..1600).map(|i| ("assistant", if i == 3 { "early" } else { "more" })).collect();
+    s.say("docs", &[("user", "start")]);
+    s.app.show("docs").unwrap();
+    s.press(KeyCode::Enter);
+    let first = s.press(KeyCode::Left);
+    assert!(matches!(first, Action::None));
+    s.say("docs", &many[..100]);
+    assert!(s.text().contains("▌you    start"));
+
+    // The wheel scrolls the conversation, and moves the selection elsewhere.
+    s.mouse(MouseEventKind::ScrollDown, (50, 10));
+    s.mouse(MouseEventKind::ScrollDown, (50, 10));
+    s.text();
+    assert_eq!(s.view.top, 6);
+    // Choosing goes on from what is on screen.
+    s.press(KeyCode::Left);
+    s.text();
+    assert_eq!(s.view.top, 6);
+
+    // Held below the conversation, the mouse keeps scrolling.
+    s.mouse(MouseEventKind::Down(MouseButton::Left), (42, 10));
+    s.mouse(MouseEventKind::Drag(MouseButton::Left), (50, 23));
+    assert!(s.app.is_dragging_outside());
+    for _ in 0..50 {
+        s.app.keep_dragging();
+        s.text();
+    }
+    assert_eq!(s.view.top, 57);
+    let text = copied(s.mouse(MouseEventKind::Up(MouseButton::Left), (50, 23)));
+    assert!(text.matches("more").count() > 30, "{text}");
+
+    // A message from before the part that is loaded.
+    s.say("docs", &many);
+    let id =
+        s.app.index.messages(s.app.current().unwrap().session.as_ref().unwrap().row, Some(0)).unwrap()[3].id;
+    assert!(!s.app.preview.messages.iter().any(|m| m.id == id));
+    assert!(s.app.choose_message(id).unwrap());
+    assert!(s.text().contains("▌claude more"));
+    s.app.reload().unwrap();
+    assert!(s.text().contains("▌claude more"));
+    assert!(!s.app.choose_message(i64::MAX).unwrap());
+    s.press(KeyCode::Esc);
+    s.press(KeyCode::Char('G'));
+    s.text();
+    assert!(s.app.scroll.is_none());
+
+    // Everywhere else the terminal keeps the mouse.
+    assert!(!s.app.shown.area.is_empty());
+    for key in ['n', 'u', 'a', 'd'] {
+        s.press(KeyCode::Char(key));
+        s.text();
+        assert!(s.app.shown.area.is_empty(), "{key}");
+        s.press(KeyCode::Esc);
+    }
 }

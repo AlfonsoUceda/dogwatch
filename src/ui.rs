@@ -236,6 +236,9 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
                 Some(Selection::Message(_)) => {
                     keys = vec![("←→", "message"), ("y", "copy"), ("v", "lines"), ("esc", "let go")];
                 }
+                Some(Selection::Text { .. }) if app.pressed.is_some() => {
+                    return bar(frame, &[("release", "the button to copy")], area);
+                }
                 Some(Selection::Text { .. }) => keys = vec![("y", "copy again"), ("esc", "let go")],
                 None => {}
             }
