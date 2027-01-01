@@ -12,7 +12,7 @@ use ratatui::text::Span;
 /// The lines to keep in view: the chosen message, or the line with the cursor.
 pub fn wanted(app: &App) -> Option<std::ops::Range<usize>> {
     match app.selection? {
-        Selection::Message(id) => Some(app.shown.rows_of(id)),
+        Selection::Messages { at, .. } => Some(app.shown.rows_of(at)),
         Selection::Lines { cursor, .. } => app.shown.rows_at(cursor),
         Selection::Text { .. } => None,
     }
@@ -23,11 +23,14 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let t = theme();
     let area = app.shown.area;
     let chosen = wanted(app).unwrap_or_default();
-    let marked = !matches!(selection, Selection::Message(_) | Selection::Lines { mark: None, .. });
+    let messages = matches!(selection, Selection::Messages { .. });
+    let marked = !matches!(selection, Selection::Messages { .. } | Selection::Lines { mark: None, .. });
     for (i, row) in app.shown.rows.iter().enumerate().skip(app.shown.top).take(area.height as usize) {
         let Some(row) = row else { continue };
         let line = Rect { y: area.y + (i - app.shown.top) as u16, height: 1, ..area };
-        if chosen.contains(&i) {
+        let message = app.preview.messages.iter().find(|m| m.id == row.message);
+        let whole = messages && message.is_some_and(|m| app.chosen_part(m).is_some());
+        if whole || !messages && chosen.contains(&i) {
             for at in line.positions() {
                 // Words that the search matched are dark on their own colour.
                 let cell = &mut frame.buffer_mut()[at];
@@ -39,8 +42,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
             let bar = Rect { x: area.x - 1, width: 1, ..line };
             frame.render_widget(Span::styled("▌", Style::new().fg(t.working).bg(t.selected)), bar);
         }
-        let message = app.preview.messages.iter().find(|m| m.id == row.message).filter(|_| marked);
-        let Some(part) = message.and_then(|m| app.chosen_part(m)) else { continue };
+        let Some(part) = message.filter(|_| marked).and_then(|m| app.chosen_part(m)) else { continue };
         let mut cells = row.cells.iter().filter(|c| c.source.start < part.end && c.source.end > part.start);
         if let Some(first) = cells.next() {
             let last = cells.next_back().unwrap_or(first);

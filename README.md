@@ -46,7 +46,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `enter` | Read the conversation in the right pane; `esc` goes back |
 | `r` | Answer an agent that needs you, or write to one that is done or to a past session |
 | `c` | Open the conversation in Claude Code; `ctrl+z` comes back |
-| `←` `→`, `v`, `y` | In a conversation: choose a message, choose lines in it, copy |
+| `←` `→`, `space`, `v`, `y` | In a conversation: choose a message, choose several, choose lines, copy |
 | `/` | Search every conversation; `ctrl+n` and `ctrl+p` step through matches |
 | `h` | Show your past sessions by day; `←` and `→` go from one day to the next |
 | `a` | Ask a question about your past sessions |
@@ -82,14 +82,20 @@ Drag the mouse over any piece of a conversation to copy it. The list beside it s
 and a sentence that takes several rows comes out as one line. Hold the mouse below or above the
 conversation to keep going.
 
-With the keyboard, press `enter` to go to the conversation and then `←` to choose a message. `y`
-copies it. For a part of it, press `v`, go to the first line, press `v` again, go to the last one
+With the keyboard, press `enter` to go to the conversation. As you scroll, one message is always
+chosen, `←` and `→` go from one to the next, and `y` copies it.
+
+To copy several messages, press `space` on the first one and scroll, with the keys or the wheel, or
+click on the last one. `y` copies all of them, without the tool calls in between. `shift` with an
+arrow does the same, in terminals that pass it on.
+
+For a part of a message, press `v`, go to the first line, press `v` again, go to the last one
 and press `y`.
 
 Claude's Markdown is drawn with its headings, tables and code, and copied as Claude wrote it. Inside
 a code block you copy only the code, ready to paste.
 
-![Dragging over a sentence to copy it, then copying a whole message and two lines of a command with the keys](docs/copy.gif)
+![Dragging over a sentence to copy it, then copying a whole message, three messages and two lines of a command with the keys](docs/copy.gif)
 
 While a conversation is on screen, dogwatch gets the mouse instead of your terminal. To select
 the way your terminal does, hold `shift`, or `option` in iTerm2 and `fn` in the Terminal app of
