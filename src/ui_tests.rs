@@ -811,8 +811,9 @@ fn draws_at_every_size() {
         }
         s.press(KeyCode::Tab);
         s.text();
-        s.press(KeyCode::Esc);
-        s.press(KeyCode::Esc);
+        for _ in 0..3 {
+            s.press(KeyCode::Esc);
+        }
         assert!(!s.app.pinned);
         s.press(KeyCode::Char('p'));
         s.text();

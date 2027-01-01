@@ -21,8 +21,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "select.rs"]
+pub mod select;
+
+use select::{Place, Selection, Shown};
+
 /// This file exists next to the index while the agents are grouped by project.
 const BY_PROJECT: &str = "by-project";
+/// Id of a message that only its pin still has. The index counts from one.
+const PIN_ONLY: i64 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
@@ -152,6 +159,7 @@ pub enum Action {
         earlier: Vec<(String, String)>,
     },
     StopAsking,
+    Copy(String),
     /// Show an address in the browser.
     Browse(String),
     /// Lend the terminal to Claude Code. Only the key for that leads here.
@@ -221,6 +229,17 @@ pub struct App {
     pub scroll: Option<usize>,
     /// Set to make the view scroll to the current match.
     pub jump: bool,
+    /// What is chosen in the conversation, to copy it.
+    pub selection: Option<Selection>,
+    /// Set to make the view scroll to what is chosen.
+    pub reveal: bool,
+    pub shown: Shown,
+    /// The character where the mouse button went down, until it goes up.
+    pub pressed: Option<(Place, Place)>,
+    /// Where the mouse was dragged to.
+    pointer: (u16, u16),
+    /// A message outside of the usual part of a conversation that was asked for.
+    around: Option<i64>,
 
     /// Whether the right pane shows what an agent changed instead of what it said.
     pub diff: bool,
@@ -274,6 +293,12 @@ impl App {
             preview_version: 0,
             scroll: None,
             jump: false,
+            selection: None,
+            reveal: false,
+            shown: Shown::default(),
+            pressed: None,
+            pointer: (0, 0),
+            around: None,
             diff: false,
             changes: None,
             changes_version: 0,
@@ -500,7 +525,7 @@ impl App {
             return Ok(());
         };
         let Some(message) = self.chosen_message() else {
-            self.say("Choose one of Claude's messages first.".into());
+            self.say("Choose one of Claude's messages with ← and → first.".into());
             return Ok(());
         };
         if message.role != Role::Assistant {
@@ -616,6 +641,7 @@ impl App {
         };
         if !same {
             self.scroll = None;
+            (self.selection, self.pressed, self.around) = (None, None, None);
         }
         // Stay on the match being looked at while the conversation grows.
         let current =
@@ -631,22 +657,48 @@ impl App {
             _ => None,
         };
         let pin_only = pin.is_some() && target.is_none();
-        let messages = match (pin, row) {
-            (Some(pin), _) if pin_only => {
-                vec![Message { id: 0, role: Role::Assistant, text: pin.text.clone() }]
-            }
-            (_, Some(row)) => self.index.messages(row, target.or(matches.get(current).copied()))?,
-            _ => Vec::new(),
-        };
-        let pinned = if pin_only { vec![0] } else { self.pinned_among(&messages)? };
-        let arrived = !same || self.preview.pin_only;
+        let arrived = pin.is_some() && (!same || self.preview.pin_only != pin_only);
         let archived = row.map_or(Ok(false), |row| self.index.is_archived(row))?;
-        self.preview = Preview { messages, matches, current, archived, pinned, pin_only };
-        self.preview_version += 1;
-        if let Some(id) = target.filter(|_| arrived) {
-            self.choose_message(id)?;
-        }
+        self.preview = Preview { matches, current, archived, pin_only, ..Preview::default() };
+        self.load_messages()?;
+        if arrived { self.choose_pinned() } else { Ok(()) }
+    }
+
+    /// Chooses the message that the selected pin is for, without going to the conversation.
+    fn choose_pinned(&mut self) -> Result<()> {
+        let (pin, row) = match self.current() {
+            Some(Item { pin: Some(pin), session, .. }) => (pin, session.as_ref().map(|s| s.row)),
+            _ => return Ok(()),
+        };
+        let id = row.map_or(Ok(None), |row| pin.find(&self.index, row))?;
+        let reading = self.reading;
+        self.choose_message(id.unwrap_or(PIN_ONLY))?;
+        self.reading = reading;
         Ok(())
+    }
+
+    /// Reads the end of the conversation, or the part around what is being looked at.
+    fn load_messages(&mut self) -> Result<()> {
+        let around = self.around.or(self.preview.matches.get(self.preview.current).copied());
+        let item = self.current();
+        let pin = item.and_then(|i| i.pin.as_ref()).filter(|_| self.preview.pin_only);
+        let messages = match (pin, item.and_then(|i| i.session.as_ref())) {
+            (Some(pin), _) => vec![Message { id: PIN_ONLY, role: Role::Assistant, text: pin.text.clone() }],
+            (None, Some(session)) => self.index.messages(session.row, around)?,
+            (None, None) => Vec::new(),
+        };
+        self.preview.pinned = if pin.is_some() { vec![PIN_ONLY] } else { self.pinned_among(&messages)? };
+        self.preview.messages = messages;
+        self.preview_version += 1;
+        Ok(())
+    }
+
+    fn scroll_to_end(&mut self) -> Result<Action> {
+        if self.around.take().is_some() {
+            self.load_messages()?;
+        }
+        self.scroll = Some(usize::MAX);
+        Ok(Action::None)
     }
 
     pub fn showing_changes(&self) -> bool {
@@ -743,12 +795,8 @@ impl App {
         if n > 0 {
             self.preview.current = (self.preview.current as isize + step).rem_euclid(n) as usize;
             self.jump = true;
-            if let Some(row) = self.current().and_then(|i| i.session.as_ref()).map(|s| s.row) {
-                let at = self.preview.matches[self.preview.current];
-                self.preview.messages = self.index.messages(row, Some(at))?;
-                self.preview.pinned = self.pinned_among(&self.preview.messages)?;
-                self.preview_version += 1;
-            }
+            (self.selection, self.around) = (None, None);
+            self.load_messages()?;
         }
         Ok(())
     }
@@ -788,6 +836,9 @@ impl App {
             return self.dialog_key(key.code, ctrl);
         }
 
+        if let Some(action) = self.select_key(key.code, ctrl, page) {
+            return Ok(action);
+        }
         if self.reading && (self.asking || self.usage.is_some() || self.search.is_some() || self.pinned) {
             return self.reading_key(key.code, ctrl, page, top);
         }
@@ -802,7 +853,7 @@ impl App {
         match key.code {
             KeyCode::PageUp => return Ok(self.scroll_to(top.saturating_sub(page.max(2) - 1))),
             KeyCode::PageDown => return Ok(self.scroll_to(top + page.max(2) - 1)),
-            KeyCode::Enter => return Ok(self.read()),
+            KeyCode::Enter => return self.read(),
             _ => {}
         }
         if self.pinned {
@@ -857,7 +908,7 @@ impl App {
             KeyCode::End | KeyCode::Char('G') if self.reading && self.showing_changes() => {
                 self.changes_top = usize::MAX;
             }
-            KeyCode::End | KeyCode::Char('G') if self.reading => self.scroll = None,
+            KeyCode::End | KeyCode::Char('G') if self.reading => return self.scroll_to_end(),
             KeyCode::Up | KeyCode::Char('k') => self.select(self.selected.saturating_sub(1))?,
             KeyCode::Down | KeyCode::Char('j') => self.select(self.selected + 1)?,
             KeyCode::Home | KeyCode::Char('g') => self.select(0)?,
@@ -899,7 +950,7 @@ impl App {
             KeyCode::PageUp => return Ok(self.scroll_to(top.saturating_sub(page.max(2) - 1))),
             KeyCode::PageDown => return Ok(self.scroll_to(top + page.max(2) - 1)),
             KeyCode::Home | KeyCode::Char('g') => return Ok(self.scroll_to(0)),
-            KeyCode::End | KeyCode::Char('G') => return Ok(self.scroll_to(usize::MAX)),
+            KeyCode::End | KeyCode::Char('G') => return self.scroll_to_end(),
             KeyCode::Char('m') => self.pin_message()?,
             KeyCode::Char('r') => self.reply(),
             KeyCode::Char('c') => return Ok(self.open()),
@@ -911,11 +962,14 @@ impl App {
     }
 
     /// Shows the selected conversation in the right pane, for the keys to scroll it.
-    fn read(&mut self) -> Action {
+    fn read(&mut self) -> Result<Action> {
         if self.current().is_some() {
             (self.reading, self.diff) = (true, false);
+            if self.selection.is_none() {
+                self.choose_pinned()?;
+            }
         }
-        Action::None
+        Ok(Action::None)
     }
 
     fn pins_key(&mut self, code: KeyCode) -> Result<Action> {
@@ -923,7 +977,7 @@ impl App {
             KeyCode::Char('q') => return Ok(Action::Quit),
             KeyCode::Char('?') => self.dialog = Dialog::Help,
             KeyCode::Esc | KeyCode::Char('m') => self.toggle_pinned()?,
-            KeyCode::Tab => return Ok(self.read()),
+            KeyCode::Tab => return self.read(),
             KeyCode::Up | KeyCode::Char('k') => self.select(self.selected.saturating_sub(1))?,
             KeyCode::Down | KeyCode::Char('j') => self.select(self.selected + 1)?,
             KeyCode::Home | KeyCode::Char('g') => self.select(0)?,
@@ -955,7 +1009,7 @@ impl App {
             KeyCode::Enter => {
                 let Some(id) = usage.enter(today) else { return Ok(Action::None) };
                 if self.show(&id)? {
-                    return Ok(self.read());
+                    return self.read();
                 }
                 return Ok(self.say("It has no conversation to show.".into()));
             }
@@ -1008,7 +1062,7 @@ impl App {
                 self.reload()?;
             }
             KeyCode::Enter if running => return Ok(self.say("Still looking. Press esc to stop.".into())),
-            KeyCode::Enter if self.ask.input.trim().is_empty() => return Ok(self.read()),
+            KeyCode::Enter if self.ask.input.trim().is_empty() => return self.read(),
             KeyCode::Enter => {
                 let question = std::mem::take(&mut self.ask.input).trim().to_string();
                 let answered = self.ask.talk.iter().filter(|e| matches!(e.answer, Some(Ok(_))));

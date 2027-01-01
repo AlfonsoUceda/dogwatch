@@ -32,7 +32,7 @@ fn pins_messages_and_opens_them_in_their_conversation() {
     assert!(s.text().contains("m pin"));
     s.press(KeyCode::Char('m'));
     let text = s.text();
-    assert!(text.contains("Pinned. Press m") && text.contains("│ pinned Each line is rounded"), "{text}");
+    assert!(text.contains("Pinned. Press m") && text.contains("│▌pinned Each line is rounded"), "{text}");
     s.press(KeyCode::Esc);
     while s.app.reading {
         s.press(KeyCode::Esc);

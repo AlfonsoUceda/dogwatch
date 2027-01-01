@@ -1,6 +1,7 @@
 //! Draws the split view: agents or history on the left, the conversation on the right.
 
 use crate::agents::Phase;
+use crate::app::select::{Row, Selection};
 use crate::app::{App, Dialog, Group, Item, chosen};
 use crate::index::terms;
 use crate::pulls::{Checks, Pull, Stage};
@@ -12,6 +13,8 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
+use std::borrow::Cow;
+use std::ops::Range;
 use unicode_normalization::char::decompose_canonical;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -19,6 +22,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 mod changes;
 #[path = "ui_reply.rs"]
 mod reply;
+#[path = "ui_select.rs"]
+mod select;
 #[path = "ui_skills.rs"]
 mod skills;
 
@@ -27,7 +32,7 @@ const NARROW: u16 = 64;
 /// Below this width, reading a diff takes the whole window.
 const DIFF_ALONE: u16 = 140;
 /// Width of the speaker column in the conversation.
-const SPEAKER: usize = 7;
+pub const SPEAKER: usize = 7;
 /// Most lines of a pinned message in the list.
 const PIN_LINES: usize = 3;
 
@@ -55,6 +60,7 @@ pub fn bold(style: Style) -> Style {
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, view: &mut View) {
+    app.shown.area = Rect::ZERO;
     let area = frame.area();
     frame.render_widget(Block::new().style(plain().bg(theme().background)), area);
     if area.width < 30 || area.height < 8 {
@@ -232,14 +238,32 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         (Dialog::Help, _) => hints(&[("any key", "close")]),
         (Dialog::Logs { .. }, _) => hints(&[("↑↓", "scroll"), ("g/G", "start, end"), ("esc", "back")]),
         _ if app.reading && !app.showing_changes() => {
-            let mut keys = vec![("↑↓", "scroll")];
-            keys.extend(app.pin_hint().map(|what| ("m", what)));
+            let mut keys = vec![("↑↓", "scroll"), ("←→", "message"), ("v", "lines")];
+            match app.selection {
+                Some(Selection::Lines { mark, .. }) => {
+                    let mark = if mark.is_some() { "unmark" } else { "mark from here" };
+                    return bar(
+                        frame,
+                        &[("↑↓", "line"), ("v", mark), ("y", "copy"), ("esc", "let go")],
+                        area,
+                    );
+                }
+                Some(Selection::Message(_)) => {
+                    keys = vec![("←→", "message"), ("y", "copy")];
+                    keys.extend(app.pin_hint().map(|what| ("m", what)));
+                    keys.extend([("v", "lines"), ("esc", "let go")]);
+                }
+                Some(Selection::Text { .. }) => keys = vec![("y", "copy again"), ("esc", "let go")],
+                None => {}
+            }
             keys.extend(app.can_reply().map(|what| ("r", what)));
             keys.push(("c", "Claude Code"));
             if !app.query().is_empty() {
                 keys.push(("ctrl+n/p", "match"));
             }
-            keys.extend([("esc", "back"), ("g/G", "start, end")]);
+            if app.selection.is_none() {
+                keys.extend([("esc", "back"), ("g/G", "start, end")]);
+            }
             hints(&keys)
         }
         _ if app.asking && app.ask.running() => hints(&[("esc", "stop looking")]),
@@ -317,6 +341,10 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         }
     };
     frame.render_widget(Line::from(fit(keys, area.width as usize)), area);
+}
+
+fn bar(frame: &mut Frame, keys: &[(&'static str, &'static str)], area: Rect) {
+    frame.render_widget(Line::from(fit(hints(keys), area.width as usize)), area);
 }
 
 pub fn hints(keys: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
@@ -631,8 +659,10 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     let facts = fit(vec![Span::styled(facts.join(" · "), dim())], width);
     frame.render_widget(Line::from(facts), Rect { y: area.y + 1, height: 1, ..area });
 
+    let mut rows = None;
     if view.laid_out != Some((app.preview_version, width)) {
-        (view.lines, view.match_line) = conversation(app, item, width);
+        let laid_out = conversation(app, item, width);
+        (view.lines, rows, view.match_line) = (laid_out.0, Some(laid_out.1), laid_out.2);
         view.laid_out = Some((app.preview_version, width));
     }
     let mut above = 3;
@@ -648,6 +678,10 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
         above = 4;
     }
     let area = Rect { y: area.y + above, height: area.height.saturating_sub(above), ..area };
+    app.shown.area = area;
+    if let Some(rows) = rows {
+        app.shown.rows = rows;
+    }
     view.page = area.height as usize;
     let last = view.lines.len().saturating_sub(view.page);
     if std::mem::take(&mut app.jump)
@@ -656,27 +690,44 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
         app.scroll = Some(line.saturating_sub(view.page / 3));
     }
     view.top = app.scroll.unwrap_or(last).min(last);
-    if view.top == last && app.preview.matches.is_empty() {
+    if std::mem::take(&mut app.reveal)
+        && let Some(lines) = select::wanted(app)
+    {
+        // The start matters most when not all of it fits.
+        view.top = view.top.max(lines.end.saturating_sub(view.page)).min(lines.start);
+        app.scroll = Some(view.top);
+    }
+    let choosing = app.selection.is_some() || app.pressed.is_some();
+    if view.top == last && app.preview.matches.is_empty() && !choosing {
         // Back at the end, so follow the conversation again.
         app.scroll = None;
     }
+    app.shown.top = view.top;
     let shown: Vec<Line> = view.lines.iter().skip(view.top).take(view.page).cloned().collect();
     frame.render_widget(Paragraph::new(shown), area);
+    select::draw(frame, app);
 }
 
-/// The wrapped conversation, and the line where the current match starts.
-fn conversation(app: &App, item: &Item, width: usize) -> (Vec<Line<'static>>, Option<usize>) {
+/// The wrapped conversation, what each line shows of it, and the line where the current match
+/// starts.
+fn conversation(
+    app: &App,
+    item: &Item,
+    width: usize,
+) -> (Vec<Line<'static>>, Vec<Option<Row>>, Option<usize>) {
     let t = theme();
     let query = app.query();
     let current = app.preview.matches.get(app.preview.current);
     let options = textwrap::Options::new(width.saturating_sub(SPEAKER).max(10))
         .wrap_algorithm(textwrap::WrapAlgorithm::FirstFit);
     let mut lines: Vec<Line> = Vec::new();
+    let mut rows = Vec::new();
     let mut match_line = None;
     let mut previous = None;
     for m in &app.preview.messages {
         if previous.is_some() && !(previous == Some(Role::Tool) && m.role == Role::Tool) {
             lines.push(Line::default());
+            rows.push(None);
         }
         previous = Some(m.role);
         let (speaker, speaker_style, style) = match m.role {
@@ -695,17 +746,17 @@ fn conversation(app: &App, item: &Item, width: usize) -> (Vec<Line<'static>>, Op
             spans.extend(highlight(text, query, style));
             Line::from(fit(spans, width))
         };
-        if m.role == Role::Tool && query.is_empty() {
+        let tool = m.role == Role::Tool;
+        if tool && query.is_empty() {
             // One line per tool call keeps the conversation readable.
+            let cut = SPEAKER + m.text.replace('\n', " ").width() > width;
+            rows.push(Some(Row { message: m.id, text: 0..m.text.len(), tool, cut }));
             lines.push(row(&m.text.replace('\n', " "), true));
             continue;
         }
-        let mut first = true;
-        for paragraph in m.text.split('\n') {
-            for text in textwrap::wrap(paragraph, &options) {
-                lines.push(row(&text, first));
-                first = false;
-            }
+        for (i, (text, source)) in wrapped(&m.text, &options).into_iter().enumerate() {
+            lines.push(row(&text, i == 0));
+            rows.push(Some(Row { message: m.id, text: source, tool, cut: false }));
         }
         if is_current {
             // Point at the line that holds the match, not only at its message.
@@ -741,7 +792,23 @@ fn conversation(app: &App, item: &Item, width: usize) -> (Vec<Line<'static>>, Op
         lines.push(row(format!("! {}", waiting(item).1), bold(boxed.fg(t.attention))));
         lines.extend(what.iter().filter(|w| !w.is_empty()).map(|w| row(w.to_string(), boxed)));
     }
-    (lines, match_line)
+    rows.resize(lines.len(), None);
+    (lines, rows, match_line)
+}
+
+/// The lines of a message, each with the bytes of the message that it shows.
+fn wrapped<'a>(text: &'a str, options: &textwrap::Options<'a>) -> Vec<(Cow<'a, str>, Range<usize>)> {
+    let mut lines = Vec::new();
+    let mut read = 0;
+    for paragraph in text.split('\n') {
+        for line in textwrap::wrap(paragraph, options) {
+            // Wrapping only leaves out spaces, and the line break before this paragraph.
+            let at = read + text[read..].find(&*line).unwrap_or(0);
+            read = at + line.len();
+            lines.push((line, at..read));
+        }
+    }
+    lines
 }
 
 /// The questions and answers, with the field for the next question below them.
@@ -904,7 +971,7 @@ fn logs(frame: &mut Frame, name: &str, text: Option<&Result<String, String>>, to
 
 fn help(frame: &mut Frame, area: Rect) {
     let rows = [
-        ("↑ ↓  j k", "move, or scroll the conversation"),
+        ("↑ ↓  j k", "move or scroll; pgup pgdn by page"),
         ("enter tab", "read it on the right; esc back"),
         ("m", "pin a message; in the list, pins"),
         ("p", "group agents by project or state"),
@@ -919,7 +986,7 @@ fn help(frame: &mut Frame, area: Rect) {
         ("h", "past sessions; ←→ by day"),
         ("a", "ask about your past sessions"),
         ("u", "tokens by session and project"),
-        ("pgup pgdn", "scroll the conversation"),
+        ("← →  v  y", "choose a message or lines, copy it"),
         ("q", "quit; agents keep running"),
     ];
     // At 80x24 everything just fits.
