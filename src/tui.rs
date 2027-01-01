@@ -11,6 +11,7 @@ use crate::everywhere;
 use crate::index::{self, Index, Session};
 use crate::modes::{self, Mode, Switched};
 use crate::notify::{self, Channel, Route, Watch};
+use crate::open;
 use crate::prompts;
 use crate::pulls::{self, Pull, Wanted, Watcher};
 use crate::relocate::Moved;
@@ -66,6 +67,8 @@ enum Update {
     Stopped(String, Result<()>),
     Removed(Removal, Result<Removed>),
     Replied(Answer, Result<()>),
+    /// The conversation with this key can be opened, or not.
+    Opens(String, Result<Command>),
     /// An agent was started with this task, or not.
     Started(Task, Result<Option<String>>),
     /// The agent with this conversation was moved to this folder, or not.
@@ -356,6 +359,13 @@ impl Loop {
                             self.alert(notice.text.clone())?;
                         }
                     }
+                    Update::Opens(key, result) => {
+                        self.leaving &= result.is_ok();
+                        if let Some(command) = self.app.ready_to_open(key, result) {
+                            self.hand_over(terminal, command)?;
+                            self.look_at_mode();
+                        }
+                    }
                     Update::Started(task, result) => {
                         self.leaving &= result.is_ok();
                         self.app.launched(task, result);
@@ -536,10 +546,12 @@ impl Loop {
                         self.question += 1;
                         self.running = None;
                     }
-                    Action::Open(command) => {
-                        self.hand_over(terminal, command)?;
-                        self.look_at_mode();
-                        break;
+                    Action::Open(key, past) => {
+                        self.app.notice = Some(Notice::ongoing("Opening…"));
+                        self.change(move |claude| {
+                            let result = open::prepare(claude, &key, past.as_ref());
+                            Update::Opens(key, result)
+                        });
                     }
                 }
                 if !event::poll(Duration::ZERO)? {

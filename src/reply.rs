@@ -363,6 +363,12 @@ impl Reply {
         &self.session
     }
 
+    /// Whether it continues a session that is no agent.
+    pub fn is_past(&self) -> bool {
+        // An agent in another terminal has no id either, but asks for something.
+        self.id.is_none() && !self.asked
+    }
+
     /// Whether what you type is a message of its own, and not an answer.
     pub fn is_message(&self) -> bool {
         matches!(self.kind, Kind::Open) && !self.asked

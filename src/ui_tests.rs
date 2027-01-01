@@ -779,7 +779,10 @@ fn a_resumed_session_is_followed_to_the_agents() {
     s.app.claude = claude;
     s.app.items[1].session.as_mut().unwrap().cwd = "/tmp".into();
     let action = s.press(KeyCode::Char('c'));
-    assert!(matches!(action, Action::Open(_)), "{:?}", s.app.notice);
+    let Action::Open(key, past) = action else { panic!("{:?}", s.app.notice) };
+    let command = crate::open::prepare(&s.app.claude, &key, past.as_ref());
+    let command = s.app.ready_to_open(key, command).unwrap();
+    assert_eq!(command.get_args().collect::<Vec<_>>(), ["attach", "b9"]);
     let mut agents = s.app.agents.clone();
     agents[2].session_id = Some("billing".into());
     s.app.set_agents(Ok(agents)).unwrap();
@@ -1593,8 +1596,27 @@ fn enter_reads_on_the_right_and_only_c_opens_claude_code() {
     assert_eq!(s.app.current().unwrap().key, "refund");
 
     // There is no Claude Code here, and only this key looks for it.
-    s.press(KeyCode::Char('c'));
+    let Action::Open(key, past) = s.press(KeyCode::Char('c')) else { panic!("{}", s.text()) };
+    let result = crate::open::prepare(&s.app.claude, &key, past.as_ref());
+    assert!(s.app.ready_to_open(key, result).is_none());
     assert!(s.text().contains("Can't open it"));
+}
+
+#[test]
+fn opening_does_not_interrupt_what_you_do_next() {
+    let mut s = Screen::new(80, 24, true, true);
+    let Action::Open(key, _) = s.press(KeyCode::Char('c')) else { panic!("{}", s.text()) };
+    // Not twice at once.
+    assert!(matches!(s.press(KeyCode::Char('c')), Action::None));
+    assert!(s.text().contains("still going on"));
+    s.press(KeyCode::Char('n'));
+    s.write("Fix");
+    assert!(s.app.ready_to_open(key, Ok(std::process::Command::new("claude"))).is_none());
+    s.write(" it");
+    assert!(s.text().contains("Fix it"));
+    s.press(KeyCode::Esc);
+    s.press(KeyCode::Home);
+    assert!(matches!(s.press(KeyCode::Char('c')), Action::Open(..)));
 }
 
 #[test]
@@ -2761,4 +2783,146 @@ fn an_agent_in_another_terminal_is_answered_from_here_when_its_request_arrives()
     s.press(KeyCode::Char('r'));
     assert!(s.text().contains("Wants to run a command"), "{}", s.text());
     assert!(matches!(s.press(KeyCode::Char('y')), Action::Reply(..)));
+}
+
+#[test]
+fn nothing_else_is_done_to_an_agent_that_gets_a_message() {
+    let mut s = Screen::new(100, 30, true, true);
+    s.with_folders(&["code/checkout-api", "infra", "code/storefront"]);
+    for (key, confirm, said) in [
+        (KeyCode::Char('x'), KeyCode::Char('y'), "Not stopped: it is getting a message"),
+        (KeyCode::BackTab, KeyCode::Enter, "Not switched: it is getting a message"),
+        (KeyCode::Char('m'), KeyCode::Enter, "Not moved: it is getting a message"),
+    ] {
+        // Its dialog opens before the message that waits goes out.
+        s.put_in_line("And the docs");
+        if key != KeyCode::Char('x') {
+            s.first_is("done", "idle");
+        }
+        assert!(s.app.show("refund").unwrap());
+        s.press(key);
+        if key == KeyCode::BackTab {
+            s.press(KeyCode::Down);
+        }
+        s.first_is("done", "idle");
+        s.later(0);
+        let Action::Reply(answer, _) = s.later(6) else { panic!("did not send") };
+        assert!(matches!(s.press(confirm), Action::None), "{said}");
+        assert!(s.text().contains(said), "{said}: {}", s.text());
+        s.app.replied(answer, Err(anyhow::anyhow!("no network")));
+        s.press(KeyCode::Char('r'));
+        s.press(KeyCode::Esc);
+        s.press(KeyCode::Char('r'));
+        s.press_with(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        s.press(KeyCode::Esc);
+    }
+}
+
+#[test]
+fn a_kept_message_survives_a_permission_and_a_failed_send() {
+    let mut s = Screen::with_changes(100, 30);
+    s.press(KeyCode::Char('d'));
+    s.press(KeyCode::Esc);
+    s.press(KeyCode::Char('r'));
+    s.write("Also the docs");
+    s.press(KeyCode::Esc);
+    let sent = s.app.write("refund", "A comment".into());
+    let Action::Reply(answer, None) = sent else { panic!("did not send") };
+    s.app.replied(answer, Err(anyhow::anyhow!("no network")));
+    s.press(KeyCode::Char('r'));
+    let text = s.text();
+    assert!(text.contains("Also the docs") && text.contains("A comment█"), "{text}");
+    s.press(KeyCode::Esc);
+
+    let waiting = |s: &mut Screen| {
+        let mut agents = s.app.agents.clone();
+        let agent = agents.iter_mut().find(|a| a.session_id.as_deref() == Some("refund")).unwrap();
+        (agent.state, agent.waiting_for) = (Some("blocked".into()), Some("permission prompt".into()));
+        let request = serde_json::json!({"session_id": "refund", "tool_name": "Bash",
+            "tool_input": {"command": "ls"}});
+        agent.request = Some(serde_json::from_value(request).unwrap());
+        s.app.set_agents(Ok(agents)).unwrap();
+        assert!(s.app.show("refund").unwrap());
+    };
+    waiting(&mut s);
+    s.press(KeyCode::Char('r'));
+    s.press(KeyCode::Char('n'));
+    assert!(!s.text().contains("Also the docs"));
+    s.write("Not now");
+    s.press(KeyCode::Esc);
+    s.press(KeyCode::Esc);
+    // What you wrote about the request is there when you answer it again.
+    s.press(KeyCode::Char('r'));
+    s.press(KeyCode::Char('n'));
+    assert!(s.text().contains("Not now█"));
+    s.press(KeyCode::Esc);
+    let Action::Reply(answer, None) = s.press(KeyCode::Char('y')) else { panic!("{}", s.text()) };
+    s.app.replied(answer, Ok(()));
+
+    s.press(KeyCode::Char('q'));
+    assert!(s.last_row().contains("You did not send 1 message."), "{}", s.text());
+}
+
+#[test]
+fn quitting_asks_twice_while_something_was_not_sent() {
+    let mut s = Screen::with_changes(100, 30);
+    s.press(KeyCode::Char('v'));
+    s.press(KeyCode::Enter);
+    s.write("Why?");
+    s.press(KeyCode::Enter);
+    s.press(KeyCode::Esc);
+    s.press(KeyCode::Char('d'));
+    // Removed in another terminal.
+    let agents = s.app.agents.iter().filter(|a| a.session_id.as_deref() != Some("refund")).cloned();
+    let agents = agents.collect();
+    s.app.set_agents(Ok(agents)).unwrap();
+    assert!(matches!(s.press(KeyCode::Char('q')), Action::None));
+    assert!(s.last_row().contains("You did not send 1 comment. Press q again to quit without it."));
+    assert!(s.app.show("refund").unwrap() && s.app.history);
+    s.press(KeyCode::Char('r'));
+    assert!(s.text().contains("Why?█"), "{}", s.text());
+    s.press(KeyCode::Esc);
+    assert!(matches!(s.press(KeyCode::Char('q')), Action::None));
+    assert!(s.last_row().contains("You did not send 1 message."), "{}", s.text());
+    assert!(matches!(s.press(KeyCode::Char('q')), Action::Quit));
+}
+
+#[test]
+fn a_comment_whose_code_became_the_start_of_a_part_can_be_finished() {
+    let mut s = Screen::with_changes(80, 30);
+    s.press(KeyCode::Char('v'));
+    s.press(KeyCode::Down);
+    s.press(KeyCode::Down);
+    s.press(KeyCode::Enter);
+    s.write("Here");
+    s.press(KeyCode::Esc);
+    s.change(|c| {
+        let at = c.files[0].lines.iter().position(|l| matches!(l, DiffLine::Added(..))).unwrap();
+        c.files[0].lines[at] = DiffLine::Part("fn other()".into());
+    });
+    let text = s.text();
+    assert!(text.contains("The code of this comment changed since:"), "{text}");
+    s.press(KeyCode::Enter);
+    s.write(" it is");
+    assert!(s.text().contains("Here it is█"), "{}", s.text());
+}
+
+#[test]
+fn a_message_is_kept_while_another_dogwatch_sends_the_one_before() {
+    let mut s = Screen::new(100, 30, true, true);
+    let folder = s._dir.path().join("waiting");
+    s.app.line = crate::app::line::Line::open(Some(folder.clone()));
+    s.put_in_line("And the docs");
+    let file = fs::File::open(folder.join("refund.txt")).unwrap();
+    file.lock().unwrap();
+    assert!(matches!(s.app.write("refund", "Push it".into()), Action::None));
+    assert!(s.text().contains("another dogwatch is sending"), "{}", s.text());
+    assert_eq!(fs::read_to_string(folder.join("refund.txt")).unwrap(), "And the docs");
+    // The other one has sent it.
+    fs::remove_file(folder.join("refund.txt")).unwrap();
+    drop(file);
+    s.first_is("done", "idle");
+    s.press(KeyCode::Char('r'));
+    let Action::Reply(answer, None) = s.press(KeyCode::Enter) else { panic!("{}", s.text()) };
+    assert_eq!(answer.typed, "Push it");
 }

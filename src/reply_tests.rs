@@ -199,6 +199,7 @@ fn answers_the_requests_of_an_agent_in_another_terminal_but_sends_no_message() {
     let asks = away(Some(request("Bash", json!({"command": "git push"}))));
     assert!(can_answer(&asks) && !can_write(&asks));
     let mut reply = Reply::new("x", &asks, vec![]).unwrap();
+    assert!(!reply.is_past());
     assert!(press(&mut reply, "y").is_none());
     reply.below = 0;
     assert_eq!(decision(press(&mut reply, "y")), json!({"behavior": "allow"}));

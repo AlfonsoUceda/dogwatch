@@ -195,3 +195,13 @@ fn says_why_there_is_nothing_to_compare() {
     assert_eq!(error(dir.path().join("missing")), "Its folder no longer exists.");
     assert_eq!(error(dir.path().into()), "Its folder is not in a git repository.");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_diff_that_never_ends_is_given_up() {
+    let mut slow = Command::new("sleep");
+    slow.arg("60");
+    let began = std::time::Instant::now();
+    let error = read_diff(slow, Duration::from_millis(100)).unwrap_err().to_string();
+    assert!(error.contains("did not answer") && began.elapsed() < Duration::from_secs(10), "{error}");
+}

@@ -99,12 +99,17 @@ impl Anchor {
         }
     }
 
-    /// The position of its file, and its lines in there. Code that is gone leaves one line near it.
+    /// The position of its file, and its lines in there. Code that is gone leaves one line near
+    /// it, which is code too: the cursor goes nowhere else.
     pub fn find(&self, changes: &Changes) -> Option<(usize, Range<usize>)> {
         let i = changes.files.iter().position(|f| f.path == self.path)?;
-        let count = changes.files[i].lines.len();
-        let at = self.at.min(count.checked_sub(1)?);
-        Some((i, if self.lost { at..at + 1 } else { at..(at + self.lines.len()).min(count) }))
+        let lines = &changes.files[i].lines;
+        let at = self.at.min(lines.len().checked_sub(1)?);
+        if !self.lost {
+            return Some((i, at..(at + self.lines.len()).min(lines.len())));
+        }
+        let code = (0..lines.len()).filter(|n| is_code(&lines[*n]));
+        code.min_by_key(|n| n.abs_diff(at)).map(|at| (i, at..at + 1))
     }
 
     /// Looks for its lines in newer changes.
@@ -253,13 +258,8 @@ impl App {
             choice.mark.take_if(|m| m.lost || m.path != choice.cursor.path);
             if choice.cursor.lost {
                 // Stay close to where the line was.
-                let at = choice.cursor.find(changes).map(|(file, lines)| (file, lines.start));
-                let near = at.and_then(|at| {
-                    let lines = code_lines(changes).into_iter().filter(|l| l.0 == at.0);
-                    lines.min_by_key(|l| l.1.abs_diff(at.1))
-                });
-                match near {
-                    Some((file, line)) => choice.cursor = Anchor::new(&changes.files[file], line..line + 1),
+                match choice.cursor.find(changes) {
+                    Some((file, lines)) => choice.cursor = Anchor::new(&changes.files[file], lines),
                     None => self.choice = None,
                 }
             }
@@ -466,16 +466,23 @@ impl App {
         }
     }
 
-    /// Quits, but asks for the key twice while there are comments that no agent got.
+    /// Quits, but asks for the key twice while there are comments and messages that no agent got.
+    /// The ones that wait in line are safe.
     pub(super) fn quit(&mut self) -> Action {
-        let listed = |c: &&Comment| self.agents.iter().any(|a| a.key() == c.agent);
-        let n = self.comments.iter().filter(listed).count();
+        let (comments, messages) = (self.comments.len(), self.kept());
+        let n = comments + messages;
         if n == 0 || std::mem::replace(&mut self.warned, true) {
             return Action::Quit;
         }
         self.say(format!(
             "You did not send {}. Press q again to quit without {}.",
-            count(n),
+            match (comments, messages) {
+                (_, 0) => count(comments),
+                (0, 1) => "1 message".into(),
+                (0, _) => format!("{messages} messages"),
+                (_, 1) => format!("{} and 1 message", count(comments)),
+                _ => format!("{} and {messages} messages", count(comments)),
+            },
             if n == 1 { "it" } else { "them" }
         ));
         Action::None
