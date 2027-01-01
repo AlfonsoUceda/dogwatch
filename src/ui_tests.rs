@@ -1133,10 +1133,24 @@ fn answers_a_permission_from_the_list() {
     s.press(KeyCode::Up);
     assert!(s.text().lines().nth(4).unwrap().contains("Pushing the branch."));
     assert!(matches!(s.press(KeyCode::Char('y')), Action::None));
-    for _ in 0..5 {
+    // No line is skipped, however few fit and however many keys come before the next drawing.
+    s.terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+    let mut seen = text + &s.text();
+    while seen.matches("read the rest first").count() < 40 && !seen.contains("echo 39") {
+        for _ in 0..3 {
+            s.app.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), s.view.page, s.view.top).unwrap();
+        }
+        seen += &s.text();
+    }
+    for i in 1..40 {
+        assert!(seen.contains(&format!("echo {i}\n")), "echo {i} was never on screen");
+    }
+    // In another width the lines are other ones, and count as unread again.
+    s.terminal = Terminal::new(TestBackend::new(70, 14)).unwrap();
+    assert!(matches!(s.press(KeyCode::Char('y')), Action::None));
+    for _ in 0..40 {
         s.press(KeyCode::PageDown);
     }
-    assert!(s.text().contains("echo 39"));
     assert!(matches!(s.press(KeyCode::Char('y')), Action::Reply(..)));
 }
 

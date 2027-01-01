@@ -203,6 +203,13 @@ fn rendered(output: &[u8]) -> String {
         }
     }
     let text = screen.screen().contents();
+    // Claude Code keeps its input at the bottom of the terminal, below rows that are still empty.
+    let mut blank = 0;
+    let lines = text.lines().filter(|line| {
+        blank = if line.trim().is_empty() { blank + 1 } else { 0 };
+        blank < 3
+    });
+    let text = lines.collect::<Vec<_>>().join("\n");
     text.trim_matches('\n').trim_end().to_string()
 }
 
@@ -346,6 +353,7 @@ mod tests {
     fn logs_look_as_in_a_terminal() {
         assert_eq!(rendered(b"one\ntwo\n"), "one\ntwo");
         assert_eq!(rendered(b"\x1b[1mrun\x1b[2Ctests\x1b[0m\r\nold\r\x1b[2Knew\r\n\n"), "run  tests\nnew");
+        assert_eq!(rendered(b"failed\x1b[20B\r> \x1b[2B\rfooter"), "failed\n\n\n> \n\nfooter");
     }
 
     #[test]

@@ -184,6 +184,9 @@ pub struct Reply {
     /// How many lines are above and below the visible ones.
     pub above: usize,
     pub below: usize,
+    /// How far a permission request was on screen, and the width it had there.
+    pub seen: usize,
+    pub width: u16,
 }
 
 /// What a key did to the dialog.
@@ -272,6 +275,8 @@ impl Reply {
             above: 0,
             // Not on screen yet, so none of it was seen.
             below: usize::MAX,
+            seen: 0,
+            width: 0,
         })
     }
 
@@ -288,6 +293,8 @@ impl Reply {
             top: None,
             above: 0,
             below: usize::MAX,
+            seen: 0,
+            width: 0,
         }
     }
 

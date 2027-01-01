@@ -477,6 +477,22 @@ impl Index {
             .optional()?)
     }
 
+    /// Like `by_id`, also for the short ids that Claude Code gives to agents: how the id begins.
+    pub fn by_any_id(&self, id: &str) -> Result<Option<Session>> {
+        if id.len() != 8 {
+            return self.by_id(id);
+        }
+        let full = self
+            .db
+            .query_row(
+                "SELECT id FROM sessions WHERE substr(id, 1, 8) = ? ORDER BY updated_at DESC LIMIT 1",
+                [id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        full.map_or(Ok(None), |id| self.by_id(&id))
+    }
+
     pub fn transcript(&self, session: i64) -> Result<PathBuf> {
         let path: String =
             self.db.query_row("SELECT path FROM sessions WHERE row = ?", [session], |r| r.get(0))?;

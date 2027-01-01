@@ -104,6 +104,15 @@ pub fn draw(frame: &mut Frame, reply: &mut Reply, area: Rect) {
         // Stay there when what you type takes more rows.
         reply.top = None;
     }
+    if matches!(reply.kind, Kind::Permission { .. }) {
+        // Keys can move further than the lines that fit, and nothing may be skipped unseen.
+        // At another width the lines are other ones.
+        if reply.width != area.width {
+            (reply.seen, reply.width) = (asks, area.width);
+        }
+        reply.above = reply.above.min(reply.seen);
+        reply.seen = reply.seen.max(reply.above + room.height as usize);
+    }
     // Nothing counts as read where there is no room to show it.
     reply.below = (last - reply.above).max(usize::from(room.height == 0));
     let used = body.len().min(room.height.into()) as u16;

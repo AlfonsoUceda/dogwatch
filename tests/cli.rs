@@ -74,6 +74,11 @@ fn lists_agents_and_searches_history() {
     let found = w.stdout(&["history", "flaky", "log"]);
     assert!(found.contains("past") && !found.contains("Upgrade"));
     assert!(w.stdout(&["show", "past"]).contains("[user] Fix the flaky login test"));
+    // Agents are listed with the start of the id of their conversation.
+    let folder = w.dir.path().join("config/projects/p");
+    fs::copy(folder.join("past.jsonl"), folder.join("0a1b2c3d-1111-4111-8111-111111111111.jsonl")).unwrap();
+    assert!(w.stdout(&["show", "0a1b2c3d"]).contains("[user] Fix the flaky login test"));
+    assert!(!w.run(&["show", "0a1b2c3e"]).status.success());
 }
 
 #[test]
