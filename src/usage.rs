@@ -265,7 +265,7 @@ pub fn percent(part: i64, whole: i64) -> String {
 }
 
 /// `claude-opus-5-6` as "Opus 5.6". Names of another shape stay as they are.
-fn model_name(id: &str) -> String {
+pub fn model_name(id: &str) -> String {
     let Some(rest) = id.strip_prefix("claude-") else {
         return if id.is_empty() { "unknown model".into() } else { id.into() };
     };

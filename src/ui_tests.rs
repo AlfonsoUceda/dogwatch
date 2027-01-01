@@ -59,7 +59,7 @@ impl Screen {
                         ),
                     };
                     let line = serde_json::json!({"type": kind, "cwd": cwd, "gitBranch": "main",
-                        "timestamp": at, "message": {"content": content}});
+                        "permissionMode": (*who == "user").then_some("default"), "timestamp": at, "message": {"content": content}});
                     let line = if *who == "assistant" { with_usage(line, id, text) } else { line };
                     format!("{line}\n")
                 })
@@ -139,6 +139,7 @@ impl Screen {
 fn with_usage(mut line: serde_json::Value, session: &str, text: &str) -> serde_json::Value {
     line["message"]["id"] = format!("{session} {text}").into();
     line["message"]["model"] = "claude-opus-5-6".into();
+    line["effort"] = "high".into();
     let size = if session == "refund" { 1000 } else { 250 };
     line["message"]["usage"] = serde_json::json!({"input_tokens": size, "output_tokens": 2 * size,
         "cache_creation_input_tokens": 7 * size, "cache_read_input_tokens": 90 * size});
@@ -172,9 +173,9 @@ fn live_screen_matches_the_design() {
  dogwatch   2 need you   2 working                              3 past sessions
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┱──────────────────────────────────────────────
  NEEDS YOU          p by project ┃ fix-refund-rounding               background
-▌ ! fix-refund-rounding      12m ┃ ~/code/checkout-api · started 14:20
-▌   permission · checkout-api    ┃
-  ! upgrade-postgres-16      41m ┃ you    Refunds are a cent off on split
+▌ ! fix-refund-rounding      12m ┃ ~/code/checkout-api · main · started 14:20
+▌   permission · checkout-api    ┃ Opus 5.6 · high effort · manual mode
+  ! upgrade-postgres-16      41m ┃
     question · infra             ┃        payments. Find out why and fix it.
  WORKING                         ┃
   ● search-index-rebuild      8m ┃ claude Each line is rounded, then the sum is
@@ -1037,7 +1038,7 @@ fn shows_the_pull_request_of_an_agent() {
     s.app.pulls.insert("a6".into(), pull(Stage::Merged, Checks::Passed));
     let text = s.text();
     for expected in [
-        "▌   permission · checkout-api    ┃ #214 Round refunds once · open · checks run…\n▌   #214 open · checks running   ┃\n",
+        "▌   permission · checkout-api    ┃ Opus 5.6 · high effort · manual mode\n▌   #214 open · checks running   ┃ #214 Round refunds once · open · checks run…\n",
         "  ✓ rename-env-vars           3h ┃",
         "    #214 merged                  ┃",
     ] {
@@ -1232,7 +1233,7 @@ fn a_new_agent_shows_its_task_before_the_transcript_does() {
 
 #[test]
 fn enter_reads_on_the_right_and_only_c_opens_claude_code() {
-    let mut s = Screen::new(80, 24, true, true);
+    let mut s = Screen::new(80, 26, true, true);
     let stays = |s: &mut Screen| {
         assert!(matches!(s.press(KeyCode::Enter), Action::None));
         let text = s.text();
@@ -1471,7 +1472,7 @@ fn copied(action: Action) -> String {
 
 #[test]
 fn copies_what_the_mouse_was_dragged_over() {
-    let mut s = Screen::new(80, 24, true, true);
+    let mut s = Screen::new(80, 26, true, true);
     // Across two rows: no list, no speaker and no line break of the wrapping.
     assert_eq!(copied(s.drag("cent off", "Find")), "cent off on split payments. Find");
     s.text();
@@ -1791,4 +1792,46 @@ fn says_what_moving_does_to_a_worktree_and_what_cannot_move() {
     s.press(KeyCode::Char('h'));
     s.press(KeyCode::Char('m'));
     assert!(s.text().contains("Only agents can move"), "{}", s.text());
+}
+
+#[test]
+fn switches_the_mode_of_an_agent() {
+    use crate::modes::{Mode, Switched};
+    let mut s = Screen::new(100, 24, true, true);
+    // While it asks something, the key of Claude Code would approve that.
+    assert!(matches!(s.press(KeyCode::BackTab), Action::None));
+    assert!(s.text().contains("Answer it first") && !s.text().contains("shift+tab mode"));
+
+    let mut agents = s.app.agents.clone();
+    agents[0].waiting_for = None;
+    s.app.set_agents(Ok(agents)).unwrap();
+    s.press(KeyCode::Enter);
+    assert!(s.text().contains("shift+tab mode"));
+    s.press(KeyCode::BackTab);
+    let text = s.text();
+    assert!(text.contains("Mode of fix-refund-rounding") && text.contains("▌ ✓ manual mode"), "{text}");
+    s.press(KeyCode::Enter);
+    assert!(s.text().contains("It is already in manual mode."));
+    s.press(KeyCode::BackTab);
+    s.press(KeyCode::BackTab);
+    s.press(KeyCode::Down);
+    let action = s.press(KeyCode::Enter);
+    let Action::Switch { id, session, to } = action else { panic!("did not switch") };
+    assert_eq!((&*id, &*session, to), ("a1", "refund", Mode::Plan));
+
+    s.app.switched(&session, Switched { mode: Some(Mode::Plan), result: Ok(()) }).unwrap();
+    let text = s.text();
+    assert!(text.contains("high effort · plan mode") && text.contains("Switched to plan mode."), "{text}");
+    let failed = Err(anyhow::anyhow!("Claude Code does not offer auto mode to this agent"));
+    s.app.switched(&session, Switched { mode: Some(Mode::Manual), result: failed }).unwrap();
+    let text = s.text();
+    assert!(text.contains("high effort · manual mode") && text.contains("It is in manual mode: "), "{text}");
+
+    // What was not reported is left out, and a past session has no mode to switch.
+    s.press(KeyCode::Esc);
+    s.press(KeyCode::Down);
+    assert!(!s.text().contains("effort"));
+    s.press(KeyCode::Char('h'));
+    s.press(KeyCode::BackTab);
+    assert!(s.text().contains("Only agents can switch modes."));
 }

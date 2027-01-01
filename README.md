@@ -53,6 +53,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `u` | Show the tokens used, by session or by project |
 | `n` | Start a background agent, from a new prompt, a saved one or a skill; `tab` picks its project |
 | `m` | Move an agent to another project, with its conversation |
+| `shift+tab` | Switch an agent's permission mode, such as plan or accept edits |
 | `p` | Group the agents by project, or by state again |
 | `d` | Show what an agent changed; `←` and `→` step through the files |
 | `o` | Open the agent's pull request in the browser |
@@ -172,6 +173,28 @@ Files never move. What the agent changed stays in the old project, committed or 
   to answer. For a copy, run `claude` there once first.
 
 ![Picking another project for an agent that is done, and telling it there what to do next](docs/move.gif)
+
+## Model, effort and mode
+
+Above each conversation, dogwatch shows the git branch, the model, the effort level and the
+[permission mode](https://code.claude.com/docs/en/permission-modes), as Claude Code last reported
+them. What it did not report is left out.
+
+Press `shift+tab` on an agent to switch its mode: manual, accept edits, plan or auto. It takes about
+a second, uses no tokens, and does not interrupt an agent that is working. The agent keeps the mode
+until you switch it again.
+
+![Switching a working agent from accept edits to plan mode, and another one to auto mode](docs/modes.gif)
+
+- **While an agent waits for your answer**, answer it first.
+- **While it works**, dogwatch refuses a switch that would pass through a mode that allows more, such
+  as from accept edits to manual, which goes through auto. Wait for the agent, or stop it with `x`.
+- **Auto mode** depends on your account and model. dogwatch says so when Claude Code does not offer it.
+- **Bypass permissions** and **don't ask** are shown but cannot be chosen, because Claude Code sets
+  them only at the start of a session.
+
+Claude Code has no command for this, so dogwatch attaches to the agent out of sight and presses the
+same key there.
 
 ## Saved prompts
 
@@ -341,6 +364,7 @@ Unlike the index, the archive can be the only copy of an old session.
 | `src/prompts.rs` | Keeps the saved prompts |
 | `src/projects.rs` | Finds the project that an agent starts in or moves to |
 | `src/relocate.rs` | Moves an agent to another project |
+| `src/modes.rs`, `src/ui_modes.rs` | Read and switch the permission mode of an agent |
 | `src/skills.rs` | Asks Claude Code which skills an agent can start with |
 | `src/usage.rs`, `src/usage_ui.rs` | Add up and draw the usage screen |
 | `src/app.rs` | What the screen shows and what each key does |
