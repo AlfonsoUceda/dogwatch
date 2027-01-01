@@ -216,6 +216,9 @@ pub fn run(command: &mut Command, timeout: Duration) -> Result<Output> {
 pub fn run_with(command: &mut Command, input: &str, timeout: Duration) -> Result<Output> {
     let deadline = Instant::now() + timeout;
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Closing the terminal would end it too, between stopping an agent and starting it again.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(command, 0);
     let mut child = loop {
         match command.spawn() {
             // The program is being written, as in an update or a test. That takes a moment.
