@@ -279,10 +279,10 @@ fn is_injected(text: &str) -> bool {
         .any(|p| text.starts_with(p))
 }
 
-fn describe_tool(block: &Value) -> String {
+pub fn describe_tool(block: &Value) -> String {
     let name = block["name"].as_str().unwrap_or("tool");
     let input = &block["input"];
-    let detail = ["command", "file_path", "pattern", "url", "query", "description"]
+    let detail = ["command", "file_path", "filePath", "path", "pattern", "url", "query", "description"]
         .iter()
         .find_map(|k| input[*k].as_str())
         .unwrap_or("");

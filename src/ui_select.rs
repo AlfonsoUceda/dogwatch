@@ -3,7 +3,6 @@
 use crate::app::App;
 use crate::app::select::Selection;
 use crate::theme::theme;
-use crate::ui::SPEAKER;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -48,8 +47,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
         if let Some(first) = cells.next() {
             let last = cells.next_back().unwrap_or(first);
             let room = area.width as usize;
+            let gutter = app.tool().gutter();
             let (left, right) =
-                ((SPEAKER + first.columns.start).min(room), (SPEAKER + last.columns.end).min(room));
+                ((gutter + first.columns.start).min(room), (gutter + last.columns.end).min(room));
             let cells = Rect { x: area.x + left as u16, width: (right - left) as u16, ..line };
             frame
                 .buffer_mut()

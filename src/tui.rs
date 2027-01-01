@@ -9,15 +9,16 @@ use crate::changes::{self, Changes, Target};
 use crate::clipboard;
 use crate::everywhere;
 use crate::index::{self, Index, Session};
+use crate::lend;
 use crate::modes::{self, Mode, Switched};
 use crate::notify::{self, Channel, Route, Watch};
-use crate::open;
 use crate::prompts;
 use crate::pulls::{self, Pull, Wanted, Watcher};
 use crate::relocate::Moved;
-use crate::remove::{self, Removed};
+use crate::remove::Removed;
 use crate::reply::Answer;
-use crate::skills::{self, Skill};
+use crate::skills::Skill;
+use crate::tool::{Listing, Tool, Tools};
 use crate::ui::{self, View};
 use anyhow::{Context, Result, bail};
 use chrono::Local;
@@ -30,7 +31,7 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 use std::collections::HashMap;
 use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -56,7 +57,7 @@ const TAKE_MOUSE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 
 enum Update {
     /// With the time the listing began, because listings can arrive out of order.
-    Agents(Instant, Result<Vec<Agent>>),
+    Agents(Instant, Listing),
     /// A pass over the transcripts ended; says whether it changed anything.
     Indexed(Result<bool>),
     Archive(Option<archive::Summary>),
@@ -83,14 +84,14 @@ enum Update {
     AskStep(u64, Step),
     Answered(u64, Result<String>),
     Changes(Target, Result<Changes>),
-    Skills(String, Result<Vec<Skill>>),
+    Skills((Tool, String), Result<Vec<Skill>>),
     Pulls(HashMap<String, Pull>),
     BrowserFailed(anyhow::Error),
     /// The text went to the clipboard, or no command could do that.
     Copied(String, bool),
 }
 
-pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Index>) -> Result<()> {
+pub fn run(tools: Tools, alerts: Channel, open_index: impl Fn() -> Result<Index>) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("the interface needs a terminal; see `dogwatch --help` for commands that do not");
     }
@@ -98,7 +99,7 @@ pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Ind
     let here = std::env::current_dir().context("the current directory is gone")?;
     let index = open_index()?;
     let writer = open_index()?;
-    let mut app = App::new(claude.clone(), index, home, here.to_string_lossy().into_owned());
+    let mut app = App::new(tools.clone(), index, home, here.to_string_lossy().into_owned());
     app.prompts = prompts::default_path();
     app.line = Line::open(line::default_folder());
     app.reload()?;
@@ -122,7 +123,7 @@ pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Ind
     let (send, updates) = mpsc::channel();
     let pace = Arc::new(Mutex::new(REFRESH));
     let (hurry, hurried) = mpsc::channel();
-    watch_agents(claude.clone(), send.clone(), paused.clone(), pace.clone(), hurried);
+    watch_agents(tools, send.clone(), paused.clone(), pace.clone(), hurried);
     watch_history(writer, send.clone(), paused.clone());
     let wanted_pulls = Arc::new(Mutex::new(Vec::new()));
     watch_pulls(wanted_pulls.clone(), send.clone(), paused.clone());
@@ -209,7 +210,7 @@ fn pace(unused: Duration, agents: &[Agent]) -> Duration {
 }
 
 fn watch_agents(
-    claude: PathBuf,
+    tools: Tools,
     send: Sender<Update>,
     paused: Arc<AtomicBool>,
     pace: Arc<Mutex<Duration>>,
@@ -221,7 +222,7 @@ fn watch_agents(
             if std::env::current_dir().is_err() {
                 let _ = std::env::set_current_dir(dirs::home_dir().unwrap_or_else(|| "/".into()));
             }
-            if !paused.load(Ordering::Relaxed) && send.send(list_agents(&claude)).is_err() {
+            if !paused.load(Ordering::Relaxed) && send.send(list_agents(&tools)).is_err() {
                 return;
             }
             let wait = pace.lock().map_or(REFRESH, |pace| *pace);
@@ -232,9 +233,9 @@ fn watch_agents(
     });
 }
 
-fn list_agents(claude: &Path) -> Update {
+fn list_agents(tools: &Tools) -> Update {
     let began = Instant::now();
-    Update::Agents(began, agents::list(claude))
+    Update::Agents(began, tools.list())
 }
 
 fn watch_history(mut index: Index, send: Sender<Update>, paused: Arc<AtomicBool>) {
@@ -296,8 +297,8 @@ struct Loop {
     running: Option<Running>,
     /// The changes asked for last. The time is when they came, `None` while git is busy.
     changes: Option<(Target, Option<Instant>)>,
-    /// The folder whose skills were asked for last.
-    skills: Option<String>,
+    /// The tool and the folder whose skills were asked for last.
+    skills: Option<(Tool, String)>,
     /// The agents on screen, for the thread that looks for their pull requests.
     wanted_pulls: Arc<Mutex<Vec<Wanted>>>,
     /// Whether the terminal sends the mouse here instead of selecting text by itself.
@@ -393,8 +394,8 @@ impl Loop {
                         self.changes = Some((target.clone(), Some(Instant::now())));
                         self.app.set_changes(target, result.map_err(|e| format!("{e:#}")));
                     }
-                    Update::Skills(folder, result) => {
-                        self.app.set_skills(folder, result.map_err(|e| format!("{e:#}")));
+                    Update::Skills(of, result) => {
+                        self.app.set_skills(of, result.map_err(|e| format!("{e:#}")));
                     }
                     Update::BrowserFailed(e) => self.app.notice = Some(Notice::error(format!("{e:#}"))),
                     Update::Copied(text, done) => {
@@ -483,45 +484,42 @@ impl Loop {
                         self.app.notice = Some(Notice::ongoing(text));
                     }
                     Action::Quit => return Ok(()),
-                    Action::Stop(id, key) => {
+                    Action::Stop(tool, id, key) => {
                         self.app.notice = Some(Notice::ongoing("Stopping…"));
-                        self.change(move |claude| Update::Stopped(key, agents::stop(claude, &id)));
+                        self.change(move |tools| Update::Stopped(key, tools.stop(tool, &id)));
                     }
                     Action::Remove(of, loss) => {
                         self.app.notice = Some(Notice::ongoing("Removing…"));
-                        self.change(move |claude| {
-                            let result = match loss {
-                                Some(loss) => remove::discard(claude, &of.id, &loss),
-                                None => remove::remove(claude, &of.id, of.transcript.as_deref()),
-                            };
+                        self.change(move |tools| {
+                            let result = tools.remove(&of, loss.as_ref());
                             Update::Removed(of, result)
                         });
                     }
-                    Action::Start(mut command, task) => {
+                    Action::Start(task) => {
                         self.app.notice = Some(Notice::ongoing("Starting…"));
-                        self.change(move |_| {
-                            let result = agents::start(&mut command);
+                        self.change(move |tools| {
+                            let result = tools.start(&task);
                             Update::Started(task, result)
                         });
                     }
                     Action::Move(moving, to) => {
                         self.app.notice = Some(Notice::ongoing("Moving…"));
-                        self.change(move |claude| {
-                            let result = moving.run(claude, &to);
+                        self.change(move |tools| {
+                            let result = tools.run_move(&moving, &to);
                             Update::Moved(moving.session().into(), to, result)
                         });
                     }
                     Action::Logs(id) => {
-                        let (send, claude) = (self.send.clone(), self.app.claude.clone());
+                        let (send, claude) = (self.send.clone(), self.app.tools.claude.clone());
                         thread::spawn(move || {
                             let result = agents::logs(&claude, &id);
                             let _ = send.send(Update::Logs(id, result));
                         });
                     }
-                    Action::Switch { id, session, to } => {
+                    Action::Switch { tool, id, session, to } => {
                         self.app.notice = Some(Notice::ongoing(&format!("Switching to {}…", to.label())));
-                        self.change(move |claude| {
-                            let done = modes::switch(claude, &id, to);
+                        self.change(move |tools| {
+                            let done = tools.switch(tool, &id, to);
                             Update::Switched(session, done)
                         });
                     }
@@ -546,10 +544,10 @@ impl Loop {
                         self.question += 1;
                         self.running = None;
                     }
-                    Action::Open(key, past) => {
+                    Action::Open(tool, key, past) => {
                         self.app.notice = Some(Notice::ongoing("Opening…"));
-                        self.change(move |claude| {
-                            let result = open::prepare(claude, &key, past.as_ref());
+                        self.change(move |tools| {
+                            let result = tools.open(tool, &key, past.as_ref());
                             Update::Opens(key, result)
                         });
                     }
@@ -568,8 +566,8 @@ impl Loop {
     }
 
     fn deliver(&self, answer: Answer, past: Option<Session>) {
-        self.change(move |claude| {
-            let result = answer.send(claude, past.as_ref());
+        self.change(move |tools| {
+            let result = tools.deliver(&answer, past.as_ref());
             Update::Replied(answer, result)
         });
     }
@@ -586,13 +584,13 @@ impl Loop {
     }
 
     /// Does something to an agent on another thread, and lists the agents after it.
-    fn change(&self, work: impl FnOnce(&Path) -> Update + Send + 'static) {
+    fn change(&self, work: impl FnOnce(&Tools) -> Update + Send + 'static) {
         self.jobs.fetch_add(1, Ordering::SeqCst);
-        let (send, claude, jobs) = (self.send.clone(), self.app.claude.clone(), self.jobs.clone());
+        let (send, tools, jobs) = (self.send.clone(), self.app.tools.clone(), self.jobs.clone());
         thread::spawn(move || {
-            let _ = send.send(work(&claude));
+            let _ = send.send(work(&tools));
             jobs.fetch_sub(1, Ordering::SeqCst);
-            let _ = send.send(list_agents(&claude));
+            let _ = send.send(list_agents(&tools));
         });
     }
 
@@ -612,18 +610,19 @@ impl Loop {
         Ok(())
     }
 
-    fn set_agents(&mut self, began: Instant, listed: Result<Vec<Agent>>, alert: bool) -> Result<()> {
+    fn set_agents(&mut self, began: Instant, listed: Listing, alert: bool) -> Result<()> {
         if self.listed_at.is_some_and(|last| began < last) {
             return Ok(());
         }
         self.listed_at = Some(began);
-        if let Ok(agents) = &listed
-            && let Some(text) = self.watch.update(agents, |a| self.app.goes_on(a))
+        // The first listing says where things stand, so all of it has to be there.
+        if (listed.failed.is_empty() || self.watch.has_begun())
+            && let Some(text) = self.watch.update(&listed.agents, |a| self.app.goes_on(a))
             && alert
         {
             self.alert(text)?;
         }
-        self.app.set_agents(listed)?;
+        self.app.set_listing(listed)?;
         if let Ok(mut wanted) = self.wanted_pulls.lock() {
             *wanted = self.app.wanted_pulls()?;
         }
@@ -646,7 +645,7 @@ impl Loop {
     fn ask(&mut self, question: &str, earlier: &[(String, String)]) -> Result<()> {
         self.question += 1;
         let number = self.question;
-        match ask::start(&self.app.claude, &self.app.index.folder, question, earlier) {
+        match ask::start(&self.app.tools.claude, &self.app.index.folder, question, earlier) {
             Ok((running, output)) => {
                 self.running = Some(running);
                 let send = self.send.clone();
@@ -690,12 +689,12 @@ impl Loop {
             return;
         }
         self.skills = wanted.clone();
-        if let Some(folder) = wanted {
+        if let Some((tool, folder)) = wanted {
             let send = self.send.clone();
-            let (claude, neutral) = (self.app.claude.clone(), self.app.index.folder.clone());
+            let (tools, neutral) = (self.app.tools.clone(), self.app.index.folder.clone());
             thread::spawn(move || {
-                let result = skills::list(&claude, &neutral, Path::new(&folder));
-                let _ = send.send(Update::Skills(folder, result));
+                let result = tools.skills(tool, &neutral, Path::new(&folder));
+                let _ = send.send(Update::Skills((tool, folder), result));
             });
         }
     }
@@ -703,8 +702,9 @@ impl Loop {
     /// You may have switched the mode in Claude Code, which reports it only with the next turn.
     fn look_at_mode(&self) {
         let Some(agent) = self.app.current().and_then(|i| i.agent.clone()) else { return };
-        let Some(session) = agent.session_id.clone() else { return };
-        let (send, claude) = (self.send.clone(), self.app.claude.clone());
+        // The others say it at once.
+        let Some(session) = agent.session_id.clone().filter(|_| agent.tool == Tool::Claude) else { return };
+        let (send, claude) = (self.send.clone(), self.app.tools.claude.clone());
         thread::spawn(move || {
             if let Some(mode) = modes::look(&claude, &agent) {
                 let _ = send.send(Update::SawMode(session, mode));
@@ -718,10 +718,12 @@ impl Loop {
         self.take_mouse(false)?;
         let _ = execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
         ratatui::restore();
-        let status = command.status();
+        // A Claude Code that suspends itself can have work that ends with it.
+        let is_claude = command.get_program() == self.app.tools.claude.as_os_str();
+        let status = if is_claude { command.status() } else { lend::run(&mut command) };
         let failed = !matches!(&status, Ok(s) if s.success());
         if let Err(e) = &status {
-            println!("Could not start {}: {e}", self.app.claude.display());
+            println!("Could not start {}: {e}", command.get_program().display());
         }
         if failed && !self.quit.load(Ordering::Relaxed) {
             print!("\r\nPress enter to go back to dogwatch ");
@@ -736,7 +738,7 @@ impl Loop {
         self.paused.store(false, Ordering::Relaxed);
         // You are back at the list, which shows what changed, so no alert.
         let began = Instant::now();
-        let listed = agents::list(&self.app.claude);
+        let listed = self.app.tools.list();
         self.set_agents(began, listed, false)
     }
 }

@@ -7,6 +7,7 @@
 
 use crate::agents::{self, Agent, Phase};
 use crate::reply;
+use crate::tool::Tool;
 use crate::transcript;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ const POLL: Duration = Duration::from_millis(300);
 /// An agent that is to move.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Move {
+    pub tool: Tool,
     id: String,
     session: String,
     cwd: String,
@@ -41,7 +43,7 @@ pub enum Moved {
     Asks,
 }
 
-fn interrupts(agent: &Agent) -> bool {
+pub fn interrupts(agent: &Agent) -> bool {
     agent.phase() == Phase::Working || reply::is_prompt(agent)
 }
 
@@ -52,9 +54,11 @@ impl Move {
         };
         let session = agent.session_id.clone().context("It has no conversation to move.")?;
         let by_path = || transcript::without_worktree(&agent.cwd) != agent.cwd;
-        let copy = transcript.and_then(transcript::in_worktree).unwrap_or_else(by_path);
+        // Only Claude Code goes back to a worktree.
+        let copy = agent.tool == Tool::Claude
+            && transcript.and_then(transcript::in_worktree).unwrap_or_else(by_path);
         let (cwd, name) = (agent.cwd.clone(), agent.name.clone());
-        Ok(Move { id, session, cwd, copy, interrupts: interrupts(agent), name })
+        Ok(Move { tool: agent.tool, id, session, cwd, copy, interrupts: interrupts(agent), name })
     }
 
     pub fn session(&self) -> &str {

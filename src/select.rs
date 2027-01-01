@@ -7,7 +7,6 @@ use super::{Action, App, Dialog};
 use crate::index::Message;
 use crate::markdown;
 use crate::transcript::Role;
-use crate::ui::SPEAKER;
 use anyhow::Result;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
@@ -488,10 +487,10 @@ impl App {
         };
         let place = |at: usize| Place { message: row.message, at };
         let (start, end) = (place(row.text.start), place(row.text.end));
-        let Some(column) = (x as usize).checked_sub(area.x as usize + SPEAKER) else {
+        let Some(column) = (x as usize).checked_sub(area.x as usize + self.tool().gutter()) else {
             return Some((start, start));
         };
-        if row.cut && column + SPEAKER + 1 >= area.width as usize {
+        if row.cut && column + self.tool().gutter() + 1 >= area.width as usize {
             return Some((end, end));
         }
         // On a border or the sign of a list, that is the character before it.

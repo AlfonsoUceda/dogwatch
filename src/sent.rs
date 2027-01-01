@@ -37,7 +37,7 @@ impl Sent {
         }
         // A new question from the agent matters more than what was sent before it.
         let asks_again = agent.is_some_and(|a| match &self.request {
-            Some(answered) => a.request.as_ref().is_some_and(|r| r != answered),
+            Some(answered) => a.request.as_ref().is_some_and(|r| !r.is_same(answered)),
             None => reply::is_prompt(a),
         });
         if asks_again {
@@ -119,10 +119,10 @@ impl App {
         let sent = self.sent_here()?;
         let text = sent.text.clone()?;
         let arrived = self.preview.messages.iter().any(|m| m.id > sent.after && m.role == Role::User);
-        (!arrived).then_some(Message { id: i64::MAX, role: Role::User, text })
+        (!arrived).then_some(Message { id: i64::MAX, role: Role::User, text, tool: self.tool() })
     }
 
-    /// What the end of the conversation waits for, while it is Claude's turn.
+    /// What the end of the conversation waits for, while it is the agent's turn.
     pub fn progress(&self) -> Option<&'static str> {
         match self.sent_here() {
             Some(sent) if sent.delivered.is_none() => Some("Sending…"),

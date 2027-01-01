@@ -1,4 +1,5 @@
-//! Answers an agent without opening it, in the two ways that Claude Code documents.
+//! Answers an agent without opening it. For Claude Code, this is in the two ways that it documents.
+//! For OpenCode and Codex, `tool.rs` passes the same answers on to their background programs.
 //!
 //! Permission prompts and questions with choices are answered by a `PermissionRequest` hook,
 //! which dogwatch gives to the agents it starts, and with `everywhere.rs` to all others too.
@@ -13,6 +14,7 @@ use crate::agents::{self, Agent, Phase};
 use crate::app::edit;
 use crate::archive::{create_private, create_private_dir};
 use crate::index::{Message, Session};
+use crate::tool::{Tool, is_ready};
 use crate::transcript::Call;
 use anyhow::{Context, Result, bail};
 use ratatui::crossterm::event::KeyCode;
@@ -30,10 +32,46 @@ const POLL: Duration = Duration::from_millis(200);
 /// How long the hook waits for you, in seconds. Claude Code's own prompt stays after that.
 const PATIENCE: u32 = 7 * 86400;
 
-/// What an agent asks through the hook.
+/// Who asks, and how the answer gets there.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum From {
+    /// The hook of Claude Code, through the file of the request.
+    #[default]
+    Hook,
+    OpenCode {
+        /// The session that asks, which can be a subagent.
+        session: String,
+        id: String,
+        /// The name of each question, and whether it takes several answers.
+        keys: Vec<(String, bool)>,
+    },
+    Codex {
+        /// The thread that asks, which can be a subagent.
+        thread: String,
+        turn: String,
+        /// The call that it is about.
+        item: String,
+        /// The number that the daemon waits for. It is another one for each connection.
+        number: Value,
+        /// The name of each question.
+        keys: Vec<String>,
+    },
+}
+
+/// What you decided about a request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Decision {
+    Allow,
+    /// With what you said about it.
+    Deny(Option<String>),
+    /// For each question, what you picked and typed.
+    Answers(Vec<Vec<String>>),
+}
+
+/// What an agent asks.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Request {
-    session_id: String,
+    pub session_id: String,
     pub tool_name: String,
     #[serde(default)]
     pub tool_input: Value,
@@ -46,6 +84,40 @@ pub struct Request {
     file: PathBuf,
     #[serde(skip, default = "SystemTime::now")]
     asked: SystemTime,
+    #[serde(skip)]
+    pub from: From,
+    /// What its tool calls it, if that is another name than `tool_name`.
+    #[serde(skip)]
+    call: Option<String>,
+}
+
+impl Request {
+    /// What an agent of another tool asks, in the words of Claude Code.
+    pub fn new(session: &str, from: From, call: &str, name: &str, input: Value) -> Request {
+        Request {
+            session_id: session.into(),
+            tool_name: name.into(),
+            tool_input: input,
+            transcript_path: PathBuf::new(),
+            agent_id: None,
+            file: PathBuf::new(),
+            asked: SystemTime::UNIX_EPOCH,
+            from,
+            call: Some(call.into()),
+        }
+    }
+
+    /// Whether it is what the same agent asked before. Looking again can give it another number.
+    pub fn is_same(&self, other: &Request) -> bool {
+        let without_number = |r: &Request| {
+            let mut r = r.clone();
+            if let From::Codex { number, .. } = &mut r.from {
+                *number = Value::Null;
+            }
+            r
+        };
+        without_number(self) == without_number(other)
+    }
 }
 
 fn folder() -> Option<PathBuf> {
@@ -183,7 +255,7 @@ pub enum Kind {
     },
     Choices {
         questions: Vec<Question>,
-        answers: Vec<String>,
+        answers: Vec<Vec<String>>,
         picked: BTreeSet<usize>,
     },
     /// A message to an agent that ended its turn.
@@ -200,6 +272,7 @@ pub struct Reply {
     pub waited: bool,
     /// Why it would wait in line now, if it would.
     pub waits: Option<&'static str>,
+    tool: Tool,
     /// Whether it answers what the agent asked.
     asked: bool,
     /// The agent, or `None` for a past session and for an agent in another terminal.
@@ -226,6 +299,7 @@ pub enum Next {
 
 /// An answer on its way to an agent.
 pub struct Answer {
+    pub tool: Tool,
     pub session: String,
     /// What you typed, to give it back if it cannot be delivered.
     pub typed: String,
@@ -235,7 +309,7 @@ pub struct Answer {
 
 /// What an agent has to be doing for a message to go to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum When {
+pub enum When {
     /// Anything but working: it asked for this.
     Asked,
     /// Nothing, and waiting for nothing.
@@ -257,7 +331,7 @@ impl std::fmt::Display for Busy {
 impl std::error::Error for Busy {}
 
 enum To {
-    Hook { request: Request, output: Value },
+    Request { request: Box<Request>, decision: Decision },
     Agent { id: String },
     Past,
 }
@@ -296,7 +370,7 @@ impl Reply {
             bail!("It has no conversation to continue.");
         };
         if asked && !can_answer(agent) {
-            bail!("Only Claude Code can show what it asks. Press c to open it.");
+            bail!("Only {} can show what it asks. Press c to open it.", agent.tool.name());
         }
         let request = agent.request.clone().filter(|_| is_prompt(agent));
         let kind = match &request {
@@ -305,14 +379,16 @@ impl Reply {
                 let questions: Vec<Question> =
                     serde_json::from_value(r.tool_input["questions"].clone()).unwrap_or_default();
                 if questions.is_empty() {
-                    bail!("dogwatch can't read this question. Press c to open Claude Code.");
+                    bail!("dogwatch can't read this question. Press c to open {}.", agent.tool.name());
                 }
                 Kind::Choices { questions, answers: Vec::new(), picked: BTreeSet::new() }
             }
             Some(_) => Kind::Permission { refusing: false },
         };
         // The request shows what the last tool is about to do, and in full.
-        let pending = |r: &Request| earlier.last().is_some_and(|m| m.is_call_of(&r.tool_name));
+        let pending = |r: &Request| {
+            earlier.last().is_some_and(|m| m.is_call_of(r.call.as_ref().unwrap_or(&r.tool_name)))
+        };
         if request.as_ref().is_some_and(pending) {
             earlier.pop();
         }
@@ -323,6 +399,7 @@ impl Reply {
             text: String::new(),
             waited: false,
             waits: None,
+            tool: agent.tool,
             asked,
             id: agent.id.clone(),
             session: session.clone(),
@@ -345,6 +422,7 @@ impl Reply {
             text: String::new(),
             waited: false,
             waits: None,
+            tool: session.tool,
             asked: false,
             id: None,
             session: session.id.clone(),
@@ -398,14 +476,13 @@ impl Reply {
             Kind::Permission { refusing: refusing @ false } => match code {
                 // Nothing is allowed before all of it was on screen.
                 KeyCode::Char('y') if !ctrl && self.below == 0 => {
-                    return self.decide(json!({"behavior": "allow"}));
+                    return self.decide(Decision::Allow);
                 }
                 KeyCode::Char('n') if !ctrl => *refusing = true,
                 _ => {}
             },
             Kind::Permission { .. } if code == KeyCode::Enter => {
-                let why = if typed.is_empty() { "The user said no to this." } else { &typed };
-                return self.decide(json!({"behavior": "deny", "message": why}));
+                return self.decide(Decision::Deny((!typed.is_empty()).then_some(typed)));
             }
             Kind::Choices { questions, answers, picked } => {
                 let question = &questions[answers.len()];
@@ -417,22 +494,15 @@ impl Reply {
                         if answer.is_empty() {
                             return Next::Stay;
                         }
-                        answers.push(answer.join(", "));
+                        answers.push(answer);
                         picked.clear();
                         (self.top, self.below) = (None, 0);
                         if answers.len() < questions.len() {
                             self.text.clear();
                             return Next::Stay;
                         }
-                        let answers: serde_json::Map<String, Value> = questions
-                            .iter()
-                            .map(|q| q.question.clone())
-                            .zip(answers.drain(..).map(Value::from))
-                            .collect();
-                        let Some(request) = &self.request else { return Next::Close };
-                        let mut input = request.tool_input.clone();
-                        input["answers"] = answers.into();
-                        return self.decide(json!({"behavior": "allow", "updatedInput": input}));
+                        let answers = std::mem::take(answers);
+                        return self.decide(Decision::Answers(answers));
                     }
                     KeyCode::Char(c) if !ctrl && self.text.is_empty() => {
                         let number = c.to_digit(10).map_or(0, |n| n as usize);
@@ -459,7 +529,7 @@ impl Reply {
                     let to = self.id.clone().map_or(To::Past, |id| To::Agent { id });
                     let when = if self.asked { When::Asked } else { When::Free };
                     let session = self.session.clone();
-                    return Next::Send(Box::new(Answer { session, typed, to, when }));
+                    return Next::Send(Box::new(Answer { tool: self.tool, session, typed, to, when }));
                 }
             }
             _ => {
@@ -469,13 +539,11 @@ impl Reply {
         Next::Stay
     }
 
-    fn decide(&self, decision: Value) -> Next {
+    fn decide(&self, decision: Decision) -> Next {
         let Some(request) = self.request.clone() else { return Next::Close };
-        let output =
-            json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}});
-        let to = To::Hook { request, output };
+        let to = To::Request { request: Box::new(request), decision };
         let (session, typed) = (self.session.clone(), self.text.clone());
-        Next::Send(Box::new(Answer { session, typed, to, when: When::Asked }))
+        Next::Send(Box::new(Answer { tool: self.tool, session, typed, to, when: When::Asked }))
     }
 }
 
@@ -483,12 +551,12 @@ impl Answer {
     /// A message of its own, or `None` if the agent cannot get one from here.
     pub fn message(agent: &Agent, typed: String) -> Option<Answer> {
         let (id, session) = (agent.id.clone()?, agent.session_id.clone()?);
-        Some(Answer { session, typed, to: To::Agent { id }, when: When::Free })
+        Some(Answer { tool: agent.tool, session, typed, to: To::Agent { id }, when: When::Free })
     }
 
     /// A message that continues a past session.
-    pub fn past(session: String, typed: String) -> Answer {
-        Answer { session, typed, to: To::Past, when: When::Free }
+    pub fn past(tool: Tool, session: String, typed: String) -> Answer {
+        Answer { tool, session, typed, to: To::Past, when: When::Free }
     }
 
     /// The same message, to be sent only if the agent has finished.
@@ -506,10 +574,10 @@ impl Answer {
         self.when == When::Asked
     }
 
-    /// Delivers the answer. Takes up to a few seconds.
+    /// Delivers the answer to Claude Code. Takes up to a few seconds.
     pub fn send(&self, claude: &Path, past: Option<&Session>) -> Result<()> {
         match &self.to {
-            To::Hook { request, output } => pass_on(request, output),
+            To::Request { request, decision } => pass_on(request, &decision.for_hook(request)),
             To::Agent { id } => self.prompt(claude, id),
             To::Past => self.revive(claude, past.context("the session is gone")?),
         }
@@ -518,9 +586,25 @@ impl Answer {
     /// The request that it answers, if it is not a message of its own.
     pub fn request(&self) -> Option<&Request> {
         match &self.to {
-            To::Hook { request, .. } => Some(request),
+            To::Request { request, .. } => Some(request),
             _ => None,
         }
+    }
+
+    /// The request that it answers, with the answer.
+    pub fn decision(&self) -> Option<(&Request, &Decision)> {
+        match &self.to {
+            To::Request { request, decision } => Some((request, decision)),
+            _ => None,
+        }
+    }
+
+    /// Whether the agent can take the message at this moment.
+    pub fn check(&self, agent: &Agent) -> Result<()> {
+        if !is_ready(self.when, agent) || is_prompt(agent) {
+            bail!(Busy);
+        }
+        check_folder(&agent.cwd)
     }
 
     /// Whether it continues a session that is no agent yet.
@@ -541,15 +625,7 @@ impl Answer {
         // The list on screen can be seconds old, and stopping must not interrupt any work.
         let agents = agents::list(claude)?;
         let agent = agents.iter().find(|a| a.id.as_deref() == Some(id)).context("the agent is gone")?;
-        let ready = match self.when {
-            When::Asked => agent.phase() != Phase::Working,
-            When::Free => !matches!(agent.phase(), Phase::Working | Phase::NeedsInput),
-            When::Done => agent.phase() == Phase::Done,
-        };
-        if !ready || is_prompt(agent) {
-            bail!(Busy);
-        }
-        check_folder(&agent.cwd)?;
+        self.check(agent)?;
         // Claude Code continues a running session in a copy, and a stopped one in place.
         if agent.is_running() {
             agents::stop_to_resume(claude, id)?;
@@ -566,6 +642,29 @@ impl Answer {
         let mut resume = Command::new(claude);
         resume.args(["--resume", &self.session, "--bg", "--", &self.typed]).current_dir(cwd);
         agents::start(&mut resume)
+    }
+}
+
+impl Decision {
+    /// What the hook passes on to Claude Code.
+    fn for_hook(&self, request: &Request) -> Value {
+        let decision = match self {
+            Decision::Allow => json!({"behavior": "allow"}),
+            Decision::Deny(why) => {
+                let why = why.as_deref().unwrap_or("The user said no to this.");
+                json!({"behavior": "deny", "message": why})
+            }
+            Decision::Answers(answers) => {
+                let mut input = request.tool_input.clone();
+                let questions = input["questions"].as_array().into_iter().flatten();
+                let words = questions.map(|q| q["question"].as_str().unwrap_or_default().to_string());
+                let answers: serde_json::Map<String, Value> =
+                    words.zip(answers.iter().map(|a| a.join(", ").into())).collect();
+                input["answers"] = answers.into();
+                json!({"behavior": "allow", "updatedInput": input})
+            }
+        };
+        json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}})
     }
 }
 
@@ -632,6 +731,16 @@ pub fn describe(request: &Request) -> (String, String) {
             let rest = others(input, &["file_path", "old_string", "new_string", "replace_all"]);
             let change = marked("-", field("old_string")) + &marked("+", field("new_string")) + every + &rest;
             (format!("Wants to edit {}", field("file_path")), change)
+        }
+        "Patch" if input["diff"].is_string() => {
+            let files: Vec<&str> =
+                input["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let title = match files.as_slice() {
+                [file] => format!("Wants to change {file}"),
+                files => format!("Wants to change {} files", files.len()),
+            };
+            let rest = others(input, &["files", "diff", "description"]);
+            (title, field("diff").trim_end().to_string() + "\n" + &rest)
         }
         tool => (format!("Wants to use {tool}"), serde_json::to_string_pretty(input).unwrap_or_default()),
     };

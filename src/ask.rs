@@ -1,4 +1,4 @@
-//! Answers a question about past sessions. Claude Code does the thinking, on the user's own
+//! Answers a question about past sessions, also those of other tools. Claude Code does the thinking, on the user's own
 //! sign-in, and can use nothing but the two read-only tools in `history_tools.rs`.
 
 use crate::history_tools::{READ, SEARCH};
@@ -17,7 +17,7 @@ const REMEMBERED: usize = 4;
 const CITE: &str = "[session:";
 
 const INSTRUCTIONS: &str = "\
-You answer the user's questions about their own past Claude Code sessions. Look in the history \
+You answer the user's questions about their own past sessions with coding agents. Look in the history \
 with your tools before you answer, and never answer from memory. Search with a few distinctive \
 words, not the whole question. When nothing fits, try synonyms, file names, error messages, or \
 another language the user may have written in. Read the sessions that look right before you rely \

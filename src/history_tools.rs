@@ -57,7 +57,7 @@ fn tools() -> Value {
     json!([
         {
             "name": SEARCH,
-            "description": "Search the user's past Claude Code sessions, across all their projects. \
+            "description": "Search the user's past sessions with Claude Code, OpenCode and Codex, across all their projects. \
                 Returns the sessions that match the rarest and the most words first, with excerpts. \
                 Words match by prefix, and not every word has to match. \
                 Without a query, returns the newest sessions.",
@@ -71,8 +71,8 @@ fn tools() -> Value {
         },
         {
             "name": READ,
-            "description": "Read the conversation of one past session: what the user and Claude wrote, and \
-                which tools Claude ran. Tool output is not kept. Long sessions come in parts.",
+            "description": "Read the conversation of one past session: what the user and the agent wrote, and \
+                which tools it ran. Tool output is not kept. Long sessions come in parts.",
             "inputSchema": {"type": "object", "properties": {
                 "session": {"type": "string", "description": "Session id, from search_history"},
                 "around": {"type": "integer", "description": "Start just before this message number"},
@@ -120,6 +120,7 @@ fn search(index: &Index, args: &Value) -> Result<String> {
         let at = Local.timestamp_millis_opt(s.updated_at).single();
         let at = at.map(|t| t.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
         writeln!(out, "session {}\n  title: {}\n  directory: {}", s.id, cut(&s.title, 200), s.cwd)?;
+        writeln!(out, "  with: {}", s.tool.name())?;
         if !s.branch.is_empty() {
             writeln!(out, "  branch: {}", s.branch)?;
         }

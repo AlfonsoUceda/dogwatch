@@ -1,5 +1,6 @@
 #!/bin/bash
 # The real dogwatch and the real Claude Code in a home of their own, with a stand-in for the model.
+# OpenCode and Codex are in it too, when you have `opencode` and `codex`.
 #
 # sandbox.sh setup [BINARY]     makes the sandbox and starts the model (default: target/release/dogwatch)
 # sandbox.sh start [VAR=VALUE]  opens dogwatch in a terminal of WIDTH by HEIGHT (100 by 30)
@@ -10,17 +11,18 @@
 # sandbox.sh run COMMAND...     runs a command in the sandbox: run claude agents --json --all
 # sandbox.sh stop               ends everything in the sandbox and deletes it
 #
-# SANDBOX is its folder (/tmp/dogwatch-sandbox) and PORT the port of the model (8899). Give both
-# another value to have a second one. Linux only: `stop` finds the processes in /proc.
+# SANDBOX is its folder (~/.cache/dogwatch-sandbox) and PORT the port of the model (8899). Give both
+# another value to have a second one. Codex refuses to run in /tmp. Linux only: `stop` finds the
+# processes in /proc.
 set -eu
-sandbox=${SANDBOX:-/tmp/dogwatch-sandbox}
+sandbox=${SANDBOX:-$HOME/.cache/dogwatch-sandbox}
 port=${PORT:-8899}
 here=$(cd "$(dirname "$0")" && pwd)
 terminal() { tmux -L "dogwatch-$port" -f /dev/null "$@"; }
 screen() { terminal capture-pane -t app -p; }
 
 inside() {
-    env -i HOME="$sandbox/home" PATH="$sandbox/bin:$(dirname "$(command -v claude)"):/usr/local/bin:/usr/bin:/bin" \
+    env -i HOME="$sandbox/home" PATH="$sandbox/bin:/usr/local/bin:/usr/bin:/bin" \
         TERM=xterm-256color COLORTERM=truecolor LANG=C.UTF-8 IS_SANDBOX=1 \
         ANTHROPIC_BASE_URL="http://127.0.0.1:$port" ANTHROPIC_AUTH_TOKEN=made-up \
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 "$@"
@@ -35,6 +37,9 @@ setup)
     mkdir -p "$sandbox"/{bin,home/.claude,code/shop,code/blog}
     touch "$sandbox/.dogwatch-sandbox"
     ln -s "$binary" "$sandbox/bin/dogwatch"
+    for program in claude opencode codex node; do
+        path=$(command -v "$program") && ln -s "$path" "$sandbox/bin/$program" || true
+    done
     for project in shop blog; do
         git -C "$sandbox/code/$project" init -q -b main
         git -C "$sandbox/code/$project" -c user.name=test -c user.email=test@example.com \
@@ -51,6 +56,27 @@ EOF
     cat > "$sandbox/home/.claude/settings.json" <<EOF
 {"permissions": {"defaultMode": "default"},
  "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:$port", "ANTHROPIC_AUTH_TOKEN": "made-up"}}
+EOF
+    # OpenCode allows nearly everything by itself, so it is told to ask.
+    mkdir -p "$sandbox/home/.config/opencode" "$sandbox/home/.codex"
+    cat > "$sandbox/home/.config/opencode/opencode.json" <<EOF
+{"model": "made-up/model",
+ "permissions": [{"action": "shell", "resource": "*", "effect": "ask"}, {"action": "edit", "resource": "*", "effect": "ask"}],
+ "provider": {"made-up": {"npm": "@ai-sdk/openai-compatible", "models": {"model": {"name": "model"}},
+   "options": {"baseURL": "http://127.0.0.1:$port/v1", "apiKey": "made-up"}}}}
+EOF
+    cat > "$sandbox/home/.codex/config.toml" <<EOF
+model = "made-up"
+model_provider = "made-up"
+approval_policy = "on-request"
+[model_providers.made-up]
+name = "made-up"
+base_url = "http://127.0.0.1:$port/v1"
+wire_api = "responses"
+[projects."$sandbox/code/shop"]
+trust_level = "trusted"
+[projects."$sandbox/code/blog"]
+trust_level = "trusted"
 EOF
     HOME="$sandbox/home" setsid python3 "$here/model.py" "$port" "$sandbox" > "$sandbox/model.err" 2>&1 < /dev/null &
     sleep 1
@@ -99,5 +125,5 @@ stop)
         sleep 1
     done
     rm -rf "$sandbox" ;;
-*) sed -n '2,15s/^# \{0,1\}//p' "$0" ;;
+*) sed -n '2,17s/^# \{0,1\}//p' "$0" ;;
 esac

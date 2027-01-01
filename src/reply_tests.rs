@@ -22,6 +22,8 @@ fn request(tool: &str, input: Value) -> Request {
         agent_id: None,
         file: PathBuf::new(),
         asked: SystemTime::UNIX_EPOCH,
+        from: From::Hook,
+        call: None,
     }
 }
 
@@ -45,7 +47,9 @@ fn press(reply: &mut Reply, keys: &str) -> Option<Answer> {
 
 fn decision(answer: Option<Answer>) -> Value {
     match answer.expect("nothing was sent").to {
-        To::Hook { output, .. } => output["hookSpecificOutput"]["decision"].clone(),
+        To::Request { request, decision } => {
+            decision.for_hook(&request)["hookSpecificOutput"]["decision"].clone()
+        }
         _ => panic!("went to the agent"),
     }
 }
@@ -292,6 +296,7 @@ fn a_past_session_continues_in_the_background_once() {
     };
     let past = Session {
         row: 1,
+        tool: Default::default(),
         id: "s1".into(),
         cwd: dir.path().to_string_lossy().into_owned(),
         branch: String::new(),

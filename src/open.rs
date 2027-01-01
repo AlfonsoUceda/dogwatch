@@ -71,6 +71,7 @@ mod tests {
             branch: String::new(),
             title: String::new(),
             updated_at: 0,
+            tool: Default::default(),
         }
     }
 

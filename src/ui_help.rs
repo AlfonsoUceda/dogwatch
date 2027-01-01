@@ -17,14 +17,14 @@ const AGENTS: Keys = (
     "Agents",
     &[
         ("r", "answer, or write to it"),
-        ("c", "Claude Code, ctrl+z returns"),
+        ("c", "open it, ctrl+z returns"),
         ("d", "what it changed, ←→ by file"),
         ("o", "its pull request"),
         ("l", "its logs"),
         ("x", "stop it, or remove it after"),
         ("m", "move it to another project"),
         ("shift+tab", "its permission mode"),
-        ("n", "new; tab project, / skills"),
+        ("n", "new; shift+tab tool, / skills"),
     ],
 );
 const CONVERSATION: Keys = (

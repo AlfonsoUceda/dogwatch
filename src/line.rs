@@ -179,7 +179,10 @@ impl App {
                 Some(answer) => answer,
                 None => return self.fail("It is open in another terminal. Write to it there.".into()),
             },
-            None => Answer::past(key.to_string(), text),
+            None => {
+                let session = self.index.by_id(key).ok().flatten();
+                Answer::past(session.map(|s| s.tool).unwrap_or_default(), key.to_string(), text)
+            }
         };
         self.send(answer)
     }
@@ -348,12 +351,12 @@ impl App {
         let failed = self.line.get(&item.key).and_then(|w| w.failed.as_ref());
         let why = match (failed, phase) {
             (Some(e), _) => format!("Not sent: {e}. Press r to try again."),
-            (_, Some(Phase::Working)) => "Sent when Claude finishes. Press r to change it.".into(),
+            (_, Some(Phase::Working)) => "Sent when it finishes. Press r to change it.".into(),
             (_, Some(Phase::Done)) => "Sent in a moment. Press r to change it.".into(),
-            (_, Some(Phase::NeedsInput)) => "Waits until Claude has your answer and finishes.".into(),
+            (_, Some(Phase::NeedsInput)) => "Waits until it has your answer and finishes.".into(),
             _ => "Not sent yet. Press r to send it.".into(),
         };
-        Some((Message { id: i64::MAX, role: Role::User, text }, why))
+        Some((Message { id: i64::MAX, role: Role::User, text, tool: self.tool() }, why))
     }
 
     /// Lets the dialog say why what you type would wait.

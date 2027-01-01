@@ -1,7 +1,8 @@
-//! SQLite index over the transcripts. It is a cache: it can be deleted at any time, and
+//! SQLite index over the transcripts of Claude Code and the conversations of the other tools. It is a cache: it can be deleted at any time, and
 //! a session leaves it when neither Claude Code nor the archive has the transcript.
 
 use crate::archive::{self, Archive};
+use crate::tool::{Tool, Tools};
 use crate::transcript::{self, Role, Settings, Tokens, Usage};
 use crate::usage::Used;
 use anyhow::{Context, Result};
@@ -21,7 +22,14 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 3;
+/// The files of Codex.
+#[path = "rollout.rs"]
+mod rollout;
+/// The sessions of OpenCode, which come from its server.
+#[path = "index_told.rs"]
+mod told;
+
+const SCHEMA_VERSION: i64 = 4;
 /// Most messages loaded into the preview at once.
 pub const PREVIEW_LIMIT: i64 = 1500;
 
@@ -38,6 +46,9 @@ pub struct Index {
     pub folder: PathBuf,
     projects: PathBuf,
     archive: Option<Archive>,
+    /// The other tools with a history.
+    tools: Option<Tools>,
+    told: told::Told,
     searched: Last<String, Vec<Session>>,
     counted: Last<String, HashMap<i64, usize>>,
     matched: Last<(i64, String), Vec<i64>>,
@@ -77,6 +88,7 @@ pub struct Session {
     pub branch: String,
     pub title: String,
     pub updated_at: i64,
+    pub tool: Tool,
 }
 
 impl Session {
@@ -95,6 +107,8 @@ pub struct Message {
     pub id: i64,
     pub role: Role,
     pub text: String,
+    /// The tool of the conversation, which has a name of its own in it.
+    pub tool: Tool,
 }
 
 impl Message {
@@ -146,7 +160,8 @@ impl Index {
                    cwd TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '',
                    title TEXT NOT NULL DEFAULT '', prompt TEXT NOT NULL DEFAULT '',
                    model TEXT, effort TEXT, mode TEXT,
-                   updated_at INTEGER NOT NULL DEFAULT 0, offset INTEGER NOT NULL DEFAULT 0);
+                   updated_at INTEGER NOT NULL DEFAULT 0, offset INTEGER NOT NULL DEFAULT 0,
+                   tool TEXT NOT NULL DEFAULT 'claude', mark TEXT NOT NULL DEFAULT '');
                  CREATE INDEX sessions_id ON sessions(id);
                  CREATE TABLE messages(
                    id INTEGER PRIMARY KEY, session INTEGER NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL);
@@ -176,6 +191,8 @@ impl Index {
             folder,
             projects: projects.to_path_buf(),
             archive: None,
+            tools: None,
+            told: told::Told::default(),
             searched: Last::default(),
             counted: Last::default(),
             matched: Last::default(),
@@ -184,6 +201,11 @@ impl Index {
 
     pub fn with_archive(self, archive: Archive) -> Index {
         Index { archive: Some(archive), ..self }
+    }
+
+    /// Reads the history of the other tools too.
+    pub fn with_tools(self, tools: Tools) -> Index {
+        Index { tools: Some(tools), ..self }
     }
 
     /// Brings the index up to date, reading only what was appended since last time.
@@ -200,35 +222,51 @@ impl Index {
         let mut present: HashSet<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         let archived: Vec<PathBuf> =
             archived.into_iter().filter(|p| present.insert(p.to_string_lossy().into_owned())).collect();
-        let total = files.len() + archived.len();
+        let rollouts = self.rollouts();
+        present.extend(rollouts.iter().map(|(p, _)| p.to_string_lossy().into_owned()));
+        let total = files.len() + archived.len() + rollouts.len();
         let mut changed = false;
         for (done, path) in files.iter().enumerate() {
             on_read(done, total);
-            changed |= readable(self.update(path))?;
+            changed |= readable(self.update(path, Tool::Claude))?;
             for agent in subagents(path) {
-                changed |= readable(self.update_subagent(path, &agent))?;
+                changed |= readable(self.update_subagent(path, &agent, Tool::Claude))?;
             }
         }
         for (done, path) in archived.iter().enumerate() {
             on_read(files.len() + done, total);
             changed |= readable(self.update_archived(path))?;
         }
+        let before = files.len() + archived.len();
+        for (done, (path, parent)) in rollouts.iter().enumerate() {
+            on_read(before + done, total);
+            changed |= readable(match parent {
+                None => self.update(path, Tool::Codex),
+                Some(parent) => self.update_subagent(parent, path, Tool::Codex),
+            })?;
+        }
+        changed |= self.refresh_told()?;
         let known: Vec<(i64, String)> = {
-            let mut q = self.db.prepare("SELECT row, path FROM sessions")?;
+            // OpenCode has no files, and says by itself what it no longer has.
+            let mut q = self.db.prepare("SELECT row, path FROM sessions WHERE tool <> 'opencode'")?;
             q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
         };
         for (row, path) in known {
             if !present.contains(&path) {
-                let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.execute("DELETE FROM messages WHERE session = ?", [row])?;
-                tx.execute("DELETE FROM usage WHERE session = ?", [row])?;
-                tx.execute("DELETE FROM agent_files WHERE session = ?", [row])?;
-                tx.execute("DELETE FROM sessions WHERE row = ?", [row])?;
-                tx.commit()?;
+                self.forget(row)?;
                 changed = true;
             }
         }
         Ok(changed)
+    }
+
+    fn forget(&mut self, row: i64) -> Result<()> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM messages WHERE session = ?", [row])?;
+        tx.execute("DELETE FROM usage WHERE session = ?", [row])?;
+        tx.execute("DELETE FROM agent_files WHERE session = ?", [row])?;
+        tx.execute("DELETE FROM sessions WHERE row = ?", [row])?;
+        Ok(tx.commit()?)
     }
 
     /// Saves transcripts to the archive, if it is on. One that cannot be saved does not
@@ -281,24 +319,31 @@ impl Index {
 
     /// Whether only the archive still has this session.
     pub fn is_archived(&self, session: i64) -> Result<bool> {
-        Ok(!self.transcript(session)?.exists())
+        Ok(self.tool(session)? == Tool::Claude && !self.transcript(session)?.exists())
     }
 
     /// Makes sure that Claude Code has the transcript of a session that it is to resume.
     pub fn restore(&self, session: i64) -> Result<()> {
         match &self.archive {
+            _ if self.tool(session)? != Tool::Claude => Ok(()),
             Some(archive) => archive.restore(&self.transcript(session)?),
             None => Ok(()),
         }
     }
 
-    fn update(&mut self, path: &Path) -> Result<bool> {
+    fn tool(&self, session: i64) -> Result<Tool> {
+        let sql = "SELECT tool FROM sessions WHERE row = ?";
+        let tool: String = self.db.query_row(sql, [session], |r| r.get(0))?;
+        Ok(Tool::parse(&tool))
+    }
+
+    fn update(&mut self, path: &Path, tool: Tool) -> Result<bool> {
         let mut file = File::open(path)?;
         let size = file.metadata()?.len() as i64;
         if stored(&self.db, path)?.is_some_and(|(_, offset)| offset == size) {
             return Ok(false);
         }
-        self.read(path, size, |offset| {
+        self.read(path, tool, size, |offset| {
             file.seek(SeekFrom::Start(offset))?;
             Ok(file)
         })
@@ -311,7 +356,7 @@ impl Index {
         }
         let Some(archive) = &self.archive else { return Ok(false) };
         let mut copy = archive.read(path)?;
-        self.read(path, i64::MAX, |offset| {
+        self.read(path, Tool::Claude, i64::MAX, |offset| {
             io::copy(&mut copy.by_ref().take(offset), &mut io::sink())?;
             Ok(copy)
         })
@@ -321,6 +366,7 @@ impl Index {
     fn read<R: Read>(
         &mut self,
         path: &Path,
+        tool: Tool,
         size: i64,
         from: impl FnOnce(u64) -> io::Result<R>,
     ) -> Result<bool> {
@@ -331,8 +377,10 @@ impl Index {
         let (row, mut offset) = match stored(&tx, path)? {
             Some(found) => found,
             None => {
-                let id = path.file_stem().unwrap_or_default().to_string_lossy();
-                tx.execute("INSERT INTO sessions(path, id) VALUES (?, ?)", params![key, id])?;
+                let name = path.file_stem().unwrap_or_default().to_string_lossy();
+                let id = if tool == Tool::Codex { rollout::id(&name) } else { &name };
+                let sql = "INSERT INTO sessions(path, id, tool) VALUES (?, ?, ?)";
+                tx.execute(sql, params![key, id, tool.id()])?;
                 (tx.last_insert_rowid(), 0)
             }
         };
@@ -353,6 +401,7 @@ impl Index {
         let mut reader = BufReader::new(from(offset as u64)?);
         let mut line = Vec::new();
         let mut facts = Facts::read(&tx, row)?;
+        let parse = parser(tool);
         let (mut waiting, mut waiting_bytes) = (Vec::new(), 0);
         loop {
             line.clear();
@@ -362,11 +411,13 @@ impl Index {
                 break;
             }
             offset += n as i64;
-            let Some(entry) = transcript::parse_line(&text_of(&line)) else { continue };
+            let Some(mut entry) = parse(&text_of(&line)) else { continue };
             if let Some(cwd) = entry.cwd {
                 // `claude --resume` looks the session up by the folder it was started in,
                 // so prefer the directory that this transcript's folder is named after.
-                if facts.cwd.is_empty() || facts.cwd != cwd && folder_name(&cwd) == folder {
+                // The files of Codex are in folders by day, and it goes on where it was last.
+                let named = tool == Tool::Codex || folder_name(&cwd) == folder;
+                if facts.cwd.is_empty() || facts.cwd != cwd && named {
                     facts.cwd = cwd;
                 }
             }
@@ -377,7 +428,10 @@ impl Index {
             facts.settings.effort = effort.or(facts.settings.effort);
             facts.settings.mode = mode.or(facts.settings.mode);
             facts.updated_at = facts.updated_at.max(entry.at.unwrap_or(0));
-            if let Some(usage) = &entry.usage {
+            if let Some(usage) = &mut entry.usage {
+                if usage.model.is_empty() {
+                    usage.model = facts.settings.model.clone().unwrap_or_default();
+                }
                 add_usage(&tx, row, entry.at, usage, false)?;
             }
             for (role, text) in entry.messages {
@@ -401,7 +455,7 @@ impl Index {
     }
 
     /// Adds the tokens of a subagent to the session that started it.
-    fn update_subagent(&mut self, session: &Path, path: &Path) -> Result<bool> {
+    fn update_subagent(&mut self, session: &Path, path: &Path, tool: Tool) -> Result<bool> {
         let key = path.to_string_lossy().into_owned();
         let mut file = File::open(path)?;
         let size = file.metadata()?.len() as i64;
@@ -413,10 +467,10 @@ impl Index {
             return Ok(false);
         }
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: i64 =
-            tx.query_row("SELECT row FROM sessions WHERE path = ?", [session.to_string_lossy()], |r| {
-                r.get(0)
-            })?;
+        let sql = "SELECT row FROM sessions WHERE path = ?";
+        let row = tx.query_row(sql, [session.to_string_lossy()], |r| r.get::<_, i64>(0)).optional()?;
+        // It can have been deleted without its subagents.
+        let Some(row) = row else { return Ok(false) };
         // Reading a rewritten file again is harmless: each answer is stored once.
         let start = stored(&tx)?.filter(|offset| *offset <= size).unwrap_or(0);
         let mut offset = start;
@@ -430,7 +484,7 @@ impl Index {
                 break;
             }
             offset += n as i64;
-            let entry = transcript::parse_line(&text_of(&line)).unwrap_or_default();
+            let entry = parser(tool)(&text_of(&line)).unwrap_or_default();
             if let Some(usage) = &entry.usage {
                 add_usage(&tx, row, entry.at, usage, true)?;
             }
@@ -486,7 +540,7 @@ impl Index {
     /// Every session, also those without a conversation to show.
     pub fn sessions(&self) -> Result<Vec<Session>> {
         let mut q = self.db.prepare_cached(
-            "SELECT row, id, cwd, branch, CASE WHEN title <> '' THEN title ELSE prompt END, updated_at
+            "SELECT row, id, cwd, branch, CASE WHEN title <> '' THEN title ELSE prompt END, updated_at, tool
              FROM sessions",
         )?;
         let rows = q.query_map([], session_from_row)?;
@@ -500,7 +554,7 @@ impl Index {
 
     fn find_sessions(&self, query: &str) -> Result<Vec<Session>> {
         let mut sql = String::from(
-            "SELECT row, id, cwd, branch, CASE WHEN title <> '' THEN title ELSE prompt END, updated_at
+            "SELECT row, id, cwd, branch, CASE WHEN title <> '' THEN title ELSE prompt END, updated_at, tool
              FROM sessions WHERE EXISTS (SELECT 1 FROM messages WHERE session = sessions.row)",
         );
         let mut args = Vec::new();
@@ -579,7 +633,7 @@ impl Index {
         Ok(self
             .db
             .query_row(
-                "SELECT row, id, cwd, branch, CASE WHEN title <> '' THEN title ELSE prompt END, updated_at
+                "SELECT row, id, cwd, branch, CASE WHEN title <> '' THEN title ELSE prompt END, updated_at, tool
                  FROM sessions WHERE id = ? ORDER BY updated_at DESC LIMIT 1",
                 [id],
                 session_from_row,
@@ -621,7 +675,9 @@ impl Index {
     pub fn set_mode(&mut self, id: &str, mode: &str) -> Result<()> {
         let Some(session) = self.by_id(id)? else { return Ok(()) };
         // What was written before must not replace it later.
-        self.update(&self.transcript(session.row)?)?;
+        if session.tool != Tool::OpenCode {
+            self.update(&self.transcript(session.row)?, session.tool)?;
+        }
         self.db.execute("UPDATE sessions SET mode = ? WHERE row = ?", params![mode, session.row])?;
         Ok(())
     }
@@ -701,8 +757,9 @@ impl Index {
         let mut q = self.db.prepare_cached(
             "SELECT id, role, text FROM messages WHERE session = ? AND id >= ? ORDER BY id LIMIT ?",
         )?;
+        let tool = self.tool(session).unwrap_or_default();
         let rows = q.query_map(params![session, from, PREVIEW_LIMIT], |r| {
-            Ok(Message { id: r.get(0)?, role: Role::parse(&r.get::<_, String>(1)?), text: r.get(2)? })
+            Ok(Message { id: r.get(0)?, role: Role::parse(&r.get::<_, String>(1)?), text: r.get(2)?, tool })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -743,6 +800,11 @@ pub fn delete(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What reads a line of a file with a conversation.
+fn parser(tool: Tool) -> fn(&str) -> Option<transcript::Entry> {
+    if tool == Tool::Codex { rollout::parse_line } else { transcript::parse_line }
 }
 
 fn stored(db: &Connection, path: &Path) -> rusqlite::Result<Option<(i64, i64)>> {
@@ -846,6 +908,7 @@ fn session_from_row(r: &rusqlite::Row) -> rusqlite::Result<Session> {
         branch: r.get(3)?,
         title: r.get(4)?,
         updated_at: r.get(5)?,
+        tool: Tool::parse(&r.get::<_, String>(6)?),
     })
 }
 
