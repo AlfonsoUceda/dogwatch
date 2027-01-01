@@ -6,6 +6,18 @@ use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::process::Command;
 
+/// Finds out how to open a conversation, by its key in the list. Takes up to half a minute.
+pub fn prepare(claude: &Path, key: &str, past: Option<&Session>) -> Result<Command> {
+    // The list on screen can be seconds old.
+    let agents = agents::list(claude)?;
+    if let Some(agent) = agents.iter().find(|a| a.key() == key) {
+        return attach(claude, agent);
+    }
+    let past = past.context("this agent is no longer there")?;
+    let command = session(claude, past, &agents)?;
+    Ok(in_background(claude, past)?.unwrap_or(command))
+}
+
 pub fn attach(claude: &Path, agent: &Agent) -> Result<Command> {
     let Some(id) = &agent.id else {
         let pid = agent.pid.map(|p| format!(" (pid {p})")).unwrap_or_default();

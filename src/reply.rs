@@ -338,6 +338,11 @@ impl Reply {
         &self.session
     }
 
+    /// Whether it continues a session that is no agent.
+    pub fn is_past(&self) -> bool {
+        self.id.is_none()
+    }
+
     /// Whether what you type is a message of its own, and not an answer.
     pub fn is_message(&self) -> bool {
         matches!(self.kind, Kind::Open) && !self.asked

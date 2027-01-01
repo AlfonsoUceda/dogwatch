@@ -93,7 +93,6 @@ impl Line {
     /// Puts a message in line, in the place of the one that is there. It waits even if that
     /// cannot be saved.
     fn put(&mut self, to: &str, text: &str) -> Result<()> {
-        self.held.remove(to);
         self.waiting.retain(|w| w.to != to);
         let saved = match (self.file(to), &self.folder) {
             (Some(file), Some(folder)) => create_private_dir(folder)
@@ -101,6 +100,8 @@ impl Line {
                 .map(|()| true),
             _ => Ok(false),
         };
+        // Only now, so that no other dogwatch gets the old message in between.
+        self.held.remove(to);
         let is_saved = matches!(saved, Ok(true));
         let (to, text) = (to.to_string(), text.to_string());
         self.waiting.push(Waiting { to, text, done: None, failed: None, saved: is_saved });
@@ -135,7 +136,11 @@ impl Line {
 
     /// Takes a message out of the line for good.
     fn remove(&mut self, to: &str) {
-        if let Some(path) = self.file(to) {
+        // Another message can have come in its place, which was not sent.
+        let same = |path: &PathBuf| {
+            self.get(to).is_none_or(|w| fs::read_to_string(path).is_ok_and(|now| now == w.text))
+        };
+        if let Some(path) = self.file(to).filter(same) {
             let _ = fs::remove_file(path);
         }
         self.held.remove(to);
@@ -189,10 +194,22 @@ impl App {
             return true;
         }
         let key = answer.session.clone();
+        // One that is held is being changed, or is on its way already.
+        let held = self.line.is_held(&key);
+        if !held && self.line.get(&key).is_some() {
+            // Another dogwatch can have sent or changed it, or be sending it now.
+            self.line.refresh();
+            if self.line.get(&key).is_some() && !self.line.hold(&key) {
+                self.keep(&key, &answer.typed);
+                self.fail(
+                    "Not sent: another dogwatch is sending a message to it. Press r to try again.".into(),
+                );
+                return false;
+            }
+        }
         let waits_already = self.line.get(&key).map(|w| w.text.clone());
         let known = waits_already.is_some();
-        // One that is held is being changed, or is on its way already.
-        if let Some(mut first) = waits_already.filter(|_| !self.line.is_held(&key)) {
+        if let Some(mut first) = waits_already.filter(|_| !held) {
             join(&mut first, &answer.typed);
             answer.typed = first;
         }

@@ -307,7 +307,7 @@ still working, the message goes out when it finishes.
 Comments stay with their code when the agent edits the file in the meantime, and tell you if that
 code changed. `enter` on a line with a comment edits it, and leaving it empty removes it. `esc` keeps
 what you typed as not finished, and only finished comments are sent. They last until you quit, and
-dogwatch asks you to press `q` twice if some were not sent.
+dogwatch asks you to press `q` twice if some comments or messages were not sent.
 
 ## Pull requests
 
