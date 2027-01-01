@@ -479,6 +479,46 @@ fn waiting(item: &Item) -> (String, String) {
     }
 }
 
+/// Says below the history whether old sessions are kept, how much they take up, and where they
+/// are. Returns the area that is left for the list.
+fn archive_state(frame: &mut Frame, app: &App, area: Rect) -> Rect {
+    /// Rows that the list keeps, whatever there is to say below it.
+    const LIST: u16 = 10;
+    let Some(archive) = app.archive.as_ref().filter(|_| app.history && app.search.is_none() && !app.asking)
+    else {
+        return area;
+    };
+    let mut state = format!("archive {}", if archive.on { "on" } else { "off" });
+    if archive.on || archive.sessions > 0 {
+        let size = archive.bytes as f64 / 1e6;
+        state += &format!(" · {} · {size:.1} MB", sessions(archive.sessions));
+    }
+    let width = area.width.saturating_sub(2) as usize;
+    let mut lines = vec![state];
+    if let Some(root) = &archive.root {
+        // Whole, over as many lines as it takes, because it is there to be used.
+        let options = textwrap::Options::new(width)
+            .word_separator(textwrap::WordSeparator::AsciiSpace)
+            .word_splitter(textwrap::WordSplitter::NoHyphenation);
+        let path = app.short_path(&root.to_string_lossy());
+        lines.extend(textwrap::wrap(&path, options).into_iter().map(|l| l.into_owned()));
+    }
+    let room = area.height.saturating_sub(LIST + 1) as usize;
+    if lines.len() > room {
+        lines.truncate(1);
+    }
+    if lines.len() > room {
+        return area;
+    }
+    let height = lines.len() as u16;
+    let list = Rect { height: area.height - height - 1, ..area };
+    let below = Rect { x: area.x + 1, y: area.bottom() - height, width: width as u16, height };
+    let lines: Vec<Line> =
+        lines.into_iter().map(|l| Line::from(fit(vec![Span::styled(l, dim())], width))).collect();
+    frame.render_widget(Paragraph::new(lines), below);
+    list
+}
+
 pub fn folder(path: &str) -> String {
     path.trim_end_matches('/').rsplit('/').next().unwrap_or(path).to_string()
 }
@@ -547,6 +587,8 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         let wrapped = textwrap::wrap(error, width - 2);
         rows.extend(wrapped.into_iter().take(4).map(|l| Line::styled(format!(" {l}"), dim())));
     }
+
+    area = archive_state(frame, app, area);
 
     // Where each entry starts, and the rows that say what an agent is doing.
     let mut starts = Vec::new();

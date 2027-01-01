@@ -2,6 +2,7 @@
 
 use crate::agents::{self, Agent};
 use crate::app::{Action, App, Notice, Task, Tone};
+use crate::archive;
 use crate::ask::{self, Running, Step};
 use crate::changes::{self, Changes, Target};
 use crate::clipboard;
@@ -46,6 +47,7 @@ enum Update {
     Agents(Instant, Result<Vec<Agent>>),
     /// A pass over the transcripts ended; says whether it changed anything.
     Indexed(Result<bool>),
+    Archive(Option<archive::Summary>),
     ArchiveFailed(anyhow::Error),
     /// The agent with this key was stopped, or not.
     Stopped(String, Result<()>),
@@ -189,6 +191,7 @@ fn watch_history(mut index: Index, send: Sender<Update>, paused: Arc<AtomicBool>
     thread::spawn(move || {
         loop {
             if !paused.load(Ordering::Relaxed) {
+                let _ = send.send(Update::Archive(index.archive_summary()));
                 if send.send(Update::Indexed(index.refresh())).is_err() {
                     return;
                 }
@@ -274,6 +277,7 @@ impl Loop {
                             self.app.notice = Some(Notice::error(format!("Can't read the history: {e:#}")));
                         }
                     }
+                    Update::Archive(summary) => self.app.archive = summary,
                     Update::ArchiveFailed(e) => {
                         self.app.notice = Some(Notice::error(format!("Can't save to the archive: {e:#}")));
                     }
