@@ -59,6 +59,9 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `tab` | Switch between the list and the conversation; in a search, keep to one project |
 | `?`, `q` | Help, quit. Agents keep running when you quit |
 
+The blue frame is around the side that the keys go to. While that is the right one, the list fades,
+except for the agents that need you.
+
 `enter` works the same on agents, search results, the sources of an answer and the sessions in
 the usage. In those last three, press it first to use `r` and `c` on what you are reading.
 

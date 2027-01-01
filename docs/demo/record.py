@@ -31,6 +31,9 @@ COLS, ROWS = 80, 24
 MINUTE, HOUR, DAY = 60, 3600, 86400
 BACKGROUND, TEXT = "10161f", "d5dde8"
 BAR, KEY = "1a2434", "ffc45c"
+LINES = {"─": (1, 1, 0, 0), "│": (0, 0, 1, 1), "┬": (1, 1, 0, 1), "┴": (1, 1, 1, 0),
+         "━": (2, 2, 0, 0), "┃": (0, 0, 2, 2), "┱": (2, 1, 0, 2), "┹": (2, 1, 2, 0),
+         "┲": (1, 2, 0, 2), "┺": (1, 2, 2, 0)}
 UP, DOWN, RIGHT, LEFT, ESC, NEXT_MATCH, SAVE = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D", "\x1b", "\x0e", "\x13"
 
 # (name, project, started, fields of `claude agents --json`, conversation)
@@ -442,15 +445,20 @@ class Painter:
         w, h, c = self.width, self.height, cell.data
         middle, center = top + h // 2, left + w // 2
         thick = max(1, w // 10)
-        if c in "─┬┴":
-            draw.rectangle((left, middle, left + w - 1, middle + thick - 1), fill=color)
-        if c in "│┬┴":
-            start = middle if c == "┬" else top
-            end = middle if c == "┴" else top + h - 1
-            draw.rectangle((center, start, center + thick - 1, end), fill=color)
+        # Which way a line goes from the middle of its cell: left, right, up and down; 2 is heavy.
+        line = LINES.get(c)
+        if line:
+            x = [(left, center + thick - 1), (center, left + w - 1)]
+            y = [(top, middle + thick - 1), (middle, top + h - 1)]
+            for (start, end), weight in zip(x, line[:2]):
+                if weight:
+                    draw.rectangle((start, middle - thick * (weight - 1), end, middle + thick - 1), fill=color)
+            for (start, end), weight in zip(y, line[2:]):
+                if weight:
+                    draw.rectangle((center - thick * (weight - 1), start, center + thick - 1, end), fill=color)
         elif c == "▌":
             draw.rectangle((left, top, left + w // 2 - 1, top + h - 1), fill=color)
-        elif c.strip() and c != "─":
+        elif c.strip():
             font = self.bold if cell.bold else self.regular
             draw.text((left + w / 2, top + h * 0.76), c, font=font, fill=color, anchor="ms")
 

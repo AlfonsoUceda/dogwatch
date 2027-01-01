@@ -170,28 +170,28 @@ fn live_screen_matches_the_design() {
     let mut s = Screen::new(80, 24, true, true);
     let expected = r#"
  dogwatch   2 need you   2 working                              3 past sessions
-─────────────────────────────────┬──────────────────────────────────────────────
- NEEDS YOU          p by project │ fix-refund-rounding               background
-▌ ! fix-refund-rounding      12m │ ~/code/checkout-api · started 14:20
-▌   permission · checkout-api    │
-  ! upgrade-postgres-16      41m │ you    Refunds are a cent off on split
-    question · infra             │        payments. Find out why and fix it.
- WORKING                         │
-  ● search-index-rebuild      8m │ claude Each line is rounded, then the sum is
- OPEN IN ANOTHER TERMINAL        │        rounded again. I will round once, at
-  ◇ docs-rewrite              1h │        the end.
- FINISHED                        │
-  ✕ import-csv-orders         2h │ tool   Edit  src/refund.rs
-  ✓ rename-env-vars           3h │ tool   Bash  cargo test refund
-                                 │
-                                 │ claude Tests pass. Pushing the branch.
-                                 │
-                                 │ tool   Bash  git push origin fix/refund
-                                 │
-                                 │  ! Waiting for permission
-                                 │  Only Claude Code can show what it asks.
-                                 │  Press c to open it, and ctrl+z to return.
-─────────────────────────────────┴──────────────────────────────────────────────
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┱──────────────────────────────────────────────
+ NEEDS YOU          p by project ┃ fix-refund-rounding               background
+▌ ! fix-refund-rounding      12m ┃ ~/code/checkout-api · started 14:20
+▌   permission · checkout-api    ┃
+  ! upgrade-postgres-16      41m ┃ you    Refunds are a cent off on split
+    question · infra             ┃        payments. Find out why and fix it.
+ WORKING                         ┃
+  ● search-index-rebuild      8m ┃ claude Each line is rounded, then the sum is
+ OPEN IN ANOTHER TERMINAL        ┃        rounded again. I will round once, at
+  ◇ docs-rewrite              1h ┃        the end.
+ FINISHED                        ┃
+  ✕ import-csv-orders         2h ┃ tool   Edit  src/refund.rs
+  ✓ rename-env-vars           3h ┃ tool   Bash  cargo test refund
+                                 ┃
+                                 ┃ claude Tests pass. Pushing the branch.
+                                 ┃
+                                 ┃ tool   Bash  git push origin fix/refund
+                                 ┃
+                                 ┃  ! Waiting for permission
+                                 ┃  Only Claude Code can show what it asks.
+                                 ┃  Press c to open it, and ctrl+z to return.
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┹──────────────────────────────────────────────
  enter read   d diff   x stop   n new   / search   h history   a ask   ? help
 "#
     .trim_start_matches('\n');
@@ -234,7 +234,7 @@ fn groups_agents_by_project() {
 "#
     .trim_start_matches('\n');
     let text = s.text();
-    let list: Vec<&str> = text.lines().skip(2).take(12).map(|l| l.split('│').next().unwrap()).collect();
+    let list: Vec<&str> = text.lines().skip(2).take(12).map(|l| l.split('┃').next().unwrap()).collect();
     let list: String = list.iter().map(|l| format!("{}\n", l.trim_end())).collect();
     assert_eq!(list, expected, "\n{text}");
 
@@ -361,7 +361,7 @@ fn picks_the_project_of_a_new_agent() {
     fs::create_dir_all(format!("{home}/code/brand new")).unwrap();
     let list = |s: &mut Screen| {
         let text = s.text();
-        let right = text.lines().skip(5).map(|l| l.split('│').nth(1).unwrap_or("").trim().to_string());
+        let right = text.lines().skip(5).map(|l| l.split('┃').nth(1).unwrap_or("").trim().to_string());
         right.take_while(|l| !l.is_empty()).collect::<Vec<_>>()
     };
     s.press(KeyCode::Char('n'));
@@ -612,7 +612,7 @@ fn titles_states_in_large_projects() {
     s.press(KeyCode::Char('p'));
     let list = |s: &mut Screen| -> String {
         let text = s.text();
-        let rows = text.lines().skip(2).map(|l| l.split('│').next().unwrap().trim_end());
+        let rows = text.lines().skip(2).map(|l| l.split('┃').next().unwrap().trim_end());
         rows.take_while(|l| !l.is_empty()).map(|l| format!("{l}\n")).collect()
     };
     let expected = r#"
@@ -670,7 +670,7 @@ fn history_has_a_screen_of_its_own() {
 "#
     .trim_start_matches('\n');
     let text = s.text();
-    let list = text.lines().skip(2).take(6).map(|l| l.split('│').next().unwrap().trim_end());
+    let list = text.lines().skip(2).take(6).map(|l| l.split('┃').next().unwrap().trim_end());
     let list: String = list.map(|l| format!("{l}\n")).collect();
     assert_eq!(list, expected, "\n{text}");
     assert!(text.contains("history · 3 sessions") && text.contains("esc agents"), "{text}");
@@ -1002,9 +1002,9 @@ fn shows_the_pull_request_of_an_agent() {
     s.app.pulls.insert("a6".into(), pull(Stage::Merged, Checks::Passed));
     let text = s.text();
     for expected in [
-        "▌   permission · checkout-api    │ #214 Round refunds once · open · checks run…\n▌   #214 open · checks running   │\n",
-        "  ✓ rename-env-vars           3h │",
-        "    #214 merged                  │",
+        "▌   permission · checkout-api    ┃ #214 Round refunds once · open · checks run…\n▌   #214 open · checks running   ┃\n",
+        "  ✓ rename-env-vars           3h ┃",
+        "    #214 merged                  ┃",
     ] {
         assert!(text.contains(expected), "\n{text}");
     }
@@ -1027,7 +1027,7 @@ fn shows_the_pull_request_of_an_agent() {
     assert_eq!(text.lines().last().unwrap(), keys, "\n{text}");
     // Search results stay about the search.
     s.press(KeyCode::Char('/'));
-    assert!(!s.text().lines().any(|l| l.split('│').next().unwrap().contains("#214")));
+    assert!(!s.text().lines().any(|l| l.split('┃').next().unwrap().contains("#214")));
 }
 
 #[test]
@@ -1063,7 +1063,7 @@ fn answers_a_permission_from_the_list() {
 "#
     .trim_start_matches('\n');
     let text = s.text();
-    let pane: Vec<&str> = text.lines().skip(2).take(10).map(|l| l.split('│').nth(1).unwrap()).collect();
+    let pane: Vec<&str> = text.lines().skip(2).take(10).map(|l| l.split('┃').nth(1).unwrap()).collect();
     let pane: String = pane.iter().map(|l| format!("{}\n", l.trim_end())).collect();
     assert_eq!(pane, expected, "\n{text}");
     assert!(matches!(s.press(KeyCode::Char('y')), Action::Reply(..)));
@@ -1106,7 +1106,7 @@ fn an_answer_that_was_not_delivered_can_be_sent_again() {
 
 /// The conversation from a line on, without the list beside it.
 fn from_line(text: &str, start: &str) -> String {
-    let pane = text.lines().filter_map(|l| l.split('│').nth(1)).skip_while(|l| !l.contains(start));
+    let pane = text.lines().filter_map(|l| l.split('┃').nth(1)).skip_while(|l| !l.contains(start));
     pane.map(|l| format!("{}\n", l.trim())).collect()
 }
 
@@ -1478,7 +1478,7 @@ fn chooses_messages_and_lines_with_the_keys() {
     // Skips the tool.
     s.press(KeyCode::Left);
     let text = s.text();
-    assert!(text.contains("│▌claude Two steps") && text.contains("y copy"), "{text}");
+    assert!(text.contains("┃▌claude Two steps") && text.contains("y copy"), "{text}");
     assert_eq!(copied(s.press(KeyCode::Char('y'))), LONG[1].1);
 
     s.press(KeyCode::Char('v'));
@@ -1626,4 +1626,37 @@ fn notices_go_away_on_their_own() {
     // This one waits for its end, however long that takes.
     s.app.notice = Some(Notice::ongoing("Starting…"));
     assert!(after(&mut s, 3600).contains("Starting…"));
+}
+
+#[test]
+fn frames_the_side_that_the_keys_go_to() {
+    let mut s = Screen::new(80, 24, true, true);
+    // The top line on both sides, and the colours of an agent that needs you and its name.
+    let look = |s: &mut Screen| {
+        let text = s.text();
+        let top: Vec<char> = text.lines().nth(1).unwrap().chars().collect();
+        let buffer = s.terminal.backend().buffer();
+        let colour = |x: u16| buffer[(x, 3)].fg;
+        (top[0], top[33], top[79], colour(2), colour(4))
+    };
+    let t = theme();
+    let list = ('━', '┱', '─', t.attention, t.text);
+    let right = ('─', '┲', '━', t.attention, crate::theme::fade(t.text, 40));
+    assert_eq!(look(&mut s), list);
+    s.press(KeyCode::Enter);
+    assert_eq!(look(&mut s), right);
+    s.press(KeyCode::Tab);
+    assert_eq!(look(&mut s), list);
+    // What you type goes to the right side, except for a search.
+    for (key, side) in [('n', right), ('?', right), ('x', list)] {
+        s.press(KeyCode::Char(key));
+        assert_eq!(look(&mut s), side, "{key}");
+        s.press(KeyCode::Esc);
+        assert_eq!(look(&mut s), list, "after {key}");
+    }
+    s.press(KeyCode::Char('a'));
+    assert_eq!(look(&mut s).1, '┲');
+    s.press(KeyCode::Esc);
+    s.press(KeyCode::Char('/'));
+    assert_eq!(look(&mut s).1, '┱');
 }

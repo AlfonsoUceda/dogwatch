@@ -21,6 +21,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[path = "ui_changes.rs"]
 mod changes;
+#[path = "ui_focus.rs"]
+mod focus;
 #[path = "ui_projects.rs"]
 mod projects;
 #[path = "ui_reply.rs"]
@@ -119,17 +121,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, view: &mut View) {
         } else {
             list(frame, app, view, pane);
         }
-        for y in 1..h - 1 {
-            let joint = if y == 1 {
-                "┬"
-            } else if y == h - 2 {
-                "┴"
-            } else {
-                "│"
-            };
-            frame.render_widget(Span::styled(joint, rule), Rect::new(left, y, 1, 1));
-        }
         right(frame, app, view, Rect::new(left + 2, body.y, w - left - 3, body.height));
+        focus::draw(frame, app, left);
     }
     footer(frame, app, Rect::new(1, h - 1, w - 2, 1));
 }
@@ -483,7 +476,7 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         let faint = if selected { Style::new().fg(t.selected_dim) } else { dim() };
         let number = (i + 1).to_string();
         let (symbol, symbol_style) = if app.asking { (number.as_str(), dim()) } else { mark(item) };
-        let bar_color = match (app.reading, item.group) {
+        let bar_color = match (focus::on_right(app), item.group) {
             (true, _) => t.dim,
             (_, Group::NeedsYou) => t.attention,
             _ => t.working,
