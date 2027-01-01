@@ -331,7 +331,7 @@ fn stop_asks_first_and_keeps_its_target() {
     // The agent leaves the list while the question is open.
     let agents: Vec<Agent> = s.app.agents.drain(1..).collect();
     s.app.set_agents(Ok(agents)).unwrap();
-    assert!(matches!(s.press(KeyCode::Char('y')), Action::Stop(id) if id == "a1"));
+    assert!(matches!(s.press(KeyCode::Char('y')), Action::Stop(id, _) if id == "a1"));
 }
 
 #[test]
@@ -410,6 +410,12 @@ fn picks_the_project_of_a_new_agent() {
     s.app.launched(task, Err(anyhow::anyhow!("not trusted.")));
     s.press(KeyCode::Char('n'));
     assert!(s.text().contains("in ~/code/brand new\n"), "{}", s.text());
+    // Closing it keeps them too, unless the field is empty.
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("Kept what you typed. Press n"), "{}", s.text());
+    s.press(KeyCode::Char('n'));
+    assert!(s.text().contains("in ~/code/brand new\n"), "{}", s.text());
+    s.press_with(KeyCode::Char('u'), KeyModifiers::CONTROL);
     s.press(KeyCode::Esc);
     s.press(KeyCode::Char('n'));
     assert!(s.text().contains("in ~\n"), "{}", s.text());
@@ -941,7 +947,8 @@ fn frames_the_side_that_the_keys_go_to() {
     s.press(KeyCode::Tab);
     assert_eq!(look(&mut s), list);
     // What you type goes to the right side, except for a search.
-    for (key, side) in [('n', right), ('?', right), ('x', list)] {
+    let help = (right.0, right.1, right.2, right.3, right.4, t.working);
+    for (key, side) in [('n', right), ('?', help), ('x', list)] {
         s.press(KeyCode::Char(key));
         assert_eq!(look(&mut s), side, "{key}");
         s.press(KeyCode::Esc);
@@ -1049,10 +1056,6 @@ fn shows_the_pull_request_of_an_agent() {
     s.press(KeyCode::Down);
     assert!(matches!(s.press(KeyCode::Char('o')), Action::None));
     assert!(s.text().contains("It has no pull request to open."));
-    // The whole help still fits.
-    s.press(KeyCode::Char('?'));
-    assert!(s.text().contains("- stopped"));
-    s.press(KeyCode::Esc);
     // With an answer to give as well, the keys that matter most stay.
     let mut agents = s.app.agents.clone();
     agents[0].waiting_for = None;
@@ -1088,18 +1091,28 @@ fn answers_a_permission_from_the_list() {
     let expected = r#"
  Answer fix-refund-rounding
 
- Wants to run a command
+ you    Refunds are a cent off on split
+        payments. Find out why and fix it.
 
+ claude Each line is rounded, then the sum is
+        rounded again. I will round once, at
+        the end.
+
+ tool   Edit  src/refund.rs
+ tool   Bash  cargo test refund
+
+ claude Tests pass. Pushing the branch.
+
+  ! Wants to run a command
   git push origin fix/refund
 
  Push the branch
 
- y allow it once
- n say no
+ y allow it once   n say no
 "#
     .trim_start_matches('\n');
     let text = s.text();
-    let pane: Vec<&str> = text.lines().skip(2).take(10).map(|l| l.split('┃').nth(1).unwrap()).collect();
+    let pane: Vec<&str> = text.lines().skip(2).take(20).map(|l| l.split('┃').nth(1).unwrap()).collect();
     let pane: String = pane.iter().map(|l| format!("{}\n", l.trim_end())).collect();
     assert_eq!(pane, expected, "\n{text}");
     assert!(matches!(s.press(KeyCode::Char('y')), Action::Reply(..)));
@@ -1110,6 +1123,11 @@ fn answers_a_permission_from_the_list() {
     s.press(KeyCode::Char('r'));
     let text = s.text();
     assert!(text.contains("more lines") && text.contains("read the rest first"), "{text}");
+    // It starts at the command, and what led to it is above.
+    assert!(text.lines().nth(4).unwrap().contains("! Wants to run a command"), "{text}");
+    s.press(KeyCode::Up);
+    s.press(KeyCode::Up);
+    assert!(s.text().lines().nth(4).unwrap().contains("Pushing the branch."));
     assert!(matches!(s.press(KeyCode::Char('y')), Action::None));
     for _ in 0..5 {
         s.press(KeyCode::PageDown);
@@ -1134,10 +1152,21 @@ fn an_answer_that_was_not_delivered_can_be_sent_again() {
     assert!(s.text().contains("Not sent: "));
     s.press(KeyCode::Char('r'));
     assert!(s.text().contains("Keep q and y█"));
+    // Closing it keeps the text for this agent only.
+    s.press(KeyCode::Esc);
+    assert!(s.text().contains("Kept what you typed. Press r"));
+    s.press(KeyCode::Char('h'));
+    s.press(KeyCode::Char('r'));
+    assert!(!s.text().contains("Keep q and y"));
+    s.press(KeyCode::Esc);
+    s.press(KeyCode::Char('h'));
+    s.press(KeyCode::Home);
+    s.press(KeyCode::Char('r'));
+    assert!(s.text().contains("Keep q and y█"));
     s.press(KeyCode::Esc);
     s.press(KeyCode::Char('?'));
     let text = s.text();
-    assert!(text.contains("- stopped") && text.contains("answer, or write to continue it"), "{text}");
+    assert!(text.contains("answer, or write to it"), "{text}");
 }
 
 /// The conversation from a line on, without the list beside it.
@@ -1495,7 +1524,7 @@ fn copies_what_the_mouse_was_dragged_over() {
     assert_eq!(text, "Bash  cargo build --release --locked --target x86_64-unknown-linux-musl");
     // A click chooses the message, and copies nothing.
     let text = s.text();
-    let y = text.lines().position(|l| l.contains("It runs.")).unwrap() as u16;
+    let y = text.lines().position(|l| l.contains("claude It runs.")).unwrap() as u16;
     s.mouse(MouseEventKind::Down(MouseButton::Left), (50, y));
     assert!(matches!(s.mouse(MouseEventKind::Up(MouseButton::Left), (50, y)), Action::None));
     assert_eq!(s.app.chosen_message().unwrap().text, "It runs.");
@@ -1752,7 +1781,7 @@ fn m_moves_an_agent_to_another_project() {
     s.write("store");
     let Action::Move(moving, to) = s.press(KeyCode::Enter) else { panic!("{}", s.text()) };
     assert_eq!((moving.interrupts, moving.copy, to), (false, false, format!("{home}/code/storefront")));
-    s.app.moved(&format!("{home}/code/storefront"), Ok(crate::relocate::Moved::There));
+    s.app.moved("rename", &format!("{home}/code/storefront"), Ok(crate::relocate::Moved::There));
     assert!(s.text().contains("Moved to storefront. Press r"), "{}", s.text());
 
     // The first agent waits for a permission, and its own project is no choice.
@@ -1834,4 +1863,154 @@ fn switches_the_mode_of_an_agent() {
     s.press(KeyCode::Char('h'));
     s.press(KeyCode::BackTab);
     assert!(s.text().contains("Only agents can switch modes."));
+}
+
+#[test]
+fn an_error_stays_while_you_type_and_good_news_does_not_hide_it() {
+    let mut s = Screen::new(80, 24, true, true);
+    let done = Agent { state: Some("done".into()), waiting_for: None, ..s.app.agents[0].clone() };
+    s.app.set_agents(Ok(vec![done])).unwrap();
+    s.press(KeyCode::Char('r'));
+    s.write("Go on");
+    let Action::Reply(answer, None) = s.press(KeyCode::Enter) else { panic!("did not send") };
+    s.press(KeyCode::Char('n'));
+    s.app.replied(answer, Err(anyhow::anyhow!("no room")));
+    s.write("Something else");
+    s.app.stopped("other", Ok(()));
+    assert!(s.text().contains("Not sent: no room"), "{}", s.text());
+    s.press(KeyCode::Esc);
+    s.press(KeyCode::Down);
+    assert!(!s.text().contains("Not sent"));
+}
+
+#[test]
+fn one_change_to_an_agent_at_a_time() {
+    use crate::modes::{Mode, Switched};
+    let mut s = Screen::new(100, 24, true, true);
+    let done = Agent { state: Some("done".into()), waiting_for: None, ..s.app.agents[0].clone() };
+    s.app.set_agents(Ok(vec![done])).unwrap();
+    s.press(KeyCode::BackTab);
+    s.press(KeyCode::Down);
+    let Action::Switch { session, .. } = s.press(KeyCode::Enter) else { panic!("did not switch") };
+    assert!(!s.text().contains("r write"));
+    // Each of these would stop the agent, or open it, while it is being switched.
+    for key in
+        [KeyCode::Char('r'), KeyCode::Char('m'), KeyCode::Char('c'), KeyCode::Char('x'), KeyCode::BackTab]
+    {
+        assert!(matches!(s.press(key), Action::None));
+        assert!(s.text().contains("Your last change to it is still going on."), "{key:?}");
+    }
+    s.app.switched(&session, Switched { mode: Some(Mode::AcceptEdits), result: Ok(()) }).unwrap();
+
+    s.press(KeyCode::Char('r'));
+    s.write("Go on");
+    let Action::Reply(answer, None) = s.press(KeyCode::Enter) else { panic!("did not send") };
+    for key in [KeyCode::Char('m'), KeyCode::Char('c'), KeyCode::Char('x')] {
+        assert!(matches!(s.press(key), Action::None));
+        assert!(s.text().contains("Your last message is still on its way."), "{key:?}");
+    }
+    s.app.replied(answer, Ok(()));
+    s.press(KeyCode::Char('m'));
+    assert!(s.text().contains("Move fix-refund-rounding to"), "{}", s.text());
+}
+
+#[test]
+fn nothing_is_allowed_where_there_is_no_room_to_show_it() {
+    let mut s = Screen::new(40, 8, true, true);
+    let mut agents = s.app.agents.clone();
+    let input = serde_json::json!({
+        "session_id": "refund", "tool_name": "Bash", "tool_input": {"command": "git push --force"}
+    });
+    agents[0].request = Some(serde_json::from_value(input).unwrap());
+    s.app.set_agents(Ok(agents)).unwrap();
+    s.press(KeyCode::Char('r'));
+    for _ in 0..5 {
+        s.press(KeyCode::Down);
+    }
+    assert!(!s.text().contains("git push"), "{}", s.text());
+    assert!(matches!(s.press(KeyCode::Char('y')), Action::None));
+    assert!(matches!(s.app.dialog, crate::app::Dialog::Reply(_)));
+}
+
+#[test]
+fn shows_what_a_working_agent_does_when_there_is_room() {
+    let steps = |s: &mut Screen| s.text().lines().filter(|l| l.starts_with("    Bash  cargo bu")).count();
+    let mut s = Screen::new(80, 24, true, true);
+    let mut agents = s.app.agents.clone();
+    agents[2].session_id = Some("search".into());
+    s.app.set_agents(Ok(agents.clone())).unwrap();
+    s.say("search", &[("user", "Rebuild it"), ("Bash", "cargo build")]);
+    assert_eq!(steps(&mut s), 1, "{}", s.text());
+    // The list would not fit, and the agents matter more.
+    s.terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+    assert_eq!(steps(&mut s), 0, "{}", s.text());
+    // Without the signs of Markdown, and not what you said.
+    s.terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    s.say("search", &[("assistant", "**Done** with `it`")]);
+    assert!(s.text().contains("    Done with it"));
+    s.say("search", &[("user", "Thank you")]);
+    assert!(!s.text().contains("    Thank you"));
+}
+
+#[test]
+fn says_what_is_above_and_below_the_list() {
+    let mut s = Screen::new(80, 12, true, true);
+    let edge = |s: &mut Screen, y: usize| {
+        let text = s.text();
+        text.lines().nth(y).unwrap().split(['┱', '┲', '┹', '┺']).next().unwrap().to_string()
+    };
+    assert_eq!(edge(&mut s, 1), "━".repeat(33));
+    assert!(edge(&mut s, 10).contains(" ↓ 3 more "), "{}", s.text());
+    s.press(KeyCode::End);
+    assert!(edge(&mut s, 1).contains(" ↑ 2 need you "), "{}", s.text());
+    assert_eq!(edge(&mut s, 10), "━".repeat(33));
+}
+
+#[test]
+fn says_that_an_agent_failed() {
+    let mut s = Screen::new(80, 24, true, true);
+    while s.app.current().unwrap().name != "import-csv-orders" {
+        s.press(KeyCode::Down);
+    }
+    let text = s.text();
+    assert!(text.contains("✕ It failed") && text.contains("Press l to read its logs."), "{text}");
+    let keys = text.lines().last().unwrap();
+    assert!(keys.contains("l logs") && !keys.contains("x stop") && keys.contains("? help"), "{keys}");
+}
+
+#[test]
+fn every_key_of_the_help_can_be_read() {
+    for (w, h) in [(80, 24), (80, 12), (40, 10), (120, 36)] {
+        let mut s = Screen::new(w, h, true, true);
+        s.press(KeyCode::Char('?'));
+        let mut seen = s.text();
+        for _ in 0..50 {
+            s.press(KeyCode::Down);
+            seen += &s.text();
+        }
+        for what in ["answer, or write to it", "choose lines", "tokens used", "agents keep", "- stopped", "◇"]
+        {
+            assert!(seen.contains(what), "{what} at {w}x{h}\n{seen}");
+        }
+        s.press(KeyCode::Char('j'));
+        assert!(matches!(s.app.dialog, Dialog::None));
+    }
+}
+
+#[test]
+fn only_what_needs_you_is_yellow_at_the_bottom() {
+    use crate::app::Notice;
+    let mut s = Screen::new(80, 24, true, true);
+    let t = theme();
+    for (notice, sign, color) in [
+        (Notice::done("Copied."), "✓", t.done),
+        (Notice::error("No room."), "✕", t.failed),
+        (Notice::long(Tone::NeedsYou, "Do you trust it?"), "!", t.attention),
+        (Notice::brief("Nothing to do."), "N", t.text),
+    ] {
+        s.app.notice = Some(notice);
+        s.text();
+        let cell = &s.terminal.backend().buffer()[(1, 23)];
+        assert_eq!((cell.symbol(), cell.fg), (sign, color));
+    }
 }

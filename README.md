@@ -64,6 +64,10 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 The blue frame is around the side that the keys go to. The other side fades, except for what
 needs you.
 
+Below the name of an agent that is working is what it said or did last, as long as the whole
+list fits. When it does not fit, the lines around it say how many agents are out of sight, and
+how many of those need you.
+
 `enter` works the same on agents, search results, the sources of an answer and the sessions in
 the usage. In those last three, press it first to use `r` and `c` on what you are reading.
 
@@ -71,6 +75,8 @@ An agent that is open in another terminal can be read but not written to or open
 Claude Code has no way to attach to it.
 
 ## Write to an agent
+
+While you answer, the end of the conversation stays above the question, and `↑` goes further back.
 
 `r` on an agent that is done, or on a past session, sends your next message. dogwatch continues
 the conversation as a background agent, which joins the list. While an agent is working, wait
@@ -114,6 +120,9 @@ something in it or stop it.
 Before the first agent in a folder, Claude Code asks whether you trust it, and it only asks in
 its own screen. Run `claude` there once. dogwatch keeps the prompt that could not start, with
 its project, and `n` brings them back.
+
+`esc` closes the field and keeps what you typed, here and when you reply. The next `n` or `r` gives
+it back; `ctrl+u` clears it. If you quit while a message is on its way, dogwatch delivers it first.
 
 ## Answer an agent that needs you
 
@@ -368,7 +377,7 @@ Unlike the index, the archive can be the only copy of an old session.
 | `src/skills.rs` | Asks Claude Code which skills an agent can start with |
 | `src/usage.rs`, `src/usage_ui.rs` | Add up and draw the usage screen |
 | `src/app.rs` | What the screen shows and what each key does |
-| `src/ui.rs`, `src/ui_changes.rs`, `src/ui_projects.rs`, `src/ui_skills.rs`, `src/theme.rs` | Draw it |
+| `src/ui.rs`, `src/ui_changes.rs`, `src/ui_help.rs`, `src/ui_projects.rs`, `src/ui_skills.rs`, `src/theme.rs` | Draw it |
 | `src/tui.rs` | Event loop, and background refresh every two seconds |
 | `src/notify.rs` | Notices when an agent needs you or ends, and picks how to alert you |
 | `src/markdown.rs` | Draws Claude's Markdown, and keeps track of the text it came from |

@@ -24,7 +24,7 @@ const AGENTS: Keys = (
         ("x", "stop it"),
         ("m", "move it to another project"),
         ("shift+tab", "its permission mode"),
-        ("n", "new one; tab project, / skill"),
+        ("n", "new; tab project, / skills"),
     ],
 );
 const CONVERSATION: Keys = (
@@ -71,7 +71,6 @@ pub fn draw(frame: &mut Frame, top: &mut usize, below: &mut usize, area: Rect) {
         let x = COLUMN * i as u16;
         let area = Rect { x: area.x + x, width: area.width - x, ..area };
         let shown: Vec<Line> = lines.into_iter().skip(*top).take(height).collect();
-        // Only as far down as it has lines, so that it covers nothing of the signs.
         frame.render_widget(Paragraph::new(shown), area);
     }
 }

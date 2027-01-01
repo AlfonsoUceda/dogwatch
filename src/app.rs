@@ -58,6 +58,11 @@ pub struct Notice {
 }
 
 impl Notice {
+    /// Whether you have to know it, so that other news does not take its place.
+    fn matters(&self) -> bool {
+        matches!(self.tone, Tone::Failed | Tone::NeedsYou)
+    }
+
     pub fn ongoing(text: &str) -> Notice {
         Notice { text: text.into(), tone: Tone::Plain, until: None }
     }
@@ -130,6 +135,8 @@ pub enum Dialog {
     /// Holds the agent itself: the list can move while the question is open.
     Stop {
         id: String,
+        /// Its key in the list.
+        key: String,
         name: String,
     },
     Mode {
@@ -232,7 +239,8 @@ pub struct Task {
 pub enum Action {
     None,
     Quit,
-    Stop(String),
+    /// Stop an agent, with its id and its key in the list.
+    Stop(String, String),
     /// With the past session that it continues, if it is for one.
     Reply(reply::Answer, Option<Session>),
     /// Start a background agent, with the task to give back if that fails.
@@ -297,12 +305,15 @@ pub struct App {
     /// history, what is selected, and what it covers.
     below_usage: (bool, Option<String>, Vec<Option<String>>),
     pub dialog: Dialog,
-    /// An answer that could not be delivered, and the session it was for.
-    pub unsent: Option<(String, String)>,
+    /// What you typed to a session and was not delivered, by the session.
+    drafts: HashMap<String, String>,
+    /// The agents that are being stopped, moved or switched, by their keys. Each of these can
+    /// stop an agent and start it again, so two at once would undo each other.
+    busy: Vec<String>,
     /// What was sent and is not in the transcript yet, or has no reaction yet.
     sent: Vec<Sent>,
-    /// The task of an agent that could not be started.
-    unstarted: Option<Task>,
+    /// The tasks of agents that were not started, latest last.
+    unstarted: Vec<Task>,
     /// Whether to select the agent being started. Any key in the meantime turns it off.
     follow: bool,
     /// The id of that agent, until it is in the list.
@@ -382,9 +393,10 @@ impl App {
             usage: None,
             below_usage: Default::default(),
             dialog: Dialog::None,
-            unsent: None,
+            drafts: HashMap::new(),
+            busy: Vec::new(),
             sent: Vec::new(),
-            unstarted: None,
+            unstarted: Vec::new(),
             follow: false,
             awaited: None,
             reading: false,
@@ -775,7 +787,9 @@ impl App {
 
     /// `page` is how many lines of conversation fit on the screen, `top` the first one shown.
     pub fn key(&mut self, key: KeyEvent, page: usize, top: usize) -> Result<Action> {
-        self.notice = None;
+        // Typing must not take away an error that nobody had the time to read.
+        let typing = self.typing();
+        self.notice.take_if(|n| !(typing && n.matters()));
         (self.follow, self.awaited) = (false, None);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
@@ -871,7 +885,7 @@ impl App {
                     Vec::new()
                 });
                 let new = || Task { prompt: String::new(), dir: self.launch_dir.clone() };
-                let Task { prompt, dir } = self.unstarted.take().unwrap_or_else(new);
+                let Task { prompt, dir } = self.unstarted.pop().unwrap_or_else(new);
                 let draft = String::new();
                 self.dialog = Dialog::NewAgent { prompt, dir, picker: None, saved, draft, skill: 0 };
             }
@@ -1098,6 +1112,9 @@ impl App {
 
     /// Starts to move the selected agent, with the search for its new project.
     fn pick_move(&mut self) {
+        if self.is_taken() {
+            return;
+        }
         let Some(item) = self.current() else { return };
         let Some(agent) = &item.agent else {
             self.say("Only agents can move. Press r to continue this one first.".into());
@@ -1105,7 +1122,12 @@ impl App {
         };
         let transcript = item.session.as_ref().and_then(|s| self.index.transcript(s.row).ok());
         let name = item.name.replace('\n', " ");
-        let moving = Move::new(agent, transcript.as_deref());
+        let title = item.session.as_ref().map(|s| &s.title).filter(|t| !t.is_empty());
+        let called = agent.name.as_ref().or(title).map(|n| n.replace('\n', " "));
+        let moving = Move::new(agent, transcript.as_deref()).map(|mut moving| {
+            moving.name = called;
+            moving
+        });
         match moving.and_then(|moving| Ok((moving, self.projects(None)?))) {
             Ok((moving, projects)) => {
                 let picker = Picker { typed: String::new(), at: 0, projects };
@@ -1120,13 +1142,15 @@ impl App {
     fn start_move(&mut self, moving: Move, to: String) -> Action {
         self.dialog = Dialog::None;
         self.follow = true;
+        self.busy.push(moving.session().to_string());
         Action::Move(moving, to)
     }
 
     /// An agent was moved to this folder, or not.
-    pub fn moved(&mut self, to: &str, result: Result<Moved>) {
+    pub fn moved(&mut self, session: &str, to: &str, result: Result<Moved>) {
+        self.freed(session);
         let name = folder(&self.short_path(to));
-        self.notice = Some(match result {
+        let notice = match result {
             Ok(Moved::There) => Notice::done(format!("Moved to {name}. Press r to go on there.")),
             Ok(Moved::Copied(id)) => {
                 self.awaited = id.filter(|_| self.follow);
@@ -1137,7 +1161,8 @@ impl App {
                 Notice::long(Tone::NeedsYou, text)
             }
             Err(e) => Notice::error(format!("Not moved: {e:#}")),
-        });
+        };
+        self.tell(notice);
     }
 
     fn pick_project(&mut self) {
@@ -1195,11 +1220,12 @@ impl App {
         }
         let found = self.found_projects();
         match &mut self.dialog {
-            Dialog::Stop { id, .. } => {
-                let id = id.clone();
+            Dialog::Stop { id, key, .. } => {
+                let (id, key) = (id.clone(), key.clone());
                 self.dialog = Dialog::None;
                 if code == KeyCode::Char('y') {
-                    return Action::Stop(id);
+                    self.busy.push(key.clone());
+                    return Action::Stop(id, key);
                 }
             }
             Dialog::Mode { id, session, now, at, .. } => {
@@ -1217,6 +1243,7 @@ impl App {
                         if now == Some(to) {
                             return self.say(format!("It is already in {}.", to.label()));
                         }
+                        self.busy.push(session.clone());
                         return Action::Switch { id, session, to };
                     }
                     _ => {}
@@ -1242,7 +1269,15 @@ impl App {
                 }
             }
             Dialog::NewAgent { prompt, dir, saved, draft, skill, .. } => match code {
-                KeyCode::Esc => self.dialog = Dialog::None,
+                KeyCode::Esc => {
+                    let keep = !prompt.trim().is_empty() && chosen(saved, prompt).is_none();
+                    let task = Task { prompt: std::mem::take(prompt), dir: std::mem::take(dir) };
+                    self.dialog = Dialog::None;
+                    if keep {
+                        self.unstarted.push(task);
+                        return self.say("Kept what you typed. Press n to go on with it.".into());
+                    }
+                }
                 KeyCode::Tab => self.pick_project(),
                 KeyCode::Enter if !prompt.trim().is_empty() => {
                     let mut command = Command::new(&self.claude);
@@ -1291,7 +1326,14 @@ impl App {
             },
             Dialog::Reply(reply) => match reply.key(code, ctrl) {
                 Next::Stay => {}
-                Next::Close => self.dialog = Dialog::None,
+                Next::Close => {
+                    let (session, text) = (reply.session().to_string(), std::mem::take(&mut reply.text));
+                    self.dialog = Dialog::None;
+                    if !text.trim().is_empty() {
+                        self.drafts.insert(session, text);
+                        return self.say("Kept what you typed. Press r to go on with it.".into());
+                    }
+                }
                 Next::Send(answer) => {
                     self.dialog = Dialog::None;
                     return self.send(answer);
@@ -1327,6 +1369,9 @@ impl App {
 
     /// Hands the terminal to Claude Code, for what only it can show.
     fn open(&mut self) -> Action {
+        if self.is_taken() {
+            return Action::None;
+        }
         let Some(item) = self.current().cloned() else { return Action::None };
         // List again right before opening: the list on screen can be seconds old.
         let command = agents::list(&self.claude).and_then(|agents| {
@@ -1377,10 +1422,10 @@ impl App {
                     self.show_task(id.clone(), &task.prompt);
                 }
                 self.awaited = id.filter(|_| self.follow);
-                self.notice = Some(Notice::done("Started."));
+                self.tell(Notice::done("Started."));
             }
             Err(e) => {
-                self.unstarted = Some(task);
+                self.unstarted.push(task);
                 self.fail(format!("Not started: {e:#} Press n to try again."));
             }
         }
@@ -1393,10 +1438,14 @@ impl App {
 
     /// Whether the mode of the selected agent can be switched.
     pub fn can_switch(&self) -> bool {
-        self.current().and_then(|i| i.agent.as_ref()).is_some_and(|a| modes::check(a).is_ok())
+        let free = self.current().filter(|i| !self.busy.contains(&i.key));
+        free.and_then(|i| i.agent.as_ref()).is_some_and(|a| modes::check(a).is_ok())
     }
 
     fn choose_mode(&mut self) {
+        if self.is_taken() {
+            return;
+        }
         let Some(item) = self.current() else { return };
         let Some(agent) = &item.agent else {
             self.say("Only agents can switch modes. Continue this session with r first.".into());
@@ -1406,6 +1455,7 @@ impl App {
             self.say(e.to_string());
             return;
         }
+        // The agent may not have begun with it yet.
         if self.is_sending(&item.key) {
             self.say("Your last message is still on its way.".into());
             return;
@@ -1424,12 +1474,13 @@ impl App {
 
     /// An agent was switched to another mode, or not.
     pub fn switched(&mut self, session: &str, done: Switched) -> Result<()> {
+        self.freed(session);
         if let Some(mode) = done.mode {
             self.saw_mode(session, mode)?;
         }
         match (done.result, done.mode) {
             (Ok(()), Some(mode)) => {
-                self.notice = Some(Notice::done(format!("Switched to {}.", mode.label())));
+                self.tell(Notice::done(format!("Switched to {}.", mode.label())));
                 Action::None
             }
             (Ok(()), None) => Action::None,
@@ -1450,13 +1501,47 @@ impl App {
         }
     }
 
+    /// An agent was stopped, or not.
+    pub fn stopped(&mut self, key: &str, result: Result<()>) {
+        self.freed(key);
+        match result {
+            Ok(()) => self.tell(Notice::done("Stopped. Its conversation is kept.")),
+            Err(e) => self.tell(Notice::error(format!("{e:#}"))),
+        }
+    }
+
+    /// Whether something is being done to the selected agent, which has to end first. Says so.
+    fn is_taken(&mut self) -> bool {
+        let Some(key) = self.current().map(|i| i.key.clone()) else { return false };
+        if self.busy.contains(&key) {
+            self.say("Your last change to it is still going on.".into());
+            return true;
+        }
+        if self.is_delivering(&key) {
+            self.say("Your last message is still on its way.".into());
+            return true;
+        }
+        false
+    }
+
+    fn freed(&mut self, key: &str) {
+        if let Some(i) = self.busy.iter().position(|k| k == key) {
+            self.busy.remove(i);
+        }
+    }
+
     fn ask_to_stop(&mut self) {
+        if self.is_taken() {
+            return;
+        }
         let Some(item) = self.current() else { return };
         match item.agent.as_ref().map(|a| (a.id.clone(), item.group)) {
             Some((Some(_), Group::Finished)) | None => {
                 self.say("It is not running.".into());
             }
-            Some((Some(id), _)) => self.dialog = Dialog::Stop { id, name: item.name.clone() },
+            Some((Some(id), _)) => {
+                self.dialog = Dialog::Stop { id, key: item.key.clone(), name: item.name.clone() };
+            }
             Some((None, _)) => {
                 self.say("It is open in another terminal. Stop it there.".into());
             }
@@ -1472,7 +1557,7 @@ impl App {
 
     /// What `r` does to the selected conversation, if anything.
     pub fn can_reply(&self) -> Option<&'static str> {
-        let item = self.current().filter(|i| !self.is_sending(&i.key))?;
+        let item = self.current().filter(|i| !self.is_sending(&i.key) && !self.busy.contains(&i.key))?;
         match &item.agent {
             Some(agent) if reply::can_answer(agent) => Some("answer"),
             Some(agent) => reply::can_write(agent).then_some("write"),
@@ -1504,13 +1589,21 @@ impl App {
     }
 
     fn reply(&mut self) {
+        if self.is_taken() {
+            return;
+        }
         let Some(item) = self.current() else { return };
         if self.is_sending(&item.key) {
             self.say("Your last message is still on its way.".into());
             return;
         }
+        // Around a match in a long conversation, its end is not loaded.
+        let end = match &item.session {
+            Some(session) if !self.preview.to_end => self.index.messages(session.row, None).ok(),
+            _ => None,
+        };
+        let messages = end.as_ref().unwrap_or(&self.preview.messages);
         // More than fits on a screen, and little enough to draw again with every key.
-        let messages = &self.preview.messages;
         let earlier = messages[messages.len().saturating_sub(20)..].to_vec();
         let name = item.name.replace('\n', " ");
         let reply = match (&item.agent, &item.session) {
@@ -1520,7 +1613,7 @@ impl App {
         };
         match reply {
             Ok(mut reply) => {
-                if let Some((_, text)) = self.unsent.take_if(|(session, _)| session == reply.session()) {
+                if let Some(text) = self.drafts.remove(reply.session()) {
                     reply.text = text;
                 }
                 self.dialog = Dialog::Reply(Box::new(reply));
@@ -1534,24 +1627,41 @@ impl App {
     pub fn replied(&mut self, answer: reply::Answer, result: Result<()>) {
         self.sent_arrived(&answer.session, result.is_ok());
         match result {
-            Ok(()) => self.notice = Some(Notice::done("Sent.")),
+            Ok(()) => self.tell(Notice::done("Sent.")),
             Err(e) => {
                 if !answer.typed.is_empty() {
-                    self.unsent = Some((answer.session, answer.typed));
+                    self.drafts.insert(answer.session, answer.typed);
                 }
                 self.notice = Some(Notice::error(format!("Not sent: {e:#}")));
             }
         }
     }
 
+    /// Shows news. Good news from one agent does not take the place of bad news from another.
+    pub fn tell(&mut self, notice: Notice) {
+        if notice.matters() || self.notice.as_ref().is_none_or(|n| !n.matters()) {
+            self.notice = Some(notice);
+        }
+    }
+
     fn say(&mut self, text: String) -> Action {
-        self.notice = Some(Notice::brief(text));
+        self.tell(Notice::brief(text));
         Action::None
     }
 
     fn fail(&mut self, text: String) -> Action {
-        self.notice = Some(Notice::error(text));
+        self.tell(Notice::error(text));
         Action::None
+    }
+
+    /// Whether the keys go into a text field.
+    fn typing(&self) -> bool {
+        match &self.dialog {
+            Dialog::NewAgent { .. } | Dialog::Move { .. } => true,
+            Dialog::Reply(reply) => reply.typing(),
+            Dialog::None => !self.reading && (self.asking || self.search.is_some()),
+            _ => false,
+        }
     }
 
     pub fn expire_notice(&mut self, now: Instant) {

@@ -1187,7 +1187,7 @@ fn highlight_spans(spans: Vec<Span<'static>>, query: &str) -> Vec<Span<'static>>
     if wanted.is_empty() {
         return spans;
     }
-    let hit = bold(Style::new().fg(theme().background).bg(theme().attention));
+    let hit = bold(Style::new().fg(theme().background).bg(theme().attention)).add_modifier(theme().marked);
     let mut chars: Vec<(char, Style)> =
         spans.iter().flat_map(|s| s.content.chars().map(|c| (c, s.style))).collect();
     let mut i = 0;

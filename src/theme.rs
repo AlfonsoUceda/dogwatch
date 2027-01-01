@@ -1,6 +1,6 @@
 //! Colours of the split view design.
 
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier};
 use std::sync::OnceLock;
 
 pub struct Theme {
@@ -20,13 +20,25 @@ pub struct Theme {
     pub broken: Color,
     pub broken_text: Color,
     pub field: Color,
+    /// What sets marked text apart where there are no colours.
+    pub marked: Modifier,
 }
 
 pub fn theme() -> &'static Theme {
     static THEME: OnceLock<Theme> = OnceLock::new();
     THEME.get_or_init(|| {
         let full = std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit");
-        let c = |rgb: u32| if full { Color::from_u32(rgb) } else { Color::Indexed(nearest(rgb)) };
+        // Without colours, crossterm would write empty codes, and those also end bold text.
+        let none = std::env::var("NO_COLOR").is_ok_and(|v| !v.is_empty());
+        let c = |rgb: u32| {
+            if none {
+                Color::Reset
+            } else if full {
+                Color::from_u32(rgb)
+            } else {
+                Color::Indexed(nearest(rgb))
+            }
+        };
         Theme {
             background: c(0x10161f),
             text: c(0xd5dde8),
@@ -44,6 +56,7 @@ pub fn theme() -> &'static Theme {
             broken: c(0x3a1f1f),
             broken_text: c(0xf5d9d5),
             field: c(0x1a2434),
+            marked: if none { Modifier::REVERSED } else { Modifier::empty() },
         }
     })
 }
