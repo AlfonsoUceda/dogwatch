@@ -21,7 +21,7 @@ const AGENTS: Keys = (
         ("d", "what it changed, ←→ by file"),
         ("o", "its pull request"),
         ("l", "its logs"),
-        ("x", "stop it"),
+        ("x", "stop it, or remove it after"),
         ("m", "move it to another project"),
         ("shift+tab", "its permission mode"),
         ("n", "new; tab project, / skills"),

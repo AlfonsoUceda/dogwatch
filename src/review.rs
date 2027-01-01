@@ -439,6 +439,20 @@ impl App {
         self.write(&key, message(&ready))
     }
 
+    /// Makes one message of the comments on an agent that was removed, which has no diff to show
+    /// them in any more. Unfinished ones are in there too, as the message is not sent by itself.
+    pub(super) fn take_comments(&mut self, key: &str) -> Option<String> {
+        let mut left: Vec<Comment> = self.comments.extract_if(.., |c| c.agent == key).collect();
+        if matches!(&self.dialog, Dialog::Comment { comment, .. } if comment.agent == key)
+            && let Dialog::Comment { comment, .. } = std::mem::replace(&mut self.dialog, Dialog::None)
+            && !comment.text.trim().is_empty()
+        {
+            left.push(*comment);
+        }
+        left.sort_by(|a, b| (&a.on.path, a.on.at).cmp(&(&b.on.path, b.on.at)));
+        (!left.is_empty()).then(|| message(&left))
+    }
+
     /// Says that comments stay when their diff is left.
     pub(super) fn leave_review(&mut self) {
         self.choice = None;

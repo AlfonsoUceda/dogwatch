@@ -505,7 +505,7 @@ impl Answer {
         if agents.iter().any(|a| a.session_id.as_ref() == Some(&session.id)) {
             bail!("it is an agent again, so write to it in the list of agents");
         }
-        self.resume(claude, &session.cwd).map(|_| ())
+        self.resume(claude, session.folder()).map(|_| ())
     }
 
     fn prompt(&self, claude: &Path, id: &str) -> Result<()> {

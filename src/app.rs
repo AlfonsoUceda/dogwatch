@@ -11,6 +11,7 @@ use crate::projects::{self, Picker, Project};
 use crate::prompts;
 use crate::pulls::{Pull, Wanted};
 use crate::relocate::{Move, Moved};
+use crate::remove::{Loss, Removed};
 use crate::reply::{self, Next, Reply};
 use crate::skills::{self, Skill};
 use crate::transcript::{Role, Settings, without_worktree};
@@ -150,6 +151,13 @@ pub enum Dialog {
         key: String,
         name: String,
     },
+    /// Removes an agent that has finished, unless that loses work.
+    Remove(Removal),
+    /// Asks again, with what is lost.
+    Discard {
+        of: Removal,
+        loss: Loss,
+    },
     Mode {
         /// The agent, and its conversation.
         id: String,
@@ -198,6 +206,15 @@ pub enum Dialog {
         /// First visible line. The view keeps it within the text.
         top: usize,
     },
+}
+
+/// The agent to remove, which can leave the list while the question is open.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Removal {
+    pub id: String,
+    /// Its key in the list.
+    pub key: String,
+    pub name: String,
 }
 
 #[derive(Default)]
@@ -260,6 +277,8 @@ pub enum Action {
     Quit,
     /// Stop an agent, with its id and its key in the list.
     Stop(String, String),
+    /// Remove an agent, along with the work that you agreed to lose.
+    Remove(Removal, Option<Loss>),
     /// With the past session that it continues, if it is for one.
     Reply(reply::Answer, Option<Session>),
     /// Start a background agent, with the task to give back if that fails.
@@ -343,6 +362,8 @@ pub struct App {
     unstarted: Vec<Task>,
     /// Whether to select the agent being started. Any key in the meantime turns it off.
     follow: bool,
+    /// Whether the question about what is lost can take the screen. Any key turns this off.
+    removing: bool,
     /// The id of that agent, until it is in the list.
     awaited: Option<String>,
     /// Whether the keys go to the conversation in the right pane. Works on every screen.
@@ -441,6 +462,7 @@ impl App {
             sent: Vec::new(),
             unstarted: Vec::new(),
             follow: false,
+            removing: false,
             awaited: None,
             reading: false,
             notice: None,
@@ -905,7 +927,7 @@ impl App {
         // Typing must not take away an error that nobody had the time to read.
         let typing = self.typing();
         self.notice.take_if(|n| !(typing && n.matters()));
-        (self.follow, self.awaited) = (false, None);
+        (self.follow, self.removing, self.awaited) = (false, false, None);
         self.warned &= key.code == KeyCode::Char('q');
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
@@ -1360,6 +1382,24 @@ impl App {
                     return Action::Stop(id, key);
                 }
             }
+            Dialog::Remove(of) => {
+                let of = of.clone();
+                self.dialog = Dialog::None;
+                if code == KeyCode::Char('y') {
+                    return self.start_removal(of, None);
+                }
+            }
+            Dialog::Discard { of, loss } => {
+                let (of, loss) = (of.clone(), loss.clone());
+                self.dialog = Dialog::None;
+                // Not `y`, which could be meant for the question before this one.
+                if ctrl && code == KeyCode::Char('x') {
+                    return self.start_removal(of, Some(loss));
+                }
+                if code == KeyCode::Char('d') && self.can_look(&of) {
+                    (self.diff, self.reading, self.changes_top) = (true, true, 0);
+                }
+            }
             Dialog::Mode { id, session, now, at, .. } => {
                 let count = Mode::CHOICES.len();
                 match code {
@@ -1664,6 +1704,55 @@ impl App {
         }
     }
 
+    fn start_removal(&mut self, of: Removal, loss: Option<Loss>) -> Action {
+        // A message that waited for it can have gone out while the question was open.
+        if self.busy.contains(&of.key) || self.is_sending(&of.key) {
+            return self.say("Not removed: it is getting a message.".into());
+        }
+        self.busy.push(of.key.clone());
+        self.removing = true;
+        Action::Remove(of, loss)
+    }
+
+    /// Whether `d` can show what an agent changed.
+    pub fn can_look(&self, of: &Removal) -> bool {
+        !self.history && self.current().is_some_and(|i| i.key == of.key)
+    }
+
+    /// An agent was removed, or not.
+    pub fn removed(&mut self, of: Removal, result: Result<Removed>) {
+        self.freed(&of.key);
+        match result {
+            Ok(Removed::Gone) => {
+                if self.current().is_some_and(|i| i.key == of.key) && !self.history {
+                    // The keys would go to the conversation of another agent.
+                    self.reading = false;
+                }
+                let comments = self.take_comments(&of.key);
+                let text = if comments.is_some() {
+                    "Removed. Your comments are in its conversation in the history: press r."
+                } else if self.in_line(&of.key).is_some() {
+                    "Removed. Your message still waits in the history: press r on it."
+                } else {
+                    "Removed. Its conversation stays in your history."
+                };
+                if let Some(comments) = comments {
+                    line::join(self.drafts.entry(of.key).or_default(), &comments);
+                }
+                self.tell(Notice::done(text));
+            }
+            Ok(Removed::Loses(loss)) if self.removing && matches!(self.dialog, Dialog::None) => {
+                self.notice.take_if(|n| !n.matters());
+                self.dialog = Dialog::Discard { of, loss };
+            }
+            Ok(Removed::Loses(loss)) => {
+                let text = format!("{} stays: it has {}. Press x on it to decide.", of.name, loss.describe());
+                self.tell(Notice::long(Tone::NeedsYou, text));
+            }
+            Err(e) => self.tell(Notice::error(format!("Not removed: {e:#}"))),
+        }
+    }
+
     /// Whether something is being done to the selected agent, which has to end first. Says so.
     fn is_taken(&mut self) -> bool {
         let Some(key) = self.current().map(|i| i.key.clone()) else { return false };
@@ -1690,7 +1779,11 @@ impl App {
         }
         let Some(item) = self.current() else { return };
         match item.agent.as_ref().map(|a| (a.id.clone(), item.group)) {
-            Some((Some(_), Group::Finished)) | None => {
+            Some((Some(id), Group::Finished)) => {
+                let name = item.name.replace('\n', " ");
+                self.dialog = Dialog::Remove(Removal { id, key: item.key.clone(), name });
+            }
+            None => {
                 self.say("It is not running.".into());
             }
             Some((Some(id), _)) => {
@@ -1702,11 +1795,10 @@ impl App {
         }
     }
 
-    /// Whether `x` stops the selected agent.
-    pub fn can_stop(&self) -> bool {
-        let running =
-            |i: &&Item| i.group != Group::Finished && i.agent.as_ref().is_some_and(|a| a.id.is_some());
-        self.current().filter(running).is_some()
+    /// What `x` does to the selected agent, if anything.
+    pub fn can_end(&self) -> Option<&'static str> {
+        let item = self.current().filter(|i| i.agent.as_ref().is_some_and(|a| a.id.is_some()))?;
+        Some(if item.group == Group::Finished { "remove" } else { "stop" })
     }
 
     /// What `r` does to the selected conversation, if anything.

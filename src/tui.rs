@@ -2,7 +2,7 @@
 
 use crate::agents::{self, Agent, Phase};
 use crate::app::line::{self, Line};
-use crate::app::{Action, App, Notice, Task, Tone};
+use crate::app::{Action, App, Notice, Removal, Task, Tone};
 use crate::archive;
 use crate::ask::{self, Running, Step};
 use crate::changes::{self, Changes, Target};
@@ -13,6 +13,7 @@ use crate::notify::{self, Channel, Route, Watch};
 use crate::prompts;
 use crate::pulls::{self, Pull, Wanted, Watcher};
 use crate::relocate::Moved;
+use crate::remove::{self, Removed};
 use crate::reply::Answer;
 use crate::skills::{self, Skill};
 use crate::ui::{self, View};
@@ -60,6 +61,7 @@ enum Update {
     ArchiveFailed(anyhow::Error),
     /// The agent with this key was stopped, or not.
     Stopped(String, Result<()>),
+    Removed(Removal, Result<Removed>),
     Replied(Answer, Result<()>),
     /// An agent was started with this task, or not.
     Started(Task, Result<Option<String>>),
@@ -335,6 +337,10 @@ impl Loop {
                         self.leaving &= result.is_ok();
                         self.app.stopped(&key, result);
                     }
+                    Update::Removed(of, result) => {
+                        self.leaving &= matches!(result, Ok(Removed::Gone));
+                        self.app.removed(of, result);
+                    }
                     Update::Replied(answer, result) => {
                         self.leaving &= result.is_ok();
                         let alone = answer.is_by_itself() && !self.focused;
@@ -465,6 +471,16 @@ impl Loop {
                     Action::Stop(id, key) => {
                         self.app.notice = Some(Notice::ongoing("Stopping…"));
                         self.change(move |claude| Update::Stopped(key, agents::stop(claude, &id)));
+                    }
+                    Action::Remove(of, loss) => {
+                        self.app.notice = Some(Notice::ongoing("Removing…"));
+                        self.change(move |claude| {
+                            let result = match loss {
+                                Some(loss) => remove::discard(claude, &of.id, &loss),
+                                None => remove::remove(claude, &of.id),
+                            };
+                            Update::Removed(of, result)
+                        });
                     }
                     Action::Start(mut command, task) => {
                         self.app.notice = Some(Notice::ongoing("Starting…"));

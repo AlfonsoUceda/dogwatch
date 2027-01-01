@@ -61,7 +61,8 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `d` | Show what an agent changed; `←` and `→` step through the files |
 | `v`, `enter`, `s` | In what an agent changed: choose lines, comment on them, send all comments |
 | `o` | Open the agent's pull request in the browser |
-| `l`, `x` | Show an agent's logs, or stop it (asks first) |
+| `l` | Show an agent's logs |
+| `x` | Stop an agent, or remove one that has finished (asks first) |
 | `tab` | Switch between the list and the conversation; in a search, keep to one project |
 | `?`, `q` | Help, quit. Agents keep running when you quit |
 
@@ -185,7 +186,23 @@ it once more or quit.
 
 They stay in your history (`h`), where you can read them, search them and continue them with `r`. An
 agent that you continue returns to the list. dogwatch only hides them: Claude Code's own list of agents
-still has them.
+still has them, until you remove them.
+
+## Remove an agent
+
+`x` on an agent that has finished removes it, from Claude Code's own list too. The git worktree that
+Claude Code made for it goes with it. The conversation stays in your history, where `r` continues it in
+the project's main folder.
+
+If the worktree has changes that are not committed, or commits that are not pushed, nothing is removed
+yet. dogwatch shows what you would lose. Only `ctrl+x` deletes it then, `d` shows the changes, and
+any other key keeps everything.
+
+A message that waits for the agent, and comments on its changes that you did not send, go to its
+conversation in your history. `r` brings them back there.
+
+Files that git ignores, such as `.env`, are deleted without a warning when there is nothing else to
+lose. Claude Code does not count them as changes.
 
 ## Start an agent in another project
 
@@ -430,6 +447,7 @@ script, everything stays. `dogwatch archive` prints the folder, where you can de
 | `src/prompts.rs` | Keeps the saved prompts |
 | `src/projects.rs` | Finds the project that an agent starts in or moves to |
 | `src/relocate.rs` | Moves an agent to another project |
+| `src/remove.rs`, `src/ui_remove.rs` | Remove an agent that has finished, and show what would be lost |
 | `src/modes.rs`, `src/ui_modes.rs` | Read and switch the permission mode of an agent |
 | `src/skills.rs` | Asks Claude Code which skills an agent can start with |
 | `src/usage.rs`, `src/usage_ui.rs` | Add up and draw the usage screen |

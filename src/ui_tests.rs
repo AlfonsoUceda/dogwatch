@@ -335,6 +335,64 @@ fn stop_asks_first_and_keeps_its_target() {
     assert!(matches!(s.press(KeyCode::Char('y')), Action::Stop(id, _) if id == "a1"));
 }
 
+/// Selects an agent that is done, in a worktree with work that is nowhere else, and removes it.
+fn removing(s: &mut Screen) -> (crate::app::Removal, crate::remove::Loss) {
+    s.press(KeyCode::End);
+    s.press(KeyCode::Char('x'));
+    assert!(s.text().contains("Remove rename-env-vars from the list?"));
+    let Action::Remove(of, None) = s.press(KeyCode::Char('y')) else { panic!("did not remove") };
+    assert_eq!(of.id, "a6");
+    let files = (1..30).map(|i| format!("src/part{i}.rs")).collect();
+    (of, crate::remove::Loss::sample(files, vec!["0a8236f Rename the variables".into()]))
+}
+
+#[test]
+fn removing_a_finished_agent_asks_first() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.press(KeyCode::End);
+    assert!(s.text().contains("x remove"));
+    s.press(KeyCode::Char('x'));
+    assert!(matches!(s.press(KeyCode::Char('n')), Action::None));
+    let (of, _) = removing(&mut s);
+    // Not twice at once.
+    s.press(KeyCode::Char('x'));
+    assert!(s.text().contains("still going on"));
+    s.app.removed(of, Ok(crate::remove::Removed::Gone));
+    assert!(s.text().contains("Removed. Its conversation stays in your history."));
+}
+
+#[test]
+fn work_is_deleted_only_with_a_key_of_its_own() {
+    use crate::remove::Removed;
+    let mut s = Screen::new(80, 24, true, true);
+    for key in [KeyCode::Char('y'), KeyCode::Char('x'), KeyCode::Enter, KeyCode::Esc] {
+        let (of, loss) = removing(&mut s);
+        s.app.removed(of, Ok(Removed::Loses(loss)));
+        let text = s.text();
+        for part in ["you lose 29", "src/part1.rs", "and more", "ctrl+x delete for good"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(matches!(s.press(key), Action::None));
+        assert!(!s.text().contains("you lose"));
+    }
+    let (of, loss) = removing(&mut s);
+    s.app.removed(of, Ok(Removed::Loses(loss.clone())));
+    let action = s.press_with(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    assert!(matches!(action, Action::Remove(of, Some(agreed)) if of.id == "a6" && agreed == loss));
+}
+
+#[test]
+fn the_question_about_lost_work_does_not_interrupt() {
+    use crate::remove::Removed;
+    let mut s = Screen::new(120, 24, true, true);
+    let (of, loss) = removing(&mut s);
+    s.press(KeyCode::Char('n'));
+    s.app.removed(of, Ok(Removed::Loses(loss)));
+    s.write("Fix it");
+    assert!(s.text().contains("Fix it"));
+    assert!(s.text().contains("rename-env-vars stays: it has 29 files"));
+}
+
 #[test]
 fn new_agent_prompt_is_passed_as_text() {
     let mut s = Screen::new(80, 24, true, true);
@@ -2624,4 +2682,61 @@ fn comments_for_a_working_agent_wait_in_line() {
     s.press(KeyCode::Char('d'));
     let text = s.text();
     assert!(text.contains("src/refund.rs, line 8:") && text.contains("Later"), "{text}");
+}
+
+/// Removes the first agent, which is done, and looks at its conversation in the history.
+fn remove_first(s: &mut Screen) -> String {
+    s.press(KeyCode::Char('x'));
+    let Action::Remove(of, None) = s.press(KeyCode::Char('y')) else { panic!("{}", s.text()) };
+    s.app.removed(of, Ok(crate::remove::Removed::Gone));
+    let said = s.last_row();
+    let agents = s.app.agents.iter().filter(|a| a.session_id.as_deref() != Some("refund")).cloned();
+    let agents = agents.collect();
+    s.app.set_agents(Ok(agents)).unwrap();
+    assert!(s.app.show("refund").unwrap() && s.app.history);
+    said
+}
+
+#[test]
+fn comments_on_a_removed_agent_are_kept_for_its_conversation() {
+    let mut s = Screen::with_changes(100, 30);
+    for (text, end) in [("Why?", KeyCode::Enter), ("Not done", KeyCode::Esc)] {
+        s.press(KeyCode::Char('v'));
+        s.press(KeyCode::Down);
+        s.press(KeyCode::Enter);
+        s.write(text);
+        s.press(end);
+        s.press(KeyCode::Right);
+    }
+    assert!(remove_first(&mut s).contains("Your comments are in its conversation"));
+    s.press(KeyCode::Char('r'));
+    let Action::Reply(answer, Some(_)) = s.press(KeyCode::Enter) else { panic!("{}", s.text()) };
+    assert!(answer.typed.contains("Why?") && answer.typed.contains("Not done"), "{}", answer.typed);
+}
+
+#[test]
+fn a_message_in_line_outlives_its_agent() {
+    let mut s = Screen::new(100, 30, true, true);
+    s.put_in_line("And the docs");
+    s.first_is("stopped", "");
+    assert!(s.app.show("refund").unwrap());
+    assert!(remove_first(&mut s).contains("Your message still waits"));
+    assert!(s.text().contains("And the docs") && s.text().contains("Press r to send it"));
+    assert!(matches!(s.later(60), Action::None));
+    s.press(KeyCode::Char('r'));
+    let Action::Reply(answer, Some(_)) = s.press(KeyCode::Enter) else { panic!("{}", s.text()) };
+    assert_eq!(answer.typed, "And the docs");
+}
+
+#[test]
+fn an_agent_that_gets_a_message_is_not_removed() {
+    let mut s = Screen::new(100, 30, true, true);
+    s.put_in_line("And the docs");
+    s.first_is("done", "idle");
+    assert!(s.app.show("refund").unwrap());
+    s.press(KeyCode::Char('x'));
+    assert!(matches!(s.later(0), Action::None));
+    assert!(matches!(s.later(6), Action::Reply(..)));
+    assert!(matches!(s.press(KeyCode::Char('y')), Action::None));
+    assert!(s.text().contains("it is getting a message"));
 }
