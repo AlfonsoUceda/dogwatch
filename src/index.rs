@@ -5,9 +5,10 @@ use crate::archive::{self, Archive};
 use crate::transcript::{self, Role, Settings, Tokens, Usage};
 use crate::usage::Used;
 use anyhow::{Context, Result};
+use chrono::{Local, NaiveDate, TimeZone};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -396,28 +397,44 @@ impl Index {
     /// Tokens per session, day, model, and whether a subagent used them. An answer that was
     /// copied into a fork counts only for the session that was indexed first.
     pub fn usage(&self) -> Result<Vec<Used>> {
+        const QUARTER: i64 = 15 * 60 * 1000;
+        // Adding up here is much faster than in SQL, where finding the day of each row and looking
+        // for its copies take most of the time. In this order, copies follow each other.
         let mut q = self.db.prepare_cached(
-            "SELECT session, date(at / 1000, 'unixepoch', 'localtime') AS day, model, subagent,
-                    sum(input), sum(output), sum(cache_write), sum(cache_read)
-             FROM usage u
-             WHERE NOT EXISTS (SELECT 1 FROM usage o WHERE o.id = u.id AND o.session < u.session)
-             GROUP BY session, day, model, subagent",
+            "SELECT id, session, at, model, subagent, input, output, cache_write, cache_read
+             FROM usage ORDER BY id, session",
         )?;
-        let rows = q.query_map([], |r| {
-            Ok(Used {
-                session: r.get(0)?,
-                day: r.get::<_, String>(1)?.parse().unwrap_or_default(),
-                model: r.get(2)?,
-                subagent: r.get(3)?,
-                tokens: Tokens {
-                    input: r.get(4)?,
-                    output: r.get(5)?,
-                    cache_write: r.get(6)?,
-                    cache_read: r.get(7)?,
-                },
-            })
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut rows = q.query([])?;
+        let mut last = Vec::new();
+        // No time zone changes its day within a quarter of an hour.
+        let mut days: HashMap<i64, NaiveDate> = HashMap::new();
+        let mut models: Vec<String> = Vec::new();
+        let mut sums: BTreeMap<(i64, NaiveDate, usize, bool), Tokens> = BTreeMap::new();
+        while let Some(r) = rows.next()? {
+            let id = r.get_ref(0)?.as_bytes()?;
+            if id == last {
+                continue;
+            }
+            last.clear();
+            last.extend_from_slice(id);
+            let quarter = r.get::<_, i64>(2)?.div_euclid(QUARTER);
+            let day = *days.entry(quarter).or_insert_with(|| {
+                let at = Local.timestamp_millis_opt(quarter * QUARTER).single();
+                at.map(|at| at.date_naive()).unwrap_or_default()
+            });
+            let name = r.get_ref(3)?.as_str()?;
+            let model = models.iter().position(|m| m == name).unwrap_or_else(|| {
+                models.push(name.into());
+                models.len() - 1
+            });
+            *sums.entry((r.get(1)?, day, model, r.get(4)?)).or_default() +=
+                Tokens { input: r.get(5)?, output: r.get(6)?, cache_write: r.get(7)?, cache_read: r.get(8)? };
+        }
+        let used = |((session, day, model, subagent), tokens)| {
+            let model: &String = &models[model];
+            Used { session, day, model: model.clone(), subagent, tokens }
+        };
+        Ok(sums.into_iter().map(used).collect())
     }
 
     /// Every session, also those without a conversation to show.

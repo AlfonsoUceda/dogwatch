@@ -1,7 +1,7 @@
 //! Tokens used, by session and by project: what the usage screen shows and its keys.
 
 use crate::agents::Agent;
-use crate::index::{Index, Session};
+use crate::index::{Index, Session, Stamp};
 use crate::transcript::{self, Tokens};
 use anyhow::Result;
 use chrono::{Days, NaiveDate};
@@ -87,6 +87,8 @@ pub struct Summary {
 #[derive(Default)]
 pub struct Screen {
     used: Vec<Used>,
+    /// The state of the index that these are from.
+    read: Option<Stamp>,
     sessions: HashMap<i64, Session>,
     pub by_project: bool,
     /// Only the sessions of this directory.
@@ -98,7 +100,12 @@ pub struct Screen {
 
 impl Screen {
     pub fn load(&mut self, index: &Index, agents: &[Agent]) -> Result<()> {
-        self.used = index.usage()?;
+        // Asked before reading, so that what comes in between is read next time.
+        let stamp = index.stamp()?;
+        if self.read != Some(stamp) {
+            self.used = index.usage()?;
+            self.read = Some(stamp);
+        }
         self.sessions = index.sessions()?.into_iter().map(|s| (s.row, s)).collect();
         // Call a live session what the list of agents calls it.
         let names: HashMap<&str, &str> =
