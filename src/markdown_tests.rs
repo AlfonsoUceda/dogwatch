@@ -97,7 +97,7 @@ fn styles_words() {
 fn rows_point_at_the_original_text() {
     assert_eq!(
         sources("Each **line** is\n- `rounded` twice\n\n```sh\ncargo test\n```\n\n|a|b|\n|-|-|\n|1|2|", 40),
-        ["Each **line** is", "- `rounded` twice", "cargo test", "|a|b|", "|1|2|"]
+        ["Each **line** is", "- `rounded` twice", "cargo test", "|a|b|", "|a|b|", "|1|2|"]
     );
     // A wrapped line is one piece of the original.
     assert_eq!(sources("one **two three** four", 10), ["one **two", "three** four"]);
@@ -157,4 +157,34 @@ fn a_wide_table_wraps_its_cells_and_then_becomes_a_list() {
         drawn(text, 16),
         ["File: src/", "refund.rs", "Change: Rounds", "once at the end", "", "File: b", "Change: c"]
     );
+}
+
+#[test]
+fn a_part_has_no_signs_without_their_pair() {
+    let text = "a **b c** `d` [e](f) end\n\n```sh\nls\npwd\n```\n\nz";
+    let copy = |from: &str, to: &str| part(text, text.find(from).unwrap()..text.find(to).unwrap() + to.len());
+    assert_eq!(part(text, 0..text.len()), text);
+    assert_eq!(copy("a", "b"), "a b");
+    assert_eq!(copy("b", "end"), "b c `d` [e](f) end");
+    assert_eq!(copy("c**", "`d"), "c d");
+    assert_eq!(copy("e]", "end"), "e end");
+    assert_eq!(copy("end", "ls"), "end\n\nls");
+    assert_eq!(copy("pwd", "z"), "pwd\n\nz");
+    assert_eq!(copy("**b", "c**"), "**b c**");
+    // Code in a list, without the indentation of the list.
+    let list = "- x\n\n  ```\n  if a\n    b\n  ```\n\n      c\n      d";
+    assert_eq!(part(list, list.find("if").unwrap()..list.find("b\n").unwrap() + 1), "if a\n  b");
+    assert_eq!(part(list, list.find("c").unwrap()..list.len()), "c\nd");
+    // One tilde is no sign here.
+    assert_eq!(part("a ~b~ c", 0..4), "a ~b");
+}
+
+#[test]
+fn cells_lead_to_the_characters() {
+    let text = "- **é** `日本` [x](y)";
+    let row = rows(text, 40, plain()).remove(0);
+    let drawn: String = row.spans.iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(drawn, "• é 日本 x (y)");
+    let found: Vec<_> = row.cells.iter().map(|c| (&text[c.source.clone()], c.columns.clone())).collect();
+    assert_eq!(found, [("é", 2..3), (" ", 3..4), ("日", 4..6), ("本", 6..8), (" ", 8..9), ("x", 9..10)]);
 }
