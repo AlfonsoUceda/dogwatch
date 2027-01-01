@@ -39,7 +39,17 @@ pub struct Entry {
     /// Unix milliseconds.
     pub at: Option<i64>,
     pub messages: Vec<(Role, String)>,
+    pub settings: Settings,
     pub usage: Option<Usage>,
+}
+
+/// What a session runs with, as far as a line says. An empty text means that it has none.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Settings {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// The permission mode, by its name in the settings of Claude Code.
+    pub mode: Option<String>,
 }
 
 /// What one answer from the model used. Claude Code writes an answer as several lines that
@@ -84,6 +94,10 @@ pub fn parse_line(line: &str) -> Option<Entry> {
             let title = text("customTitle").or_else(|| text("aiTitle")).or_else(|| text("summary"))?;
             return Some(Entry { title: Some(clean(&title)), ..Default::default() });
         }
+        "permission-mode" => {
+            let settings = Settings { mode: Some(text("permissionMode")?), ..Default::default() };
+            return Some(Entry { settings, ..Default::default() });
+        }
         "user" | "assistant" => {}
         _ => return None,
     }
@@ -97,9 +111,17 @@ pub fn parse_line(line: &str) -> Option<Entry> {
         return usage.map(|u| Entry { at, usage: Some(u), ..Default::default() });
     }
 
-    let mut entry = Entry { cwd: text("cwd"), branch: text("gitBranch"), at, usage, ..Default::default() };
+    // Messages that Claude Code writes itself have a model of this name.
+    let synthetic = v["message"]["model"] == "<synthetic>";
+    let model = text_of(&v["message"]["model"]).filter(|_| !synthetic);
+    // A model without effort levels has none, so this must not keep the one of an earlier model.
+    let effort = model.as_ref().map(|_| text_of(&v["effort"]).unwrap_or_default());
+    let settings = Settings { model, effort, mode: text("permissionMode") };
+
+    let mut entry =
+        Entry { cwd: text("cwd"), branch: text("gitBranch"), at, usage, settings, ..Default::default() };
     let hidden = v["isMeta"] == true || v["isCompactSummary"] == true;
-    if hidden || v["message"]["model"] == "<synthetic>" {
+    if hidden || synthetic {
         return Some(entry);
     }
 
@@ -165,6 +187,10 @@ pub fn last_pull_request(path: &Path) -> Option<String> {
         (url.starts_with("https://") && url.contains("/pull/")).then(|| url.to_string())
     });
     urls.last()
+}
+
+fn text_of(value: &Value) -> Option<String> {
+    value.as_str().map(clean).filter(|s| !s.is_empty())
 }
 
 fn usage(message: &Value) -> Option<Usage> {
@@ -302,6 +328,28 @@ mod tests {
         let sub = parse_line(&line.replace("false", "true")).unwrap();
         assert!(sub.messages.is_empty());
         assert_eq!(sub.usage.unwrap().tokens.total(), 3287);
+    }
+
+    #[test]
+    fn reads_model_effort_and_mode() {
+        // Shapes taken from a transcript written by Claude Code 2.1.358.
+        let settings = |line: &str| {
+            let s = parse_line(line).unwrap().settings;
+            [s.model, s.effort, s.mode].map(|s| s.unwrap_or("-".into()))
+        };
+        let answer = r#"{"type":"assistant","isSidechain":false,"effort":"high","message":{"model":"claude-opus-5-6"}}"#;
+        assert_eq!(settings(answer), ["claude-opus-5-6", "high", "-"]);
+        assert_eq!(settings(&answer.replace(r#""effort":"high","#, "")), ["claude-opus-5-6", "", "-"]);
+        assert_eq!(settings(&answer.replace("claude-opus-5-6", "<synthetic>")), ["-", "-", "-"]);
+        let mode = r#"{"type":"permission-mode","permissionMode":"acceptEdits","sessionId":"s"}"#;
+        assert_eq!(settings(mode), ["-", "-", "acceptEdits"]);
+        let prompt = r#"{"type":"user","permissionMode":"plan","message":{"content":"hi"}}"#;
+        assert_eq!(settings(prompt), ["-", "-", "plan"]);
+        // A subagent can run with another model.
+        let sub = answer
+            .replace("false", "true")
+            .replace(r#""model""#, r#""id":"m","usage":{"input_tokens":1},"model""#);
+        assert_eq!(settings(&sub), ["-", "-", "-"]);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use crate::ask::{self, Running, Step};
 use crate::changes::{self, Changes, Target};
 use crate::clipboard;
 use crate::index::Index;
+use crate::modes::{self, Mode, Switched};
 use crate::notify::{self, Channel, Route, Watch};
 use crate::prompts;
 use crate::pulls::{self, Pull, Wanted, Watcher};
@@ -51,6 +52,9 @@ enum Update {
     /// An agent was moved to this folder, or not.
     Moved(String, Result<Moved>),
     Logs(String, Result<String>),
+    /// The agent with this conversation was switched to another mode, or not.
+    Switched(String, Switched),
+    SawMode(String, Mode),
     /// The desktop could not show an alert.
     AlertFailed,
     /// News about a question, with its number.
@@ -234,6 +238,8 @@ impl Loop {
                     Update::Logs(id, result) => {
                         self.app.set_logs(&id, result.map_err(|e| format!("{e:#}")));
                     }
+                    Update::Switched(session, done) => self.app.switched(&session, done)?,
+                    Update::SawMode(session, mode) => self.app.saw_mode(&session, mode)?,
                     Update::AlertFailed => Route::Bell.write(&mut io::stdout(), "")?,
                     Update::AskStep(n, step) if n == self.question => self.app.asking_step(&step),
                     Update::Answered(n, answer) if n == self.question => {
@@ -341,6 +347,15 @@ impl Loop {
                             let _ = send.send(Update::Logs(id, result));
                         });
                     }
+                    Action::Switch { id, session, to } => {
+                        self.app.notice = Some(Notice::ongoing(&format!("Switching to {}…", to.label())));
+                        let (send, claude) = (self.send.clone(), self.app.claude.clone());
+                        thread::spawn(move || {
+                            let done = modes::switch(&claude, &id, to);
+                            let _ = send.send(Update::Switched(session, done));
+                            let _ = send.send(list_agents(&claude));
+                        });
+                    }
                     Action::Reply(answer, past) => {
                         self.app.notice = Some(Notice::ongoing("Sending…"));
                         let (send, claude) = (self.send.clone(), self.app.claude.clone());
@@ -372,6 +387,7 @@ impl Loop {
                     }
                     Action::Open(command) => {
                         self.hand_over(terminal, command)?;
+                        self.look_at_mode();
                         break;
                     }
                 }
@@ -482,6 +498,18 @@ impl Loop {
                 let _ = send.send(Update::Skills(folder, result));
             });
         }
+    }
+
+    /// You may have switched the mode in Claude Code, which reports it only with the next turn.
+    fn look_at_mode(&self) {
+        let Some(agent) = self.app.current().and_then(|i| i.agent.clone()) else { return };
+        let Some(session) = agent.session_id.clone() else { return };
+        let (send, claude) = (self.send.clone(), self.app.claude.clone());
+        thread::spawn(move || {
+            if let Some(mode) = modes::look(&claude, &agent) {
+                let _ = send.send(Update::SawMode(session, mode));
+            }
+        });
     }
 
     /// Lends the terminal to a command, and takes it back when the command ends.

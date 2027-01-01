@@ -2,7 +2,7 @@
 //! a session leaves it when neither Claude Code nor the archive has the transcript.
 
 use crate::archive::{self, Archive};
-use crate::transcript::{self, Role, Tokens, Usage};
+use crate::transcript::{self, Role, Settings, Tokens, Usage};
 use crate::usage::Used;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
@@ -14,7 +14,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 /// Most messages loaded into the preview at once.
 pub const PREVIEW_LIMIT: i64 = 1500;
 
@@ -84,6 +84,7 @@ impl Index {
                    row INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, id TEXT NOT NULL,
                    cwd TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '',
                    title TEXT NOT NULL DEFAULT '', prompt TEXT NOT NULL DEFAULT '',
+                   model TEXT, effort TEXT, mode TEXT,
                    updated_at INTEGER NOT NULL DEFAULT 0, offset INTEGER NOT NULL DEFAULT 0);
                  CREATE INDEX sessions_id ON sessions(id);
                  CREATE TABLE messages(
@@ -231,7 +232,8 @@ impl Index {
             tx.execute("DELETE FROM messages WHERE session = ?", [row])?;
             tx.execute("DELETE FROM usage WHERE session = ? AND subagent = 0", [row])?;
             tx.execute(
-                "UPDATE sessions SET cwd='', branch='', title='', prompt='', updated_at=0 WHERE row = ?",
+                "UPDATE sessions SET cwd='', branch='', title='', prompt='', model=NULL, effort=NULL, mode=NULL,
+                 updated_at=0 WHERE row = ?",
                 [row],
             )?;
             offset = 0;
@@ -265,6 +267,14 @@ impl Index {
             }
             if let Some(title) = &entry.title {
                 tx.execute("UPDATE sessions SET title = ? WHERE row = ?", params![title, row])?;
+            }
+            if entry.settings != Settings::default() {
+                let Settings { model, effort, mode } = &entry.settings;
+                tx.prepare_cached(
+                    "UPDATE sessions SET model = coalesce(?, model), effort = coalesce(?, effort),
+                     mode = coalesce(?, mode) WHERE row = ?",
+                )?
+                .execute(params![model, effort, mode, row])?;
             }
             if let Some(at) = entry.at {
                 tx.execute(
@@ -466,6 +476,23 @@ impl Index {
         Ok(path.into())
     }
 
+    /// What a session ran with last.
+    pub fn settings(&self, session: i64) -> Result<Settings> {
+        let sql = "SELECT model, effort, mode FROM sessions WHERE row = ?";
+        let read = |r: &rusqlite::Row| Ok(Settings { model: r.get(0)?, effort: r.get(1)?, mode: r.get(2)? });
+        Ok(self.db.query_row(sql, [session], read)?)
+    }
+
+    /// Notes the mode that a session was seen in. Claude Code writes a new one to the transcript
+    /// only with the next turn, and that replaces this.
+    pub fn set_mode(&mut self, id: &str, mode: &str) -> Result<()> {
+        let Some(session) = self.by_id(id)? else { return Ok(()) };
+        // What was written before must not replace it later.
+        self.update(&self.transcript(session.row)?)?;
+        self.db.execute("UPDATE sessions SET mode = ? WHERE row = ?", params![mode, session.row])?;
+        Ok(())
+    }
+
     /// How many messages contain any of the words, per session row.
     pub fn hits(&self, query: &str) -> Result<HashMap<i64, usize>> {
         let Some(any) = any_term(query) else { return Ok(HashMap::new()) };
@@ -648,6 +675,24 @@ mod tests {
     fn append(path: &Path, text: &str) {
         let mut f = fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
         f.write_all(text.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_mode_that_was_seen_counts_until_the_transcript_has_a_newer_one() {
+        let (_tmp, mut index, dir) = setup();
+        let file = dir.join("s1.jsonl");
+        let mode = |name: &str| format!("{{\"type\":\"permission-mode\",\"permissionMode\":\"{name}\"}}\n");
+        append(&file, &(line("user", "hi", 1) + &mode("default")));
+        index.refresh().unwrap();
+        let now = |index: &Index| index.settings(1).unwrap().mode.unwrap();
+        assert_eq!(now(&index), "default");
+        append(&file, &mode("default"));
+        index.set_mode("s1", "plan").unwrap();
+        index.refresh().unwrap();
+        assert_eq!(now(&index), "plan");
+        append(&file, &mode("auto"));
+        index.refresh().unwrap();
+        assert_eq!(now(&index), "auto");
     }
 
     #[test]

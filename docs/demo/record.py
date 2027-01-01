@@ -31,7 +31,7 @@ COLS, ROWS = 80, 24
 MINUTE, HOUR, DAY = 60, 3600, 86400
 BACKGROUND, TEXT = "10161f", "d5dde8"
 BAR, KEY = "1a2434", "ffc45c"
-UP, DOWN, RIGHT, LEFT, ESC, NEXT_MATCH, SAVE = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D", "\x1b", "\x0e", "\x13"
+UP, DOWN, RIGHT, LEFT, ESC, NEXT_MATCH, SAVE, MODE = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D", "\x1b", "\x0e", "\x13", "\x1b[Z"
 
 # (name, project, started, fields of `claude agents --json`, conversation)
 AGENTS = [
@@ -218,7 +218,8 @@ def answers(session, last):
                     "input_tokens": 0.01, "output_tokens": 0.03}
             stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last - day * DAY))
             yield subagent, {
-                "type": "assistant", "isSidechain": subagent, "timestamp": stamp, "message": {
+                "type": "assistant", "isSidechain": subagent, "timestamp": stamp,
+                **({} if model == "haiku" else {"effort": "high" if model == "opus" else "medium"}), "message": {
                     "id": f"{session}-{day}-{subagent}", "content": [],
                     "model": MODELS["haiku" if subagent else model],
                     "usage": {name: int(tokens * share) for name, share in used.items()}}}
@@ -263,12 +264,22 @@ case "$1" in
     [ -f "$file" ] || file="{root}/no.skills"
     cat "$file" ;;
 agents) cat "{root}/agents.json" ;;
+attach) exec bash "{root}/attach" "$2" ;;
 --bg) mv "{self.next}"/*.jsonl "{self.projects}" && mv "{self.next}/agents.json" "{root}" && cat "{self.next}/id" ;;
 --resume) case "$*" in *"-- /cd "*) mv "{self.next}/agents.json" "{root}" ;; esac
     echo "backgrounded · bg${{2#agent-}}" ;;
 esac
 ''')
         claude.chmod(0o755)
+        # An open agent shows its mode below the prompt, and shift+tab goes to the next one.
+        (root / "attach").write_text(f'''stty raw -echo
+names=("⏵⏵ accept edits on" "⏸ plan mode on" "⏵⏵ auto mode on" "⏸ manual mode on")
+at=$(cat "{root}/$1.mode" 2>/dev/null || echo 0)
+while printf '\\033[2J\\033[H> \\r\\n%s' "${{names[at]}}" && read -rsn3; do
+    at=$(((at + 1) % 4))
+    echo $at > "{root}/$1.mode"
+done
+''')
         # A stand-in for GitHub's tool too, which knows the pull requests in `pulls`.
         self.pulls, tools = root / "pulls", root / "bin"
         self.pulls.mkdir()
@@ -294,6 +305,7 @@ esac
         self.say(session, messages, str(cwd), branch, at)
         used = list(answers(session, at))
         self.append(session, [line for subagent, line in used if not subagent])
+        self.append(session, [{"type": "permission-mode", "permissionMode": "acceptEdits"}])
         subagents = self.projects / session / "subagents"
         subagents.mkdir(parents=True)
         delegated = [line for subagent, line in used if subagent]
@@ -872,6 +884,23 @@ def search(clip):
     clip.press(DOWN, 1.2, "next session")
 
 
+def modes(clip):
+    clip.hold(0.8)
+    clip.press(DOWN, 0.5, "look at each agent")
+    clip.press(DOWN, 1.4, "its branch, model, effort and mode are above the conversation")
+    clip.press(MODE, 1.2, "switch its mode")
+    clip.press(DOWN, 0.9, "plan mode")
+    clip.press("\r", 0.6, "")
+    clip.happen(2, "it keeps working, without editing anything")
+    for _ in range(4):
+        clip.press(DOWN, 0.3, "go to one that is done")
+    clip.press(MODE, 0.8, "switch its mode")
+    clip.press(DOWN, 0.3)
+    clip.press(DOWN, 0.8, "auto mode")
+    clip.press("\r", 0.6, "")
+    clip.happen(2.2, "it starts its next task in that mode")
+
+
 def usage(clip):
     clip.press("u", 0.8, "tokens by session")
     for _ in range(3):
@@ -887,7 +916,7 @@ def usage(clip):
 
 
 NAMES = {UP: "↑", DOWN: "↓", RIGHT: "→", LEFT: "←", ESC: "esc", NEXT_MATCH: "ctrl+n", "\t": "tab", "\r": "enter",
-         "\x15": "ctrl+u", SAVE: "ctrl+s", " ": "space"}
+         "\x15": "ctrl+u", SAVE: "ctrl+s", MODE: "shift+tab", " ": "space"}
 
 
 def film(name, scene, binary, painter, out):
@@ -910,7 +939,7 @@ def main():
     parser.add_argument("--fonts", type=Path, default=Path("/usr/share/fonts/truetype/jetbrains-mono"))
     parser.add_argument("--only", nargs="+", help="names of the GIFs to record, instead of all")
     args = parser.parse_args()
-    scenes = {"copy": copy, "demo": tour, "diff": diff, "folders": folders, "history": history, "move": move,
+    scenes = {"copy": copy, "demo": tour, "diff": diff, "folders": folders, "history": history, "modes": modes, "move": move,
               "projects": projects, "prompts": prompts, "pulls": pulls, "replies": replies, "skills": skills, "search": search, "usage": usage}
     with ProcessPoolExecutor() as pool:
         films = [pool.submit(film, name, scene, args.binary.resolve(), Painter(args.fonts, 22), args.out)

@@ -5,9 +5,11 @@ use crate::app::select::{Row, Selection, cells};
 use crate::app::{App, Dialog, Group, Item, chosen};
 use crate::index::terms;
 use crate::markdown;
+use crate::modes::Mode;
 use crate::pulls::{Checks, Pull, Stage};
 use crate::theme::theme;
 use crate::transcript::{Role, without_worktree};
+use crate::usage::model_name;
 use crate::usage_ui;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -21,6 +23,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[path = "ui_changes.rs"]
 mod changes;
+#[path = "ui_modes.rs"]
+mod modes;
 #[path = "ui_projects.rs"]
 mod projects;
 #[path = "ui_reply.rs"]
@@ -254,6 +258,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             hints(&keys)
         }
         (Dialog::Reply(reply), _) => reply::keys(reply),
+        (Dialog::Mode { .. }, _) => hints(&[("enter", "switch"), ("↑↓", "mode"), ("esc", "cancel")]),
         (Dialog::Help, _) => hints(&[("any key", "close")]),
         (Dialog::Logs { .. }, _) => hints(&[("↑↓", "scroll"), ("g/G", "start, end"), ("esc", "back")]),
         _ if app.reading && !app.showing_changes() => {
@@ -297,6 +302,9 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             keys.extend(app.can_reply().map(|what| ("r", what)));
             keys.push(("c", "Claude Code"));
+            if app.can_switch() && app.selection.is_none() {
+                keys.push(("shift+tab", "mode"));
+            }
             if !app.query().is_empty() {
                 keys.push(("ctrl+n/p", "match"));
             }
@@ -354,9 +362,18 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             if app.can_reply().is_none() {
                 keys.remove(1);
             }
-            keys.extend([("l", "logs"), ("c", "Claude Code"), ("tab", "pane"), ("?", "help")]);
+            keys.extend([
+                ("l", "logs"),
+                ("c", "Claude Code"),
+                ("shift+tab", "mode"),
+                ("tab", "pane"),
+                ("?", "help"),
+            ]);
+            if !app.can_switch() {
+                keys.retain(|(key, _)| *key != "shift+tab");
+            }
             // At 80 columns not every key fits. The help lists these too.
-            for spare in ["tab", "c", "l", "u", "a", "n", "h"] {
+            for spare in ["tab", "shift+tab", "c", "l", "u", "a", "n", "h"] {
                 if hints(&keys).iter().map(Span::width).sum::<usize>() > area.width as usize {
                     keys.retain(|(key, _)| *key != spare);
                 }
@@ -625,6 +642,7 @@ fn tail(text: &str, width: usize) -> String {
 fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     match &mut app.dialog {
         Dialog::Help => return help(frame, area),
+        dialog @ Dialog::Mode { .. } => return modes::draw(frame, dialog, area),
         Dialog::Reply(reply) => return reply::draw(frame, reply, area),
         Dialog::NewAgent { picker: Some(_), .. } | Dialog::Move { .. } => {
             return projects::draw(frame, app, area);
@@ -662,14 +680,24 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     frame.render_widget(ends(vec![title], vec![corner], width), Rect { height: 1, ..area });
 
     let mut facts = vec![app.short_path(&item.cwd)];
+    // Claude Code says HEAD when the folder is on no branch.
+    let branch = item.session.as_ref().map(|s| s.branch.clone());
+    facts.extend(branch.filter(|b| !b.is_empty() && b != "HEAD"));
     if let Some(agent) = &item.agent {
         facts.push(format!("started {}", app.started(agent.started_at)));
     } else if let Some(s) = &item.session {
-        facts.extend((!s.branch.is_empty()).then(|| s.branch.clone()));
         facts.push(app.started(s.updated_at));
     }
     let facts = fit(vec![Span::styled(facts.join(" · "), dim())], width);
     frame.render_widget(Line::from(facts), Rect { y: area.y + 1, height: 1, ..area });
+
+    let mut above = 2;
+    let settings = settings(app);
+    if !settings.is_empty() {
+        let row = fit(settings, width);
+        frame.render_widget(Line::from(row), Rect { y: area.y + above, height: 1, ..area });
+        above += 1;
+    }
 
     let mut rows = None;
     if view.laid_out != Some((app.preview_version, width)) {
@@ -678,7 +706,6 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
         view.waiting = app.progress().is_some();
         view.laid_out = Some((app.preview_version, width));
     }
-    let mut above = 3;
     if let Some(pull) = app.pulls.get(&item.key) {
         // The title comes first: the list already has the status when there is little room.
         let row = vec![
@@ -687,9 +714,10 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
             Span::styled(format!(" · {}", pull.status()), pull_style(pull)),
         ];
         let row = fit(row, width);
-        frame.render_widget(Line::from(row), Rect { y: area.y + 2, height: 1, ..area });
-        above = 4;
+        frame.render_widget(Line::from(row), Rect { y: area.y + above, height: 1, ..area });
+        above += 1;
     }
+    above += 1;
     let area = Rect { y: area.y + above, height: area.height.saturating_sub(above), ..area };
     app.shown.area = area;
     if let Some(rows) = rows {
@@ -725,6 +753,27 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
         frame.render_widget(Span::styled(spinner(app), Style::new().fg(theme().working)), place);
     }
     select::draw(frame, app);
+}
+
+/// The model, effort and mode of a conversation, as far as Claude Code reported them.
+fn settings(app: &App) -> Vec<Span<'static>> {
+    let known = |text: &Option<String>| text.clone().filter(|t| !t.is_empty());
+    let settings = &app.preview.settings;
+    let mut facts = Vec::new();
+    facts.extend(known(&settings.model).map(|m| Span::styled(model_name(&m), dim())));
+    facts.extend(known(&settings.effort).map(|e| Span::styled(format!("{e} effort"), dim())));
+    facts.extend(app.mode().map(|mode| {
+        let color = if mode == Mode::Bypass { theme().failed } else { theme().text };
+        Span::styled(mode.label(), Style::new().fg(color))
+    }));
+    let mut out = Vec::new();
+    for fact in facts {
+        if !out.is_empty() {
+            out.push(Span::styled(" · ", dim()));
+        }
+        out.push(fact);
+    }
+    out
 }
 
 /// The wrapped conversation, what each line shows of it, and the line where the current match
@@ -1033,7 +1082,7 @@ fn help(frame: &mut Frame, area: Rect) {
         ("h", "past sessions; ←→ by day"),
         ("a", "ask about your past sessions"),
         ("u", "tokens by session and project"),
-        ("tab", "switch between the two panes"),
+        ("tab", "other pane; shift+tab its mode"),
         ("space v y", "choose messages or lines, copy"),
         ("q", "quit; agents keep running"),
     ];
