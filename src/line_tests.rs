@@ -41,3 +41,15 @@ fn a_message_that_cannot_be_saved_waits_all_the_same() {
     let line = Line::open(Some(dir.path().into()));
     assert!(line.file("../s1").is_none() && line.file("").is_none());
 }
+
+#[test]
+fn a_message_that_came_in_the_place_of_a_sent_one_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut line = Line::open(Some(dir.path().into()));
+    line.put("s1", "First").unwrap();
+    assert!(line.hold("s1"));
+    fs::write(dir.path().join("s1.txt"), "Second").unwrap();
+    line.remove("s1");
+    line.refresh();
+    assert_eq!(line.get("s1").unwrap().text, "Second");
+}

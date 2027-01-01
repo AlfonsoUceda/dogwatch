@@ -2,6 +2,7 @@
 //! left the main one. Only reads, and never takes git's locks, so it cannot get in the
 //! way of an agent that is committing.
 
+use crate::agents;
 use crate::transcript;
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
@@ -10,7 +11,12 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
+/// How long git can take. On a network drive that is gone, it would never end.
+const PATIENCE: Duration = Duration::from_secs(60);
 /// Most output read from `git diff`.
 const MAX_DIFF: u64 = 4 << 20;
 /// Most lines kept of one file, so that a lock file does not bury the rest.
@@ -318,8 +324,7 @@ fn command(dir: &Path, args: &[&str]) -> Command {
         .args(["--no-optional-locks", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false"])
         .args(args)
         .current_dir(dir)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null());
+        .env("LC_ALL", "C");
     // Set when dogwatch itself was started by git, and would point at the wrong repository.
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"] {
         command.env_remove(name);
@@ -328,8 +333,11 @@ fn command(dir: &Path, args: &[&str]) -> Command {
 }
 
 pub fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = match command(dir, args).output() {
-        Err(e) if e.kind() == ErrorKind::NotFound => bail!("Install git to see what agents changed."),
+    let missing = |e: &anyhow::Error| {
+        e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::NotFound)
+    };
+    let out = match agents::run(&mut command(dir, args), PATIENCE) {
+        Err(e) if missing(&e) => bail!("Install git to see what agents changed."),
         out => out.context("could not run git")?,
     };
     if !out.status.success() {
@@ -366,15 +374,30 @@ fn diff(top: &Path, from: &str) -> Result<(String, bool)> {
         from,
         "--",
     ];
-    let mut child = command(top, &args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-    let mut out = Vec::new();
-    let read = child.stdout.take().context("no output")?.take(MAX_DIFF).read_to_end(&mut out);
+    read_diff(command(top, &args), PATIENCE)
+}
+
+fn read_diff(mut command: Command, patience: Duration) -> Result<(String, bool)> {
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let stdout = child.stdout.take().context("no output")?;
+    let (send, done) = mpsc::channel();
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        let read = stdout.take(MAX_DIFF).read_to_end(&mut out);
+        let _ = send.send(read.map(|_| out));
+    });
+    let Ok(read) = done.recv_timeout(patience) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("git did not answer within {} seconds", patience.as_secs());
+    };
+    let out = read.as_ref().map(Vec::as_slice).unwrap_or_default();
     let cut = out.len() as u64 == MAX_DIFF;
     if cut {
         let _ = child.kill();
     }
     let status = child.wait()?;
-    read?;
+    let out = read?;
     if !cut && !status.success() {
         bail!("git could not compare this folder.");
     }

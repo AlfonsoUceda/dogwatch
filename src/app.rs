@@ -1,12 +1,11 @@
 //! What the screen shows and how keys change it. Nothing here touches the terminal.
 
-use crate::agents::{self, Agent, Phase};
+use crate::agents::{Agent, Phase};
 use crate::archive;
 use crate::ask::{self, Answer, Step};
 use crate::changes::{Changes, Target};
 use crate::index::{Index, Message, PREVIEW_LIMIT, Session, Stamp};
 use crate::modes::{self, Mode, Switched};
-use crate::open;
 use crate::projects::{self, Picker, Project};
 use crate::prompts;
 use crate::pulls::{Pull, Wanted};
@@ -302,7 +301,8 @@ pub enum Action {
     /// Show an address in the browser.
     Browse(String),
     /// Lend the terminal to Claude Code. Only the key for that leads here.
-    Open(Command),
+    /// Opens the conversation with this key, which is this past session if it is no agent.
+    Open(String, Option<Session>),
 }
 
 pub struct App {
@@ -352,6 +352,10 @@ pub struct App {
     pub dialog: Dialog,
     /// What you typed to a session and was not delivered, by the session.
     drafts: HashMap<String, String>,
+    /// The same for answers to a request or a question, which would mean something else later.
+    unanswered: HashMap<String, String>,
+    /// The conversation that Claude Code is about to open, unless you go on with something else.
+    opening: Option<String>,
     /// The agents that are being stopped, moved or switched, by their keys. Each of these can
     /// stop an agent and start it again, so two at once would undo each other.
     busy: Vec<String>,
@@ -458,6 +462,8 @@ impl App {
             below_usage: Default::default(),
             dialog: Dialog::None,
             drafts: HashMap::new(),
+            unanswered: HashMap::new(),
+            opening: None,
             busy: Vec::new(),
             line: Line::default(),
             sent: Vec::new(),
@@ -929,6 +935,7 @@ impl App {
         let typing = self.typing();
         self.notice.take_if(|n| !(typing && n.matters()));
         (self.follow, self.removing, self.awaited) = (false, false, None);
+        self.opening = None;
         self.warned &= key.code == KeyCode::Char('q');
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
@@ -1295,6 +1302,9 @@ impl App {
 
     fn start_move(&mut self, moving: Move, to: String) -> Action {
         self.dialog = Dialog::None;
+        if self.is_getting_message(moving.session()) {
+            return self.say("Not moved: it is getting a message.".into());
+        }
         self.follow = true;
         self.busy.push(moving.session().to_string());
         self.opened = Some(moving.session().to_string());
@@ -1379,6 +1389,9 @@ impl App {
                 let (id, key) = (id.clone(), key.clone());
                 self.dialog = Dialog::None;
                 if code == KeyCode::Char('y') {
+                    if self.is_getting_message(&key) {
+                        return self.say("Not stopped: it is getting a message.".into());
+                    }
                     self.busy.push(key.clone());
                     return Action::Stop(id, key);
                 }
@@ -1415,6 +1428,9 @@ impl App {
                         self.dialog = Dialog::None;
                         if now == Some(to) {
                             return self.say(format!("It is already in {}.", to.label()));
+                        }
+                        if self.is_getting_message(&session) {
+                            return self.say("Not switched: it is getting a message.".into());
                         }
                         self.busy.push(session.clone());
                         return Action::Switch { id, session, to };
@@ -1511,12 +1527,16 @@ impl App {
                 Next::Close => {
                     let (session, text) = (reply.session().to_string(), std::mem::take(&mut reply.text));
                     let waited = reply.waited;
+                    let drafts = match reply.kind {
+                        reply::Kind::Open => &mut self.drafts,
+                        _ => &mut self.unanswered,
+                    };
+                    if !text.trim().is_empty() {
+                        line::join(drafts.entry(session.clone()).or_default(), &text);
+                    }
                     self.dialog = Dialog::None;
                     let left = waited && self.leave_line(&session);
                     if !text.trim().is_empty() {
-                        let mut draft = self.drafts.remove(&session).unwrap_or_default();
-                        line::join(&mut draft, &text);
-                        self.drafts.insert(session, draft);
                         let kept = "Kept what you typed. Press r to go on with it.";
                         return self.say(if left {
                             format!("It no longer waits. {kept}")
@@ -1568,26 +1588,31 @@ impl App {
             return Action::None;
         }
         let Some(item) = self.current().cloned() else { return Action::None };
-        // List again right before opening: the list on screen can be seconds old.
-        let command = agents::list(&self.claude).and_then(|agents| {
-            let live = agents.iter().find(|a| a.key() == item.key);
-            match (&item.session, live) {
-                (_, Some(agent)) => open::attach(&self.claude, agent),
-                (Some(session), None) => {
-                    let command = open::session(&self.claude, session, &agents)?;
-                    self.index.restore(session.row)?;
-                    Ok(open::in_background(&self.claude, session)?.unwrap_or(command))
-                }
-                (None, None) => anyhow::bail!("this agent is no longer there"),
-            }
-        });
-        match command {
-            Ok(command) => {
-                self.opened = Some(item.key);
-                Action::Open(command)
-            }
-            Err(e) => self.fail(format!("Can't open it: {e:#}")),
+        if let Some(session) = &item.session
+            && let Err(e) = self.index.restore(session.row)
+        {
+            return self.fail(format!("Can't open it: {e:#}"));
         }
+        self.busy.push(item.key.clone());
+        self.opening = Some(item.key.clone());
+        Action::Open(item.key, item.session)
+    }
+
+    /// Claude Code can open a conversation now, or not. Returns the command that does it, unless
+    /// you went on with something else in the meantime.
+    pub fn ready_to_open(&mut self, key: String, result: Result<Command>) -> Option<Command> {
+        self.freed(&key);
+        let waits = self.opening.take_if(|opening| *opening == key).is_some();
+        match result {
+            Ok(command) if waits => {
+                self.notice.take_if(|n| !n.matters());
+                self.opened = Some(key);
+                return Some(command);
+            }
+            Ok(_) => self.tell(Notice::done("It is ready. Press c on it to open it.")),
+            Err(e) => self.tell(Notice::error(format!("Can't open it: {e:#}"))),
+        }
+        None
     }
 
     fn logs(&mut self) -> Action {
@@ -1738,7 +1763,7 @@ impl App {
                     "Removed. Its conversation stays in your history."
                 };
                 if let Some(comments) = comments {
-                    line::join(self.drafts.entry(of.key).or_default(), &comments);
+                    self.keep(&of.key, &comments);
                 }
                 self.tell(Notice::done(text));
             }
@@ -1766,6 +1791,12 @@ impl App {
             return true;
         }
         false
+    }
+
+    /// Whether a message goes to an agent, or something else is done to it. One that waited can
+    /// have gone out while a question about the agent was open.
+    fn is_getting_message(&self, key: &str) -> bool {
+        self.busy.iter().any(|k| k == key) || self.is_delivering(key)
     }
 
     fn freed(&mut self, key: &str) {
@@ -1870,6 +1901,12 @@ impl App {
         match reply {
             Ok(mut reply) => {
                 let session = reply.session().to_string();
+                // Its agent was removed elsewhere, so there is no diff to show them in.
+                if reply.is_past()
+                    && let Some(comments) = self.take_comments(&session)
+                {
+                    self.keep(&session, &comments);
+                }
                 if reply.is_message() {
                     match self.take_from_line(&session) {
                         Ok(Some(text)) => (reply.text, reply.waited) = (text, true),
@@ -1880,8 +1917,13 @@ impl App {
                         }
                     }
                 }
+                // A message that you kept is no answer, and a request would not even show it.
+                let drafts = match reply.kind {
+                    reply::Kind::Open => &mut self.drafts,
+                    _ => &mut self.unanswered,
+                };
                 if !reply.waited
-                    && let Some(text) = self.drafts.remove(&session)
+                    && let Some(text) = drafts.remove(&session)
                 {
                     reply.text = text;
                 }
@@ -1894,6 +1936,16 @@ impl App {
         }
     }
 
+    /// How many texts you typed are kept only until dogwatch quits.
+    pub(super) fn kept(&self) -> usize {
+        self.drafts.len() + self.unanswered.len() + self.unstarted.len()
+    }
+
+    /// Keeps a text for when you write to a conversation again.
+    pub(super) fn keep(&mut self, session: &str, text: &str) {
+        line::join(self.drafts.entry(session.into()).or_default(), text);
+    }
+
     pub fn replied(&mut self, answer: reply::Answer, result: Result<()>) {
         self.sent_arrived(&answer.session, result.is_ok());
         if self.line_moved(&answer, &result) {
@@ -1903,7 +1955,11 @@ impl App {
             Ok(()) => self.tell(Notice::done("Sent.")),
             Err(e) => {
                 if !answer.typed.is_empty() {
-                    self.drafts.insert(answer.session, answer.typed);
+                    let drafts = match answer.request() {
+                        None => &mut self.drafts,
+                        Some(_) => &mut self.unanswered,
+                    };
+                    line::join(drafts.entry(answer.session).or_default(), &answer.typed);
                 }
                 self.notice = Some(Notice::error(format!("Not sent: {e:#}")));
             }
