@@ -81,7 +81,7 @@ pub fn draw(frame: &mut Frame, reply: &mut Reply, area: Rect) {
             };
             bottom.push(Line::styled(hint, dim()));
         }
-        Kind::Open => {}
+        Kind::Open => bottom.extend(reply.waits.map(|why| Line::styled(why, dim()))),
     }
     if reply.typing() {
         // The block at the end is the cursor.
@@ -135,7 +135,10 @@ pub fn keys(reply: &Reply) -> Vec<Span<'static>> {
         Kind::Choices { questions, answers, .. } if answers.len() + 1 < questions.len() => {
             vec![("enter", "next question"), ("esc", "cancel")]
         }
-        _ => vec![("enter", "send"), ("esc", "cancel")],
+        _ => {
+            let send = if reply.waits.is_some() { "send when it finishes" } else { "send" };
+            vec![("enter", send), ("esc", if reply.waited { "take it out of the line" } else { "cancel" })]
+        }
     };
     if reply.above > 0 && reply.below == 0 {
         keys.push(("↑", "read what came before"));

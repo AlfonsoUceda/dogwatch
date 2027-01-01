@@ -11,7 +11,8 @@ EMOJICMD   asks to run wide characters    OPENQ     asks in its own words
 TWOASK     asks for two commands at once  PLANIT    asks to approve a plan
 WRITE      makes a worktree and a file    FAIL      the request to the model fails
 SLOW       answers for a minute or more   GIVEUP    says that it cannot do it
-LONG       answers with 120 paragraphs    (other)   a short answer
+LONG       answers with 120 paragraphs    SERVER    leaves a command running for 25 seconds
+(other)    a short answer
 
 Each request is noted in FOLDER/model.log.
 """
@@ -49,6 +50,7 @@ ACTIONS = {
     "OPENQ": ["I can keep the old API or drop it. Which one do you want?"],
     "GIVEUP": ["The premise is false. Giving up."],
     "PERM": ["I need to run a command.", bash("curl -s http://example.invalid/deploy", "Deploy")],
+    "SERVER": [("Bash", {"command": "sleep 25", "description": "A server", "run_in_background": True})],
     "SLOW": ["Working on it, step by step. " * 60],
     "LONG": ["\n\n".join(f"Paragraph {i} about rounding, with **bold** and `code` text." for i in range(120))],
 }
