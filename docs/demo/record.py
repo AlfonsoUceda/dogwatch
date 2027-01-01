@@ -641,7 +641,15 @@ def copy(clip):
     clip.press(LEFT, 1)
     clip.press("y", 1.5, "copy all of it")
     clip.pasted(2.2)
-    clip.press(RIGHT, 0.8, "go to the next one")
+    clip.press(" ", 1.2, "start here to choose several")
+    for _ in range(7):
+        clip.press(UP, 0.45, "scroll, and it grows message by message")
+    clip.hold(1)
+    clip.press("y", 1.5, "copy all of them")
+    clip.pasted(2.8)
+    clip.terminal.press(ESC)
+    for _ in range(3):
+        clip.press(RIGHT, 0.5, "go to the last one")
     clip.press("v", 1.2, "choose lines in it")
     for _ in range(3):
         clip.press(DOWN, 0.4, "go to the first one")
@@ -887,7 +895,7 @@ def usage(clip):
 
 
 NAMES = {UP: "↑", DOWN: "↓", RIGHT: "→", LEFT: "←", ESC: "esc", NEXT_MATCH: "ctrl+n", "\t": "tab", "\r": "enter",
-         "\x15": "ctrl+u", SAVE: "ctrl+s"}
+         "\x15": "ctrl+u", SAVE: "ctrl+s", " ": "space"}
 
 
 def film(name, scene, binary, painter, out):

@@ -27,17 +27,12 @@ pub struct Place {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
-    Message(i64),
+    /// Whole messages without the tools between them. Without a mark, only one.
+    Messages { mark: Option<i64>, at: i64 },
     /// Whole rows. Without a mark, only the one with the cursor.
-    Lines {
-        mark: Option<Place>,
-        cursor: Place,
-    },
+    Lines { mark: Option<Place>, cursor: Place },
     /// What the mouse was dragged over, from one character to another.
-    Text {
-        from: (Place, Place),
-        to: (Place, Place),
-    },
+    Text { from: (Place, Place), to: (Place, Place) },
 }
 
 /// The part of a message that one row shows.
@@ -110,7 +105,7 @@ impl App {
     /// The message that is chosen, or the one that holds the chosen line or text.
     pub fn chosen_message(&self) -> Option<&Message> {
         self.message(match self.selection.as_ref()? {
-            Selection::Message(id) => *id,
+            Selection::Messages { at, .. } => *at,
             Selection::Lines { cursor, .. } => cursor.message,
             Selection::Text { to, .. } => to.0.message,
         })
@@ -120,19 +115,35 @@ impl App {
         // Hold the conversation still, also when it grows.
         self.scroll.get_or_insert(self.shown.top);
         self.selection = Some(selection);
-        self.reveal = true;
+        (self.reveal, self.held) = (true, true);
     }
 
     /// Keys for choosing in the conversation being read. `None` leaves the key to others.
-    pub(super) fn select_key(&mut self, code: KeyCode, ctrl: bool, page: usize) -> Option<Action> {
-        if !self.reading || ctrl || self.showing_changes() {
+    pub(super) fn select_key(&mut self, key: KeyEvent, page: usize) -> Option<Action> {
+        if !self.reading || key.modifiers.contains(KeyModifiers::CONTROL) || self.showing_changes() {
             return None;
         }
         let page = page.max(2) as isize - 1;
-        match (code, self.selection) {
+        let arrow = matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right);
+        if arrow && key.modifiers.contains(KeyModifiers::SHIFT) {
+            match self.selection {
+                None | Some(Selection::Messages { mark: None, .. }) => self.mark_message(),
+                Some(Selection::Lines { mark: None, cursor }) => {
+                    self.selection = Some(Selection::Lines { mark: Some(cursor), cursor });
+                }
+                _ => {}
+            }
+        }
+        match (key.code, self.selection) {
             (KeyCode::Left, _) => self.next_message(-1),
             (KeyCode::Right, _) => self.next_message(1),
-            (KeyCode::Char('y'), None) => {
+            (KeyCode::Char(' '), Some(Selection::Messages { mark: Some(_), at })) => {
+                self.selection = Some(Selection::Messages { mark: None, at });
+            }
+            (KeyCode::Char(' '), _) => self.mark_message(),
+            (KeyCode::Char('y'), selection)
+                if selection.is_none() || self.mark().is_none() && self.is_out_of_view() =>
+            {
                 self.say("Choose a message with ← and → first, or lines with v.".into());
             }
             (KeyCode::Char('y'), Some(_)) => return Some(self.copy()),
@@ -141,7 +152,32 @@ impl App {
                 self.selection = Some(Selection::Lines { mark, cursor });
             }
             (KeyCode::Char('v'), _) => self.choose_line(),
+            (KeyCode::Esc, Some(Selection::Messages { mark: Some(_), at })) => {
+                self.selection = Some(Selection::Messages { mark: None, at });
+            }
+            // One message is always chosen after scrolling, so that is no step to go back from.
+            (KeyCode::Esc | KeyCode::Home | KeyCode::End, Some(Selection::Messages { mark: None, .. }))
+            | (KeyCode::Char('g' | 'G'), Some(Selection::Messages { mark: None, .. })) => {
+                self.selection = None;
+                return None;
+            }
+            (KeyCode::Home | KeyCode::Char('g'), Some(Selection::Messages { mark, .. })) => {
+                let at = self.neighbour(i64::MIN, 1)?;
+                self.choose(Selection::Messages { mark, at });
+            }
+            (KeyCode::End | KeyCode::Char('G'), Some(Selection::Messages { mark, .. })) => {
+                let at = self.neighbour(i64::MAX, -1)?;
+                self.choose(Selection::Messages { mark, at });
+            }
             (KeyCode::Esc, Some(_)) => self.selection = None,
+            (KeyCode::Up | KeyCode::Char('k'), None | Some(Selection::Messages { .. })) => {
+                self.scroll_messages(-1);
+            }
+            (KeyCode::Down | KeyCode::Char('j'), None | Some(Selection::Messages { .. })) => {
+                self.scroll_messages(1);
+            }
+            (KeyCode::PageUp, None | Some(Selection::Messages { .. })) => self.scroll_messages(-page),
+            (KeyCode::PageDown, None | Some(Selection::Messages { .. })) => self.scroll_messages(page),
             (KeyCode::Up | KeyCode::Char('k'), Some(Selection::Lines { .. })) => self.move_line(-1),
             (KeyCode::Down | KeyCode::Char('j'), Some(Selection::Lines { .. })) => self.move_line(1),
             (KeyCode::PageUp, Some(Selection::Lines { .. })) => self.move_line(-page),
@@ -153,31 +189,91 @@ impl App {
         Some(Action::None)
     }
 
+    fn is_out_of_view(&self) -> bool {
+        matches!(self.selection, Some(Selection::Messages { .. })) && self.chosen_in_view().is_none()
+    }
+
     /// The chosen message, unless it was scrolled out of view.
     fn chosen_in_view(&self) -> Option<i64> {
         let id = self.chosen_message()?.id;
         (self.reveal || self.shown.is_visible(&self.shown.rows_of(id))).then_some(id)
     }
 
-    /// Goes to the message before or after the chosen one. Starts at the last one on screen.
-    /// Skips the tools, of which there can be dozens between two messages.
-    fn next_message(&mut self, step: isize) {
-        let said: Vec<i64> =
-            self.preview.messages.iter().filter(|m| m.role != Role::Tool).map(|m| m.id).collect();
-        let to = match self.chosen_in_view() {
-            Some(id) if step < 0 => said.iter().rev().find(|m| **m < id),
-            Some(id) => said.iter().find(|m| **m > id),
-            None => {
-                let rows = |id: &&i64| self.shown.rows_of(**id);
-                let starts = |id: &&i64| rows(id).start >= self.shown.top && self.shown.is_visible(&rows(id));
-                let last = said.iter().rev().find(starts);
-                last.or_else(|| said.iter().rev().find(|id| self.shown.is_visible(&rows(id)))).or(said.last())
-            }
-        };
-        // At either end, the one it is on stays chosen.
-        if let Some(id) = to.copied().or_else(|| self.chosen_in_view()) {
-            self.choose(Selection::Message(id));
+    /// The last message that starts on screen, or that is on screen at all.
+    fn message_on_screen(&self) -> Option<i64> {
+        let Shown { rows, area, top } = &self.shown;
+        let said = |r: &&Row| !r.tool;
+        let mut shown = rows.iter().skip(*top).take(area.height.into()).flatten().filter(said).rev();
+        let last = shown.clone().next();
+        shown.find(|r| r.text.start == 0).or(last).map(|r| r.message)
+    }
+
+    /// The message before or after another one. Skips the tools, of which there can be dozens
+    /// between two messages.
+    fn neighbour(&self, id: i64, step: isize) -> Option<i64> {
+        let mut said = self.preview.messages.iter().filter(|m| m.role != Role::Tool).map(|m| m.id);
+        if step < 0 { said.rfind(|m| *m < id) } else { said.find(|m| *m > id) }
+    }
+
+    fn mark(&self) -> Option<i64> {
+        match self.selection {
+            Some(Selection::Messages { mark, .. }) => mark,
+            _ => None,
         }
+    }
+
+    /// Marks the chosen message, so that going to others chooses all of them up to there.
+    fn mark_message(&mut self) {
+        let last = || self.preview.messages.iter().rev().find(|m| m.role != Role::Tool).map(|m| m.id);
+        if let Some(at) = self.chosen_in_view().or_else(|| self.message_on_screen()).or_else(last) {
+            self.choose(Selection::Messages { mark: Some(at), at });
+        }
+    }
+
+    /// Goes to the message before or after the chosen one. Starts at the last one on screen.
+    fn next_message(&mut self, step: isize) {
+        let mark = self.mark();
+        let to = match self.chosen_in_view() {
+            // At either end, the one it is on stays chosen.
+            Some(id) => self.neighbour(id, step).or(Some(id)),
+            None => self.message_on_screen().or_else(|| self.neighbour(i64::MAX, -1)),
+        };
+        if let Some(at) = to {
+            self.choose(Selection::Messages { mark, at });
+        }
+    }
+
+    /// Scrolls, and takes the chosen message along: one message for each line until it is at the
+    /// edge of the screen. One that does not fit is read to its end first.
+    fn scroll_messages(&mut self, lines: isize) {
+        let step = lines.signum();
+        let mark = self.mark();
+        let mut chosen = self.chosen_message().map(|m| m.id).filter(|_| mark.is_some());
+        chosen = chosen.or(self.chosen_in_view());
+        for _ in 0..lines.unsigned_abs() {
+            self.scroll_by(step);
+            let Some((at, to)) = chosen.and_then(|at| Some((at, self.neighbour(at, step)?))) else {
+                continue;
+            };
+            let (at, next) = (self.shown.rows_of(at), self.shown.rows_of(to));
+            let (top, bottom) = (self.shown.top, self.shown.top + self.shown.area.height as usize);
+            let reached = if step < 0 {
+                at.start >= top && next.end > top
+            } else {
+                at.end <= bottom && next.start < bottom
+            };
+            if reached {
+                chosen = Some(to);
+            }
+        }
+        if mark.is_none() {
+            chosen = chosen.filter(|id| self.shown.is_visible(&self.shown.rows_of(*id)));
+            chosen = chosen.or_else(|| self.message_on_screen());
+        }
+        self.selection = chosen.map(|at| Selection::Messages { mark, at });
+        // Without a mark, the end of the conversation is followed as it grows.
+        self.held = mark.is_some();
+        self.reveal = false;
     }
 
     /// Puts the cursor on the first line of the chosen message.
@@ -203,9 +299,11 @@ impl App {
     /// Where the chosen text starts and ends.
     pub fn chosen_span(&self) -> Option<(Place, Place)> {
         Some(match self.selection? {
-            Selection::Message(message) => {
-                let end = self.message(message)?.text.len();
-                (Place { message, at: 0 }, Place { message, at: end })
+            Selection::Messages { mark, at } => {
+                let mark = mark.unwrap_or(at);
+                let last = mark.max(at);
+                let end = self.message(last)?.text.len();
+                (Place { message: mark.min(at), at: 0 }, Place { message: last, at: end })
             }
             Selection::Lines { mark, cursor } => {
                 let mark = mark.unwrap_or(cursor);
@@ -220,12 +318,24 @@ impl App {
     /// The part of a message that is chosen.
     pub fn chosen_part(&self, message: &Message) -> Option<Range<usize>> {
         let (from, to) = self.chosen_span()?;
+        let whole = matches!(self.selection, Some(Selection::Messages { .. }));
+        if whole && message.role == Role::Tool {
+            return None;
+        }
         if message.id < from.message || message.id > to.message {
             return None;
         }
         let start = if message.id == from.message { from.at } else { 0 };
         let end = if message.id == to.message { to.at } else { message.text.len() };
         Some(start..end)
+    }
+
+    /// How many messages are chosen.
+    pub fn chosen_count(&self) -> usize {
+        let Some(Selection::Messages { mark, at }) = self.selection else { return 0 };
+        let mark = mark.unwrap_or(at);
+        let chosen = mark.min(at)..=mark.max(at);
+        self.preview.messages.iter().filter(|m| m.role != Role::Tool && chosen.contains(&m.id)).count()
     }
 
     fn chosen_text(&self) -> String {
@@ -276,7 +386,13 @@ impl App {
                         self.shown.top,
                     );
                 }
-                self.scroll_by(if up { -WHEEL } else { WHEEL });
+                let lines = if up { -WHEEL } else { WHEEL };
+                let messages = matches!(self.selection, None | Some(Selection::Messages { .. }));
+                if self.reading && messages && self.pressed.is_none() {
+                    self.scroll_messages(lines);
+                } else {
+                    self.scroll_by(lines);
+                }
                 if self.pressed.is_some() {
                     self.drag_to(x, y);
                 }
@@ -284,7 +400,9 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) if area.contains((x, y).into()) => {
                 self.notice = None;
                 self.reading = true;
-                self.selection = None;
+                if self.mark().is_none() {
+                    self.selection = None;
+                }
                 self.scroll = Some(self.shown.top);
                 self.pressed = self.character(x, y);
                 self.pointer = (x, y);
@@ -295,15 +413,16 @@ impl App {
                 self.drag_to(x, y);
             }
             MouseEventKind::Up(MouseButton::Left) if self.pressed.take().is_some() => {
-                if self.selection.is_some() {
+                if matches!(self.selection, Some(Selection::Text { .. })) {
                     return Ok(self.copy());
                 }
-                // A click chooses the message.
+                // A click chooses the message, or all of them from the mark to there.
                 let row = self.shown.rows.get(self.shown.top + y.saturating_sub(area.y) as usize);
                 if let Some(Some(row)) = row.filter(|_| area.contains((x, y).into()))
                     && !row.tool
                 {
-                    self.selection = Some(Selection::Message(row.message));
+                    self.selection = Some(Selection::Messages { mark: self.mark(), at: row.message });
+                    self.held = true;
                 }
             }
             _ => {}
@@ -334,7 +453,11 @@ impl App {
 
     fn drag_to(&mut self, x: u16, y: u16) {
         let (Some(from), Some(to)) = (self.pressed, self.character(x, y)) else { return };
-        self.selection = (from != to).then_some(Selection::Text { from, to });
+        if from != to {
+            self.selection = Some(Selection::Text { from, to });
+        } else if matches!(self.selection, Some(Selection::Text { .. })) {
+            self.selection = None;
+        }
     }
 
     /// Where the character at a point of the screen starts and ends. Next to a row, that is the
