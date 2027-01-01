@@ -272,6 +272,11 @@ pub enum Action {
     Copy(String),
     /// Show an address in the browser.
     Browse(String),
+    /// Ask an agent, by its key in the list, to fix the checks of the pull request at an address.
+    Fix {
+        key: String,
+        url: String,
+    },
     /// Lend the terminal to Claude Code. Only the key for that leads here.
     Open(Command),
 }
@@ -326,6 +331,8 @@ pub struct App {
     /// The agents that are being stopped, moved or switched, by their keys. Each of these can
     /// stop an agent and start it again, so two at once would undo each other.
     busy: Vec<String>,
+    /// The agents whose failed checks are being read, by their keys.
+    fixing: HashSet<String>,
     /// What waits for agents that are still at work.
     pub line: Line,
     /// What was sent and is not in the transcript yet, or has no reaction yet.
@@ -418,6 +425,7 @@ impl App {
             dialog: Dialog::None,
             drafts: HashMap::new(),
             busy: Vec::new(),
+            fixing: HashSet::new(),
             line: Line::default(),
             sent: Vec::new(),
             unstarted: Vec::new(),
@@ -971,6 +979,7 @@ impl App {
             KeyCode::Char('l') => return Ok(self.logs()),
             KeyCode::Char('c') => return Ok(self.open()),
             KeyCode::Char('o') => return Ok(self.browse()),
+            KeyCode::Char('F') => return Ok(self.fix_checks()),
             KeyCode::Char('x') => self.ask_to_stop(),
             KeyCode::Char('r') => self.reply(),
             KeyCode::Char('m') => self.pick_move(),
@@ -1616,6 +1625,66 @@ impl App {
                 Action::Browse(url)
             }
             None => self.say("It has no pull request to open.".into()),
+        }
+    }
+
+    /// Whether `F` can ask the selected agent to fix its checks.
+    pub fn can_fix(&self) -> bool {
+        let Some(item) = self.current() else { return false };
+        item.agent.as_ref().is_some_and(reply::can_take)
+            && self.pulls.get(&item.key).is_some_and(Pull::needs_fix)
+            && !self.fixing.contains(&item.key)
+    }
+
+    fn fix_checks(&mut self) -> Action {
+        let Some(item) = self.current() else { return Action::None };
+        let Some(agent) = &item.agent else {
+            return self.say("Only agents can fix checks, not past sessions.".into());
+        };
+        let Some(pull) = self.pulls.get(&item.key) else {
+            return self.say("It has no pull request.".into());
+        };
+        if !pull.needs_fix() {
+            return self.say(format!("No checks to fix: #{} is {}.", pull.number, pull.status()));
+        }
+        if !reply::can_take(agent) {
+            return self.say("It is open in another terminal. Ask it there.".into());
+        }
+        let (key, url) = (item.key.clone(), pull.url.clone());
+        if self.is_sending(&key) {
+            return self.say("Your last message is still on its way.".into());
+        }
+        if !self.fixing.insert(key.clone()) {
+            return self.say("Still reading what failed.".into());
+        }
+        Action::Fix { key, url }
+    }
+
+    /// Whether the last message to an agent has this text.
+    fn was_told(&self, key: &str, text: &str) -> bool {
+        let session = self.index.by_id(key).ok().flatten();
+        let messages = session.and_then(|s| self.index.messages(s.row, None).ok()).unwrap_or_default();
+        let last = messages.iter().rfind(|m| m.role == Role::User);
+        last.is_some_and(|m| m.text.contains(text))
+    }
+
+    /// The message about the failed checks of an agent was written, or there is none to send.
+    pub fn read_checks(&mut self, key: &str, message: Result<Option<String>>) -> Action {
+        self.fixing.remove(key);
+        match message {
+            Ok(Some(text)) => match self.agents.iter().find(|a| a.key() == key).map(Agent::phase) {
+                None => self.fail("Not sent: the agent is gone.".into()),
+                _ if self.in_line(key).is_some_and(|waits| waits.contains(&text)) => {
+                    self.say("The agent gets these errors when it finishes.".into())
+                }
+                // GitHub shows the failure until the agent pushes, so it is easy to ask twice.
+                Some(Phase::Working | Phase::NeedsInput) if self.was_told(key, &text) => {
+                    self.say("The agent has these errors already, and is still at work.".into())
+                }
+                _ => self.write(key, text),
+            },
+            Ok(None) => self.say("Its checks no longer fail.".into()),
+            Err(e) => self.fail(format!("Can't read the checks: {e:#}")),
         }
     }
 

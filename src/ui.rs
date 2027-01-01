@@ -374,6 +374,9 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
                 None => {}
             }
             keys.extend(app.can_reply().map(|what| ("r", what)));
+            if app.can_fix() && app.selection.is_none() {
+                keys.push(("F", "fix checks"));
+            }
             keys.push(("c", "Claude Code"));
             if app.can_switch() && app.selection.is_none() {
                 keys.push(("shift+tab", "mode"));
@@ -432,6 +435,9 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             if app.current().is_some_and(|i| app.pulls.contains_key(&i.key)) {
                 keys.insert(3, ("o", "browser"));
             }
+            if app.can_fix() {
+                keys.insert(2, ("F", "fix checks"));
+            }
             if app.can_reply().is_none() {
                 keys.remove(1);
             }
@@ -456,7 +462,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
                 keys.insert(1, ("l", "logs"));
             }
             // At 80 columns not every key fits. The help lists these too.
-            for spare in ["tab", "shift+tab", "c", "l", "u", "a", "n", "h"] {
+            for spare in ["tab", "shift+tab", "c", "l", "u", "a", "n", "h", "o"] {
                 if (spare, failed) != ("l", true)
                     && hints(&keys).iter().map(Span::width).sum::<usize>() > area.width as usize
                 {

@@ -127,6 +127,16 @@ HISTORY = [
 ]
 
 
+# What GitHub has of a check that failed.
+FAILED_LOG = """2026-12-31T10:00:00.0000000Z ##[group]Run npx playwright test
+2026-12-31T10:00:00.1000000Z ##[endgroup]
+2026-12-31T10:00:09.0000000Z Running 24 tests using 2 workers
+2026-12-31T10:00:41.0000000Z   1) tests/signup.spec.ts:12 creates an account
+2026-12-31T10:00:41.0000000Z      Timed out: the button "Sign up" is disabled
+2026-12-31T10:00:41.0000000Z   1 failed, 23 passed (32s)
+2026-12-31T10:00:41.1000000Z ##[error]Process completed with exit code 1.
+"""
+
 # What the first agent changed: (path, before, after)
 REFUND = [
     ("src/refund.rs", """\
@@ -299,7 +309,8 @@ done
         self.pulls.mkdir()
         tools.mkdir()
         gh = tools / "gh"
-        gh.write_text(f'#!/bin/sh\ncat "{self.pulls}/${{3##*/}}" 2>/dev/null && exit\n'
+        gh.write_text(f'#!/bin/sh\n[ "$1" = api ] && exec cat "{self.pulls}/log"\n'
+                      f'cat "{self.pulls}/${{3##*/}}" 2>/dev/null && exit\n'
                       'echo "no pull requests found" >&2\nexit 1\n')
         gh.chmod(0o755)
         # And for the clipboard, to show what was copied.
@@ -367,9 +378,11 @@ done
 
     def update_pull(self, number, title, state="OPEN", check=None):
         """`check` is how the only check ended, or None while it runs."""
-        run = {"name": "test", "status": "COMPLETED" if check else "IN_PROGRESS", "conclusion": check or ""}
+        pulls = "https://github.com/example/shop"
+        run = {"name": "test", "workflowName": "CI", "detailsUrl": f"{pulls}/actions/runs/{number}/job/{number}",
+               "status": "COMPLETED" if check else "IN_PROGRESS", "conclusion": check or ""}
         new = self.root / "pull.new"
-        new.write_text(json.dumps({"number": number, "url": f"https://github.com/example/pull/{number}",
+        new.write_text(json.dumps({"number": number, "url": f"{pulls}/pull/{number}",
                                    "title": title, "state": state, "isDraft": False,
                                    "closedAt": None, "statusCheckRollup": [run]}))
         new.rename(self.pulls / str(number))
@@ -702,10 +715,21 @@ def pulls(clip):
     # Pull requests with running checks are looked up every 20 seconds.
     world.update_pull(214, refund, check="SUCCESS")
     world.update_pull(131, login, check="FAILURE")
+    world.update_agent("flaky-login-test", state="done", status=None, pid=None)
+    (world.pulls / "log").write_text(FAILED_LOG)
     clip.happen(3.5, "its checks pass, and the ones of flaky-login-test fail", 25)
     world.update_pull(129, index, state="MERGED", check="SUCCESS")
     clip.happen(3.5, "search-index-rebuild is merged", 25)
-    clip.press("o", 3, "open the pull request in your browser")
+    clip.press("o", 2.5, "open the pull request in your browser")
+    while "▌ ✓ flaky-login-test" not in "\n".join(clip.terminal.screen.display):
+        clip.press(DOWN, 0.4, "go to the one whose checks failed")
+    clip.hold(1.5)
+    clip.press("F", 4, "F sends the agent what failed, and asks it to fix it", 1.5)
+    world.agent_says("flaky-login-test", ("user", "Checks of your pull request #131 failed."),
+                     ("assistant", "The signup test clicks too early as well. I'll wait for its button too."),
+                     ("Edit", "tests/signup.spec.ts"), ("Bash", "git push"))
+    world.update_agent("flaky-login-test", state="working", status="busy", pid=4)
+    clip.happen(3, "it gets to work")
 
 
 def pick_project(clip):

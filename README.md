@@ -58,6 +58,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `f` | Show the agents that finished more than a day ago, or hide them again |
 | `d` | Show what an agent changed; `←` and `→` step through the files |
 | `o` | Open the agent's pull request in the browser |
+| `F` | Ask an agent to fix the failed checks of its pull request |
 | `l`, `x` | Show an agent's logs, or stop it (asks first) |
 | `tab` | Switch between the list and the conversation; in a search, keep to one project |
 | `?`, `q` | Help, quit. Agents keep running when you quit |
@@ -268,7 +269,13 @@ dogwatch looks this up with the [GitHub command line tool](https://cli.github.co
 request is the last one that Claude Code linked to the session, or else the one of the branch
 that the agent's folder is on. Changes on GitHub take up to a minute to show.
 
-![An agent opening a pull request, its checks passing, and the one of another agent being merged](docs/pulls.gif)
+When the checks failed, press `F` to ask the agent to fix them. dogwatch sends it the names of the
+failed checks and the end of what the first three printed, and asks it to push the fix. This happens
+only when you press the key. Others can have written that output, so the message quotes it and tells
+the agent not to follow instructions in it. The output comes from GitHub Actions. For other checks,
+the agent gets the address. An agent that is still working gets the message when it finishes.
+
+![An agent opening a pull request, its checks passing, and another agent being asked to fix its failed checks](docs/pulls.gif)
 
 ## History
 
@@ -359,7 +366,7 @@ dogwatch stop <id>
 
 dogwatch reads the transcripts that Claude Code keeps in `~/.claude/projects`, and makes no
 network requests of its own. If `gh` is installed and signed in, it is run to read the pull requests
-of your agents from GitHub. Its search index is a cache in your user cache directory
+of your agents from GitHub, and the output of failed checks when you press `F`. Its search index is a cache in your user cache directory
 (`dogwatch/`), readable only by you. It holds conversation text, which can include secrets
 that appeared in a session. Deleting it is safe.
 
@@ -391,6 +398,7 @@ script, everything stays. `dogwatch archive` prints the folder, where you can de
 | `src/archive.rs` | Keeps the optional copies of transcripts, and puts one back to resume it |
 | `src/changes.rs` | Asks git what changed in an agent's folder |
 | `src/pulls.rs` | Asks `gh` about the pull request of each agent |
+| `src/fix.rs` | Writes the message about failed checks |
 | `src/prompts.rs` | Keeps the saved prompts |
 | `src/projects.rs` | Finds the project that an agent starts in or moves to |
 | `src/relocate.rs` | Moves an agent to another project |

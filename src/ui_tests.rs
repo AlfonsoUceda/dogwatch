@@ -1220,6 +1220,82 @@ fn asking_replaces_an_open_diff() {
 }
 
 #[test]
+fn asks_an_agent_to_fix_its_checks_only_with_the_key() {
+    use crate::pulls::{Checks, Pull, Stage};
+    let mut s = Screen::new(120, 24, true, true);
+    let pull = |stage, checks| Pull {
+        number: 214,
+        url: "https://x/pull/214".into(),
+        title: "Round refunds once".into(),
+        stage,
+        checks,
+    };
+    let mut agents = s.app.agents.clone();
+    (agents[0].state, agents[0].status, agents[0].waiting_for) = (Some("done".into()), None, None);
+    s.app.set_agents(Ok(agents)).unwrap();
+    assert!(matches!(s.press(KeyCode::Char('F')), Action::None));
+    assert!(s.text().contains("It has no pull request."));
+    for (stage, checks, why) in [
+        (Stage::Open, Checks::Passed, "No checks to fix: #214 is open · checks passed."),
+        (Stage::Merged, Checks::Failed, "No checks to fix: #214 is merged."),
+    ] {
+        s.app.pulls.insert("refund".into(), pull(stage, checks));
+        assert!(matches!(s.press(KeyCode::Char('F')), Action::None));
+        let text = s.text();
+        assert!(text.contains(why), "\n{text}");
+        s.app.notice = None;
+        assert!(!s.text().contains("fix checks"));
+    }
+
+    s.app.pulls.insert("refund".into(), pull(Stage::Draft, Checks::Failed));
+    let text = s.text();
+    assert!(text.contains("r write   F fix checks   d diff"), "\n{text}");
+    let Action::Fix { key, url } = s.press(KeyCode::Char('F')) else { panic!("{}", s.text()) };
+    assert_eq!((&*key, &*url), ("refund", "https://x/pull/214"));
+    // Once is enough while it is read.
+    assert!(matches!(s.press(KeyCode::Char('F')), Action::None));
+    assert!(s.text().contains("Still reading what failed."));
+
+    // What is being typed elsewhere in the meantime stays.
+    s.press(KeyCode::Char('n'));
+    s.write("Something else");
+    let action = s.app.read_checks(&key, Ok(Some("Checks failed.\n\n> test: failure".into())));
+    let Action::Reply(answer, None) = action else { panic!("{}", s.text()) };
+    assert_eq!(answer.typed, "Checks failed.\n\n> test: failure");
+    assert!(s.text().contains("Something else"));
+    s.press(KeyCode::Esc);
+
+    // An agent at work gets it when it finishes, and only once.
+    let mut agents = s.app.agents.clone();
+    (agents[0].state, agents[0].status) = (Some("working".into()), Some("busy".into()));
+    s.app.set_agents(Ok(agents)).unwrap();
+    s.app.replied(answer, Ok(()));
+    let told = REFUND[0].1;
+    for (text, said) in [
+        (told, "The agent has these errors already, and is still at work."),
+        ("> test: failure", "In line. It goes out when the agent finishes."),
+        ("> test: failure", "The agent gets these errors when it finishes."),
+    ] {
+        s.app.notice = None;
+        assert!(matches!(s.app.read_checks(&key, Ok(Some(text.into()))), Action::None));
+        let screen = s.text();
+        assert!(screen.contains(said), "\n{screen}");
+    }
+    assert_eq!(s.app.in_line(&key), Some("> test: failure"));
+    s.app.read_checks("gone", Ok(Some("x".into())));
+    assert!(s.text().contains("Not sent: the agent is gone."));
+    s.app.notice = None;
+
+    // The agent pushed a fix in the meantime, or GitHub can't be reached.
+    assert!(matches!(s.app.read_checks(&key, Ok(None)), Action::None));
+    s.app.notice = None;
+    s.app.read_checks(&key, Ok(None));
+    assert!(s.text().contains("Its checks no longer fail."));
+    s.app.read_checks(&key, Err(anyhow::anyhow!("error connecting to github.com")));
+    assert!(s.text().contains("Can't read the checks: error connecting to github.com"));
+}
+
+#[test]
 fn shows_the_pull_request_of_an_agent() {
     use crate::pulls::{Checks, Pull, Stage};
     let mut s = Screen::new(80, 24, true, true);

@@ -20,6 +20,7 @@ const AGENTS: Keys = (
         ("c", "Claude Code, ctrl+z returns"),
         ("d", "what it changed, ←→ by file"),
         ("o", "its pull request"),
+        ("F", "ask it to fix failed checks"),
         ("l", "its logs"),
         ("x", "stop it"),
         ("m", "move it to another project"),

@@ -44,6 +44,11 @@ impl Pull {
         format!("#{} {}", self.number, self.status())
     }
 
+    /// Whether its checks failed, and that still matters.
+    pub fn needs_fix(&self) -> bool {
+        matches!(self.stage, Stage::Draft | Stage::Open) && self.checks == Checks::Failed
+    }
+
     pub fn status(&self) -> String {
         let stage = match self.stage {
             Stage::Draft => "draft",
@@ -174,6 +179,17 @@ pub fn open(gh: &Path, url: &str) -> Result<()> {
     }
 }
 
+/// `gh`, set up to ask nothing.
+pub fn quiet(gh: &Path) -> Command {
+    let mut command = Command::new(gh);
+    command.env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1");
+    // These would point at another repository than the agent's.
+    for name in ["GH_REPO", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"] {
+        command.env_remove(name);
+    }
+    command
+}
+
 #[derive(Debug)]
 enum Failure {
     Missing,
@@ -187,17 +203,12 @@ fn ask(
     folder: Option<PathBuf>,
     url: Option<&str>,
 ) -> Result<Option<(Pull, Option<i64>)>, Failure> {
-    let mut command = Command::new(gh);
+    let mut command = quiet(gh);
     command.args(["pr", "view"]).args(url).args(["--json", FIELDS]);
     if let Some(folder) = folder {
         command.current_dir(folder);
     }
-    command.env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1").stdin(Stdio::null());
-    // These would point at another repository than the agent's.
-    for name in ["GH_REPO", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"] {
-        command.env_remove(name);
-    }
-    let out = command.output().map_err(|e| match e.kind() {
+    let out = command.stdin(Stdio::null()).output().map_err(|e| match e.kind() {
         ErrorKind::NotFound => Failure::Missing,
         _ => Failure::Other,
     })?;
@@ -227,14 +238,39 @@ struct Answer {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 #[derive(Default)]
-struct Check {
-    name: String,
-    context: String,
-    workflow_name: String,
+pub struct Check {
+    pub name: String,
+    pub context: String,
+    pub workflow_name: String,
     started_at: Option<String>,
     status: String,
     conclusion: String,
     state: String,
+    pub details_url: String,
+    pub target_url: String,
+}
+
+impl Check {
+    /// How it ended, in GitHub's words. Empty while it runs.
+    pub fn ended(&self) -> &str {
+        if self.state.is_empty() && self.status == "COMPLETED" { &self.conclusion } else { &self.state }
+    }
+
+    pub fn result(&self) -> Checks {
+        match self.ended() {
+            "SUCCESS" | "NEUTRAL" | "SKIPPED" => Checks::Passed,
+            "" | "PENDING" | "EXPECTED" | "STALE" => Checks::Running,
+            _ => Checks::Failed,
+        }
+    }
+}
+
+/// A check that ran twice is listed twice, and only the last run counts.
+pub fn last_runs(mut all: Vec<Check>) -> Vec<Check> {
+    all.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    let mut seen = HashSet::new();
+    all.retain(|c| seen.insert((c.workflow_name.clone(), c.name.clone(), c.context.clone())));
+    all
 }
 
 fn parse(json: &[u8]) -> Option<(Pull, Option<i64>)> {
@@ -256,25 +292,11 @@ fn parse(json: &[u8]) -> Option<(Pull, Option<i64>)> {
     Some((pull, closed.map(|at| at.timestamp_millis())))
 }
 
-fn checks(mut all: Vec<Check>) -> Checks {
-    // A check that ran twice is listed twice, and only the last run counts.
-    all.sort_by(|a, b| b.started_at.cmp(&a.started_at));
-    let mut seen = HashSet::new();
-    let mut result = Checks::None;
-    for c in &all {
-        if !seen.insert((&c.workflow_name, &c.name, &c.context)) {
-            continue;
-        }
-        let ended = if c.state.is_empty() && c.status == "COMPLETED" { &c.conclusion } else { &c.state };
-        match ended.as_str() {
-            "SUCCESS" | "NEUTRAL" | "SKIPPED" if result == Checks::None => result = Checks::Passed,
-            "SUCCESS" | "NEUTRAL" | "SKIPPED" => {}
-            "" | "PENDING" | "EXPECTED" | "STALE" => result = Checks::Running,
-            // One failure settles it, whatever is still running.
-            _ => return Checks::Failed,
-        }
-    }
-    result
+fn checks(all: Vec<Check>) -> Checks {
+    let results: Vec<Checks> = last_runs(all).iter().map(Check::result).collect();
+    // One failure settles it, whatever is still running.
+    let first = [Checks::Failed, Checks::Running, Checks::Passed].into_iter().find(|r| results.contains(r));
+    first.unwrap_or(Checks::None)
 }
 
 #[cfg(test)]

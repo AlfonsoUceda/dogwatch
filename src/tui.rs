@@ -7,6 +7,7 @@ use crate::archive;
 use crate::ask::{self, Running, Step};
 use crate::changes::{self, Changes, Target};
 use crate::clipboard;
+use crate::fix;
 use crate::index::{self, Index, Session};
 use crate::modes::{self, Mode, Switched};
 use crate::notify::{self, Channel, Route, Watch};
@@ -78,6 +79,8 @@ enum Update {
     Skills(String, Result<Vec<Skill>>),
     Pulls(HashMap<String, Pull>),
     BrowserFailed(anyhow::Error),
+    /// The message about the failed checks of the agent with this key. `None` if none fails now.
+    Checks(String, Result<Option<String>>),
     /// The text went to the clipboard, or no command could do that.
     Copied(String, bool),
 }
@@ -312,7 +315,7 @@ impl Loop {
         let mut drawn: Option<Instant> = None;
         while !self.quit.load(Ordering::Relaxed) {
             // Asked before taking in the results, so that none of them is missed.
-            let idle = self.jobs.load(Ordering::SeqCst) == 0;
+            let mut idle = self.jobs.load(Ordering::SeqCst) == 0;
             while let Ok(update) = self.updates.try_recv() {
                 drawn = None;
                 match update {
@@ -374,6 +377,13 @@ impl Loop {
                     }
                     Update::Skills(folder, result) => {
                         self.app.set_skills(folder, result.map_err(|e| format!("{e:#}")));
+                    }
+                    Update::Checks(key, message) => {
+                        self.leaving &= message.is_ok();
+                        if let Action::Reply(answer, past) = self.app.read_checks(&key, message) {
+                            self.reply(answer, past);
+                            idle = false;
+                        }
                     }
                     Update::BrowserFailed(e) => self.app.notice = Some(Notice::error(format!("{e:#}"))),
                     Update::Copied(text, done) => {
@@ -495,6 +505,10 @@ impl Loop {
                         });
                     }
                     Action::Reply(answer, past) => self.reply(answer, past),
+                    Action::Fix { key, url } => {
+                        self.app.notice = Some(Notice::ongoing("Reading what failed…"));
+                        self.change(move |_| Update::Checks(key, fix::message(Path::new(GH), &url)));
+                    }
                     Action::Ask { question, earlier } => self.ask(&question, &earlier)?,
                     Action::Copy(text) => {
                         let send = self.send.clone();

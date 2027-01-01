@@ -156,7 +156,6 @@ fn lock(path: &Path, text: &str) -> Option<File> {
 impl App {
     /// Sends a message to an agent, by its key in the list: now if the agent is free, and when it
     /// has finished otherwise. It goes after a message that waits there already.
-    #[allow(dead_code)] // Until the first feature that sends a message of its own.
     pub fn write(&mut self, key: &str, text: String) -> Action {
         let text = text.trim().to_string();
         if text.is_empty() {
