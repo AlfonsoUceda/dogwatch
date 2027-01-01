@@ -23,6 +23,16 @@ pub struct Archive {
     projects: PathBuf,
 }
 
+/// What the history screen says about the archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    pub on: bool,
+    pub sessions: usize,
+    pub bytes: u64,
+    /// `None` until the folder exists.
+    pub root: Option<PathBuf>,
+}
+
 /// In the data directory, because system clean-ups may empty the cache directory.
 pub fn default_root(projects: &Path) -> Result<PathBuf> {
     let dir = dirs::data_dir().context("no data directory for this user")?;
@@ -137,6 +147,12 @@ impl Archive {
     pub fn size(&self) -> Result<(usize, u64)> {
         let copies = crate::index::files(&self.root, "gz")?;
         Ok((copies.len(), copies.iter().filter_map(|c| fs::metadata(c).ok()).map(|m| m.len()).sum()))
+    }
+
+    pub fn summary(&self) -> Result<Summary> {
+        let (sessions, bytes) = self.size()?;
+        let root = self.root.exists().then(|| self.root.clone());
+        Ok(Summary { on: self.is_on(), sessions, bytes, root })
     }
 }
 

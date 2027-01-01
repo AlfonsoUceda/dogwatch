@@ -219,6 +219,11 @@ impl Index {
         problem.into_inner().unwrap_or_else(PoisonError::into_inner).map_or(Ok(()), Err)
     }
 
+    /// `None` without an archive, or when its folder cannot be read.
+    pub fn archive_summary(&self) -> Option<archive::Summary> {
+        self.archive.as_ref()?.summary().ok()
+    }
+
     /// Whether only the archive still has this session.
     pub fn is_archived(&self, session: i64) -> Result<bool> {
         Ok(!self.transcript(session)?.exists())
