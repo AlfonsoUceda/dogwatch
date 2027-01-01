@@ -182,6 +182,9 @@ pub struct Reply {
     /// First visible line of a long request, and how many lines are below the visible ones.
     pub top: usize,
     pub below: usize,
+    /// How many lines of a permission request were on screen, and the width they had there.
+    pub seen: usize,
+    pub width: u16,
 }
 
 /// What a key did to the dialog.
@@ -265,6 +268,8 @@ impl Reply {
             top: if open { usize::MAX } else { 0 },
             // Not on screen yet, so none of it was seen.
             below: usize::MAX,
+            seen: 0,
+            width: 0,
         })
     }
 
@@ -279,6 +284,8 @@ impl Reply {
             session: session.id.clone(),
             top: usize::MAX,
             below: usize::MAX,
+            seen: 0,
+            width: 0,
         }
     }
 

@@ -87,6 +87,15 @@ pub fn draw(frame: &mut Frame, reply: &mut Reply, area: Rect) {
     let room = Rect { y: area.y + 2, height: area.height.saturating_sub(below + 3), ..area };
     let last = body.len().saturating_sub(room.height as usize);
     reply.top = reply.top.min(last);
+    if matches!(reply.kind, Kind::Permission { .. }) {
+        // Keys can move further than the lines that fit, and nothing may be skipped unseen.
+        // At another width the lines are other ones.
+        if reply.width != area.width {
+            (reply.seen, reply.width) = (0, area.width);
+        }
+        reply.top = reply.top.min(reply.seen);
+        reply.seen = reply.seen.max(reply.top + room.height as usize);
+    }
     // Nothing counts as read where there is no room to show it.
     reply.below = (last - reply.top).max(usize::from(room.height == 0));
     let used = body.len().min(room.height.into()) as u16;

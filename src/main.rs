@@ -169,7 +169,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Show { session, query } => {
             let index = history()?;
-            let s = index.by_id(&session)?.with_context(|| format!("no session {session}"))?;
+            let s = index.by_any_id(&session)?.with_context(|| format!("no session {session}"))?;
             let hit = index.matches(s.row, &query.join(" "))?.first().copied();
             for m in index.messages(s.row, hit)?.iter().filter(|m| Some(m.id) >= hit) {
                 writeln!(out, "[{}] {}\n", m.role.as_str(), m.text)?;
@@ -201,7 +201,7 @@ fn run(cli: Cli) -> Result<()> {
                 Some(agent) => open::attach(&cli.claude, agent)?,
                 None => {
                     let index = history()?;
-                    let s = index.by_id(&id)?.with_context(|| format!("no agent or session {id}"))?;
+                    let s = index.by_any_id(&id)?.with_context(|| format!("no agent or session {id}"))?;
                     let cmd = open::session(&cli.claude, &s, &agents)?;
                     index.restore(s.row)?;
                     cmd
