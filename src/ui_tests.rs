@@ -1344,3 +1344,27 @@ fn what_is_chosen_stays_in_place_while_the_conversation_grows() {
         s.press(KeyCode::Esc);
     }
 }
+
+#[test]
+fn notices_go_away_on_their_own() {
+    use crate::app::Notice;
+    use std::time::{Duration, Instant};
+    let mut s = Screen::new(80, 24, true, true);
+    let keys = s.text();
+    let after = |s: &mut Screen, seconds| {
+        s.app.expire_notice(Instant::now() + Duration::from_secs(seconds));
+        s.text()
+    };
+
+    s.app.launched("Fix it".into(), Ok(None));
+    assert!(after(&mut s, 2).contains("Started."));
+    assert_eq!(after(&mut s, 5), keys);
+
+    s.app.launched("Fix it".into(), Err(anyhow::anyhow!("no room.")));
+    assert!(after(&mut s, 8).contains("Not started: no room."));
+    assert_eq!(after(&mut s, 11), keys);
+
+    // This one waits for its end, however long that takes.
+    s.app.notice = Some(Notice::ongoing("Starting…"));
+    assert!(after(&mut s, 3600).contains("Starting…"));
+}

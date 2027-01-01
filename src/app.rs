@@ -19,6 +19,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 #[path = "select.rs"]
 pub mod select;
@@ -27,6 +28,29 @@ use select::{Place, Selection, Shown};
 
 /// This file exists next to the index while the agents are grouped by project.
 const BY_PROJECT: &str = "by-project";
+
+/// A line that takes the place of the keys at the bottom, until the next key or its time is up.
+#[derive(Debug)]
+pub struct Notice {
+    pub text: String,
+    /// `None` for something still going on, whose end brings another notice.
+    until: Option<Instant>,
+}
+
+impl Notice {
+    pub fn ongoing(text: &str) -> Notice {
+        Notice { text: text.into(), until: None }
+    }
+
+    pub fn brief(text: impl Into<String>) -> Notice {
+        Notice { text: text.into(), until: Some(Instant::now() + Duration::from_secs(4)) }
+    }
+
+    /// Stays longer, because errors take longer to read.
+    pub fn error(text: impl Into<String>) -> Notice {
+        Notice { text: text.into(), until: Some(Instant::now() + Duration::from_secs(10)) }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
@@ -204,7 +228,7 @@ pub struct App {
     awaited: Option<String>,
     /// Whether the keys go to the conversation in the right pane. Works on every screen.
     pub reading: bool,
-    pub notice: Option<String>,
+    pub notice: Option<Notice>,
 
     pub preview: Preview,
     /// Changes whenever the preview does, so the view knows when to lay it out again.
@@ -736,7 +760,7 @@ impl App {
                 );
                 let saved = self.prompts.as_deref().map_or(Ok(Vec::new()), prompts::read);
                 let saved = saved.unwrap_or_else(|e| {
-                    self.notice = Some(format!("{e:#}"));
+                    self.notice = Some(Notice::error(format!("{e:#}")));
                     Vec::new()
                 });
                 let (prompt, draft) = (self.unstarted.take().unwrap_or_default(), String::new());
@@ -978,10 +1002,10 @@ impl App {
                     let path = self.prompts.as_deref().context("no data directory for this user");
                     match path.and_then(|path| change(path, prompt.trim())) {
                         Ok(now) => *saved = now,
-                        Err(e) => self.notice = Some(format!("{e:#}")),
+                        Err(e) => self.notice = Some(Notice::error(format!("{e:#}"))),
                     }
                     if is_saved && self.notice.is_none() {
-                        self.notice = Some("Forgotten. Press ctrl+s to save it again.".into());
+                        self.notice = Some(Notice::brief("Forgotten. Press ctrl+s to save it again."));
                     }
                 }
                 _ => {
@@ -1043,7 +1067,7 @@ impl App {
                 self.opened = Some(item.key);
                 Action::Open(command)
             }
-            Err(e) => self.say(format!("Can't open it: {e:#}")),
+            Err(e) => self.fail(format!("Can't open it: {e:#}")),
         }
     }
 
@@ -1075,7 +1099,7 @@ impl App {
             }
             Err(e) => {
                 self.unstarted = Some(prompt);
-                self.say(format!("Not started: {e:#} Press n to try again."));
+                self.fail(format!("Not started: {e:#} Press n to try again."));
             }
         }
     }
@@ -1155,21 +1179,29 @@ impl App {
     }
 
     pub fn replied(&mut self, answer: reply::Answer, result: Result<()>) {
-        let text = match result {
-            Ok(()) => "Sent.".into(),
+        match result {
+            Ok(()) => self.say("Sent.".into()),
             Err(e) => {
                 if !answer.typed.is_empty() {
                     self.unsent = Some((answer.session, answer.typed));
                 }
-                format!("Not sent: {e:#}")
+                self.fail(format!("Not sent: {e:#}"))
             }
         };
-        self.say(text);
     }
 
     fn say(&mut self, text: String) -> Action {
-        self.notice = Some(text);
+        self.notice = Some(Notice::brief(text));
         Action::None
+    }
+
+    fn fail(&mut self, text: String) -> Action {
+        self.notice = Some(Notice::error(text));
+        Action::None
+    }
+
+    pub fn expire_notice(&mut self, now: Instant) {
+        self.notice.take_if(|n| n.until.is_some_and(|until| until <= now));
     }
 
     /// Time since an agent started, short enough for the list.
