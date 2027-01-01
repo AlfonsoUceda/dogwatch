@@ -268,12 +268,23 @@ case "$1" in
     cat "$file" ;;
 agents) cat "{root}/agents.json" ;;
 attach) exec bash "{root}/attach" "$2" ;;
+stop) exec python3 "{root}/stop.py" "$2" ;;
 --bg) mv "{self.next}"/*.jsonl "{self.projects}" && mv "{self.next}/agents.json" "{root}" && cat "{self.next}/id" ;;
 --resume) case "$*" in *"-- /cd "*) mv "{self.next}/agents.json" "{root}" ;; esac
     echo "backgrounded · bg${{2#agent-}}" ;;
 esac
 ''')
         claude.chmod(0o755)
+        # An agent that was stopped has no process, which dogwatch waits for.
+        (root / "stop.py").write_text(f'''import json, os, sys
+agents = json.load(open("{root}/agents.json"))
+for agent in agents:
+    if agent.get("id") == sys.argv[1]:
+        agent.pop("pid", None)
+with open("{root}/agents.stopped", "w") as file:
+    json.dump(agents, file)
+os.replace("{root}/agents.stopped", "{root}/agents.json")
+''')
         # An open agent shows its mode below the prompt, and shift+tab goes to the next one.
         (root / "attach").write_text(f'''stty raw -echo
 names=("⏵⏵ accept edits on" "⏸ plan mode on" "⏵⏵ auto mode on" "⏸ manual mode on")

@@ -12,7 +12,7 @@
 use crate::agents::{self, Agent, Phase};
 use crate::app::edit;
 use crate::archive::{create_private, create_private_dir};
-use crate::index::Session;
+use crate::index::{Message, Session};
 use anyhow::{Context, Result, bail};
 use ratatui::crossterm::event::KeyCode;
 use serde::Deserialize;
@@ -164,10 +164,8 @@ pub enum Kind {
         answers: Vec<String>,
         picked: BTreeSet<usize>,
     },
-    /// A message to an agent that ended its turn, with the last thing it said.
-    Open {
-        said: String,
-    },
+    /// A message to an agent that ended its turn.
+    Open,
 }
 
 /// The dialog. It keeps what it is about, because the list can move while it is open.
@@ -179,10 +177,14 @@ pub struct Reply {
     /// The agent, or `None` for a past session.
     id: Option<String>,
     session: String,
-    /// First visible line of a long request, and how many lines are below the visible ones.
-    pub top: usize,
+    /// The end of the conversation, which shows above the request.
+    pub earlier: Vec<Message>,
+    /// First visible line. `None` shows the request from its start, with what fits above it.
+    pub top: Option<usize>,
+    /// How many lines are above and below the visible ones.
+    pub above: usize,
     pub below: usize,
-    /// How many lines of a permission request were on screen, and the width they had there.
+    /// How far a permission request was on screen, and the width it had there.
     pub seen: usize,
     pub width: u16,
 }
@@ -229,7 +231,7 @@ pub fn can_write(agent: &Agent) -> bool {
 }
 
 impl Reply {
-    pub fn new(name: &str, agent: &Agent, said: &str) -> Result<Reply> {
+    pub fn new(name: &str, agent: &Agent, mut earlier: Vec<Message>) -> Result<Reply> {
         let Some(id) = &agent.id else {
             bail!("It is open in another terminal. Answer it there.");
         };
@@ -245,7 +247,7 @@ impl Reply {
         }
         let request = agent.request.clone().filter(|_| is_prompt(agent));
         let kind = match &request {
-            None => Kind::Open { said: said.into() },
+            None => Kind::Open,
             Some(r) if r.tool_name == "AskUserQuestion" => {
                 let questions: Vec<Question> =
                     serde_json::from_value(r.tool_input["questions"].clone()).unwrap_or_default();
@@ -256,7 +258,11 @@ impl Reply {
             }
             Some(_) => Kind::Permission { refusing: false },
         };
-        let open = request.is_none();
+        // The request shows what the last tool is about to do, and in full.
+        let pending = |r: &Request| earlier.last().is_some_and(|m| m.is_call_of(&r.tool_name));
+        if request.as_ref().is_some_and(pending) {
+            earlier.pop();
+        }
         Ok(Reply {
             title: format!("{} {name}", if asked { "Answer" } else { "Write to" }),
             kind,
@@ -264,8 +270,9 @@ impl Reply {
             text: String::new(),
             id: Some(id.clone()),
             session: session.clone(),
-            // A long message starts at its end, where the question is.
-            top: if open { usize::MAX } else { 0 },
+            earlier,
+            top: None,
+            above: 0,
             // Not on screen yet, so none of it was seen.
             below: usize::MAX,
             seen: 0,
@@ -274,15 +281,17 @@ impl Reply {
     }
 
     /// A message that continues a past session in the background.
-    pub fn past(name: &str, session: &Session, said: &str) -> Reply {
+    pub fn past(name: &str, session: &Session, earlier: Vec<Message>) -> Reply {
         Reply {
             title: format!("Continue {name}"),
-            kind: Kind::Open { said: said.into() },
+            kind: Kind::Open,
             request: None,
             text: String::new(),
             id: None,
             session: session.id.clone(),
-            top: usize::MAX,
+            earlier,
+            top: None,
+            above: 0,
             below: usize::MAX,
             seen: 0,
             width: 0,
@@ -300,10 +309,10 @@ impl Reply {
 
     pub fn key(&mut self, code: KeyCode, ctrl: bool) -> Next {
         match code {
-            KeyCode::Up => self.top = self.top.saturating_sub(1),
-            KeyCode::Down => self.top += self.below.min(1),
-            KeyCode::PageUp => self.top = self.top.saturating_sub(10),
-            KeyCode::PageDown => self.top += self.below.min(10),
+            KeyCode::Up => self.top = Some(self.above.saturating_sub(1)),
+            KeyCode::Down => self.top = Some(self.above + self.below.min(1)),
+            KeyCode::PageUp => self.top = Some(self.above.saturating_sub(10)),
+            KeyCode::PageDown => self.top = Some(self.above + self.below.min(10)),
             KeyCode::Esc => match &mut self.kind {
                 Kind::Permission { refusing } if *refusing => *refusing = false,
                 _ => return Next::Close,
@@ -340,7 +349,7 @@ impl Reply {
                         }
                         answers.push(answer.join(", "));
                         picked.clear();
-                        (self.top, self.below) = (0, 0);
+                        (self.top, self.below) = (None, 0);
                         if answers.len() < questions.len() {
                             self.text.clear();
                             return Next::Stay;
@@ -375,7 +384,7 @@ impl Reply {
                     }
                 }
             }
-            Kind::Open { .. } if code == KeyCode::Enter => {
+            Kind::Open if code == KeyCode::Enter => {
                 if !typed.is_empty() {
                     let to = self.id.clone().map_or(To::Past, |id| To::Agent { id });
                     return Next::Send(Answer { session: self.session.clone(), typed, to });

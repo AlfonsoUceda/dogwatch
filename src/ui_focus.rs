@@ -11,6 +11,8 @@ use ratatui::text::Span;
 /// less: it shows what is selected in the list, to read while you go through it.
 const LIST_FADES: u32 = 40;
 const RIGHT_FADES: u32 = 30;
+/// Grey text fades less, because it is hard to read already. This keeps a contrast of 4.5.
+const GREY_FADES: u32 = 18;
 
 /// Whether the keys go to the right side. What you type there counts too.
 pub fn on_right(app: &App) -> bool {
@@ -54,7 +56,8 @@ pub fn draw(frame: &mut Frame, app: &App, split: u16) {
             continue;
         }
         if cell.fg != t.attention {
-            cell.fg = fade(cell.fg, percent);
+            let grey = cell.fg == t.dim || cell.fg == t.selected_dim;
+            cell.fg = fade(cell.fg, if grey && cell.symbol() != "▌" { GREY_FADES } else { percent });
         }
         cell.bg = fade(cell.bg, percent);
     }

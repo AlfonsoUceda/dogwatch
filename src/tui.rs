@@ -1,7 +1,7 @@
 //! The event loop: owns the terminal, and keeps the slow work on other threads.
 
 use crate::agents::{self, Agent};
-use crate::app::{Action, App, Notice, Task};
+use crate::app::{Action, App, Notice, Task, Tone};
 use crate::ask::{self, Running, Step};
 use crate::changes::{self, Changes, Target};
 use crate::clipboard;
@@ -315,12 +315,12 @@ impl Loop {
                             n => format!("{n} characters"),
                         };
                         self.app.tell(if done {
-                            Notice::brief(format!("Copied {much}."))
+                            Notice::done(format!("Copied {much}."))
                         } else {
                             clipboard::ask_terminal(&mut io::stdout(), &text)?;
-                            Notice::error(format!(
-                                "Asked your terminal to copy {much}. Some terminals don't allow it."
-                            ))
+                            let text =
+                                format!("Asked your terminal to copy {much}. Some terminals don't allow it.");
+                            Notice::long(Tone::Plain, text)
                         });
                     }
                     Update::Pulls(pulls) => self.app.pulls = pulls,

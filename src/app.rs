@@ -18,6 +18,7 @@ use crate::usage::Screen;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local, TimeZone};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::Style;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -37,27 +38,56 @@ use sent::Sent;
 /// This file exists next to the index while the agents are grouped by project.
 const BY_PROJECT: &str = "by-project";
 
+/// What a notice is about, which gives it its colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Plain,
+    /// What you asked for is done.
+    Done,
+    Failed,
+    /// Something waits for you.
+    NeedsYou,
+}
+
 /// A line that takes the place of the keys at the bottom, until the next key or its time is up.
 #[derive(Debug)]
 pub struct Notice {
     pub text: String,
+    pub tone: Tone,
     /// `None` for something still going on, whose end brings another notice.
     until: Option<Instant>,
-    is_error: bool,
 }
 
 impl Notice {
+    /// Whether you have to know it, so that other news does not take its place.
+    fn matters(&self) -> bool {
+        matches!(self.tone, Tone::Failed | Tone::NeedsYou)
+    }
+
     pub fn ongoing(text: &str) -> Notice {
-        Notice { text: text.into(), until: None, is_error: false }
+        Notice { text: text.into(), tone: Tone::Plain, until: None }
     }
 
     pub fn brief(text: impl Into<String>) -> Notice {
-        Notice { text: text.into(), until: Some(Instant::now() + Duration::from_secs(4)), is_error: false }
+        Notice::lasting(4, Tone::Plain, text)
+    }
+
+    pub fn done(text: impl Into<String>) -> Notice {
+        Notice::lasting(4, Tone::Done, text)
     }
 
     /// Stays longer, because errors take longer to read.
     pub fn error(text: impl Into<String>) -> Notice {
-        Notice { text: text.into(), until: Some(Instant::now() + Duration::from_secs(10)), is_error: true }
+        Notice::long(Tone::Failed, text)
+    }
+
+    /// Stays as long as an error.
+    pub fn long(tone: Tone, text: impl Into<String>) -> Notice {
+        Notice::lasting(10, tone, text)
+    }
+
+    fn lasting(seconds: u64, tone: Tone, text: impl Into<String>) -> Notice {
+        Notice { text: text.into(), tone, until: Some(Instant::now() + Duration::from_secs(seconds)) }
     }
 }
 
@@ -86,6 +116,8 @@ pub struct Item {
     pub hits: usize,
     pub agent: Option<Agent>,
     pub session: Option<Session>,
+    /// What an agent that is working said or did last.
+    pub step: Option<String>,
 }
 
 pub struct Search {
@@ -96,7 +128,11 @@ pub struct Search {
 
 pub enum Dialog {
     None,
-    Help,
+    Help {
+        /// First visible line, and how many are below the visible ones. The view sets both.
+        top: usize,
+        below: usize,
+    },
     /// Holds the agent itself: the list can move while the question is open.
     Stop {
         id: String,
@@ -316,6 +352,19 @@ pub struct App {
     pub file_step: Option<isize>,
 }
 
+/// The first words of a message, for one row of the list.
+fn in_short(role: Role, text: &str) -> Option<String> {
+    let line = match role {
+        // Without the signs of its Markdown.
+        Role::Assistant => crate::markdown::rows(text, 80, Style::new())
+            .into_iter()
+            .map(|row| row.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .find(|line| !line.trim().is_empty())?,
+        _ => text.replace('\n', " "),
+    };
+    Some(line.trim().to_string()).filter(|l| !l.is_empty())
+}
+
 impl App {
     pub fn new(claude: PathBuf, index: Index, home: String, launch_dir: String) -> App {
         let by_project = index.folder.join(BY_PROJECT).exists();
@@ -469,6 +518,10 @@ impl App {
             for a in self.agents.iter().filter(|_| !self.history) {
                 let session = a.session_id.as_ref().and_then(|id| seen.get(id)).cloned();
                 let title = session.as_ref().map(|s| s.title.clone()).filter(|t| !t.is_empty());
+                let step = match session.as_ref().filter(|_| a.phase() == Phase::Working) {
+                    Some(s) => self.index.latest(s.row)?.and_then(|(role, text)| in_short(role, &text)),
+                    None => None,
+                };
                 items.push(Item {
                     key: a.key(),
                     group: group(a),
@@ -479,6 +532,7 @@ impl App {
                     hits: 0,
                     agent: Some(a.clone()),
                     session,
+                    step,
                 });
             }
             if self.by_project {
@@ -506,6 +560,7 @@ impl App {
             hits,
             agent: agent.cloned(),
             session: Some(s),
+            step: None,
         }
     }
 
@@ -735,7 +790,7 @@ impl App {
     pub fn key(&mut self, key: KeyEvent, page: usize, top: usize) -> Result<Action> {
         // Typing must not take away an error that nobody had the time to read.
         let typing = self.typing();
-        self.notice.take_if(|n| !(typing && n.is_error));
+        self.notice.take_if(|n| !(typing && n.matters()));
         (self.follow, self.awaited) = (false, None);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
@@ -774,7 +829,7 @@ impl App {
 
         match key.code {
             KeyCode::Char('q') => return Ok(Action::Quit),
-            KeyCode::Char('?') => self.dialog = Dialog::Help,
+            KeyCode::Char('?') => self.dialog = Dialog::Help { top: 0, below: 0 },
             KeyCode::Char('/') => {
                 self.cover();
                 self.search = Some(Search { query: String::new(), project: None });
@@ -856,7 +911,7 @@ impl App {
             KeyCode::Char('r') => self.reply(),
             KeyCode::BackTab => self.choose_mode(),
             KeyCode::Char('c') => return Ok(self.open()),
-            KeyCode::Char('?') => self.dialog = Dialog::Help,
+            KeyCode::Char('?') => self.dialog = Dialog::Help { top: 0, below: 0 },
             KeyCode::Char('q') => return Ok(Action::Quit),
             _ => {}
         }
@@ -876,7 +931,7 @@ impl App {
         let Some(usage) = &mut self.usage else { return Ok(Action::None) };
         match code {
             KeyCode::Char('q') => return Ok(Action::Quit),
-            KeyCode::Char('?') => self.dialog = Dialog::Help,
+            KeyCode::Char('?') => self.dialog = Dialog::Help { top: 0, below: 0 },
             KeyCode::Esc | KeyCode::Char('u') => {
                 if code == KeyCode::Char('u') || !usage.back() {
                     self.usage = None;
@@ -1097,13 +1152,14 @@ impl App {
         self.freed(session);
         let name = folder(&self.short_path(to));
         let notice = match result {
-            Ok(Moved::There) => Notice::brief(format!("Moved to {name}. Press r to go on there.")),
+            Ok(Moved::There) => Notice::done(format!("Moved to {name}. Press r to go on there.")),
             Ok(Moved::Copied(id)) => {
                 self.awaited = id.filter(|_| self.follow);
-                Notice::error(format!("A copy continues in {name}. The original is stopped."))
+                Notice::long(Tone::Done, format!("A copy continues in {name}. The original is stopped."))
             }
             Ok(Moved::Asks) => {
-                Notice::error(format!("Claude Code asks if you trust {name}. Press c to answer."))
+                let text = format!("Claude Code asks if you trust {name}. Press c to answer.");
+                Notice::long(Tone::NeedsYou, text)
             }
             Err(e) => Notice::error(format!("Not moved: {e:#}")),
         };
@@ -1303,7 +1359,11 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('l' | 'q') => self.dialog = Dialog::None,
                 _ => {}
             },
-            Dialog::Help | Dialog::None => self.dialog = Dialog::None,
+            Dialog::Help { top, .. } if code == KeyCode::Up => *top = top.saturating_sub(1),
+            Dialog::Help { top, below } if code == KeyCode::Down => *top += (*below).min(1),
+            Dialog::Help { top, .. } if code == KeyCode::PageUp => *top = top.saturating_sub(10),
+            Dialog::Help { top, below } if code == KeyCode::PageDown => *top += (*below).min(10),
+            Dialog::Help { .. } | Dialog::None => self.dialog = Dialog::None,
         }
         Action::None
     }
@@ -1372,7 +1432,7 @@ impl App {
                     self.show_task(id.clone(), &task.prompt);
                 }
                 self.awaited = id.filter(|_| self.follow);
-                self.say("Started.".into());
+                self.tell(Notice::done("Started."));
             }
             Err(e) => {
                 self.unstarted.push(task);
@@ -1429,7 +1489,10 @@ impl App {
             self.saw_mode(session, mode)?;
         }
         match (done.result, done.mode) {
-            (Ok(()), Some(mode)) => self.say(format!("Switched to {}.", mode.label())),
+            (Ok(()), Some(mode)) => {
+                self.tell(Notice::done(format!("Switched to {}.", mode.label())));
+                Action::None
+            }
             (Ok(()), None) => Action::None,
             (Err(e), Some(mode)) => self.fail(format!("It is in {}: {e:#}.", mode.label())),
             (Err(e), None) => self.fail(format!("Not switched: {e:#}.")),
@@ -1452,9 +1515,9 @@ impl App {
     pub fn stopped(&mut self, key: &str, result: Result<()>) {
         self.freed(key);
         match result {
-            Ok(()) => self.say("Stopped. Its conversation is kept.".into()),
-            Err(e) => self.fail(format!("{e:#}")),
-        };
+            Ok(()) => self.tell(Notice::done("Stopped. Its conversation is kept.")),
+            Err(e) => self.tell(Notice::error(format!("{e:#}"))),
+        }
     }
 
     /// Whether something is being done to the selected agent, which has to end first. Says so.
@@ -1493,6 +1556,13 @@ impl App {
                 self.say("It is open in another terminal. Stop it there.".into());
             }
         }
+    }
+
+    /// Whether `x` stops the selected agent.
+    pub fn can_stop(&self) -> bool {
+        let running =
+            |i: &&Item| i.group != Group::Finished && i.agent.as_ref().is_some_and(|a| a.id.is_some());
+        self.current().filter(running).is_some()
     }
 
     /// What `r` does to the selected conversation, if anything.
@@ -1543,12 +1613,12 @@ impl App {
             _ => None,
         };
         let messages = end.as_ref().unwrap_or(&self.preview.messages);
-        let said = messages.iter().rev().find(|m| m.role == Role::Assistant);
-        let said = said.map_or("", |m| m.text.as_str());
+        // More than fits on a screen, and little enough to draw again with every key.
+        let earlier = messages[messages.len().saturating_sub(20)..].to_vec();
         let name = item.name.replace('\n', " ");
         let reply = match (&item.agent, &item.session) {
-            (Some(agent), _) => Reply::new(&name, agent, said),
-            (None, Some(session)) => Ok(Reply::past(&name, session, said)),
+            (Some(agent), _) => Reply::new(&name, agent, earlier),
+            (None, Some(session)) => Ok(Reply::past(&name, session, earlier)),
             (None, None) => return,
         };
         match reply {
@@ -1567,19 +1637,19 @@ impl App {
     pub fn replied(&mut self, answer: reply::Answer, result: Result<()>) {
         self.sent_arrived(&answer.session, result.is_ok());
         match result {
-            Ok(()) => self.say("Sent.".into()),
+            Ok(()) => self.tell(Notice::done("Sent.")),
             Err(e) => {
                 if !answer.typed.is_empty() {
                     self.drafts.insert(answer.session, answer.typed);
                 }
-                self.fail(format!("Not sent: {e:#}"))
+                self.notice = Some(Notice::error(format!("Not sent: {e:#}")));
             }
-        };
+        }
     }
 
     /// Shows news. Good news from one agent does not take the place of bad news from another.
     pub fn tell(&mut self, notice: Notice) {
-        if notice.is_error || self.notice.as_ref().is_none_or(|n| !n.is_error) {
+        if notice.matters() || self.notice.as_ref().is_none_or(|n| !n.matters()) {
             self.notice = Some(notice);
         }
     }
