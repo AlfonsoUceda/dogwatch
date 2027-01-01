@@ -97,6 +97,14 @@ fn looking_without_a_daemon_finds_nothing_and_starts_nothing() {
     assert!(tool.start("/work", "hi").unwrap_err().to_string().contains("/no/such/codex"));
 }
 
+/// A Mac allows about 100 letters in the path of a socket.
+#[test]
+fn a_folder_with_a_long_path_has_no_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = Codex::new("/no/such/codex".into(), Some(dir.path().join("long".repeat(40))));
+    assert!(tool.list().unwrap().is_empty());
+}
+
 #[test]
 fn a_command_is_shown_with_all_that_comes_with_it() {
     let ask = asks(

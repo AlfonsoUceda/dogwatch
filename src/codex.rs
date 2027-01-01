@@ -370,6 +370,8 @@ impl Daemon {
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
                 return Ok(None);
             }
+            // The system refuses a long path before it looks, and no daemon can listen there.
+            Err(e) if e.kind() == ErrorKind::InvalidInput && !path.exists() => return Ok(None),
             stream => stream.context("could not reach its daemon")?,
         };
         stream.set_read_timeout(Some(PATIENCE))?;

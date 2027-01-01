@@ -20,7 +20,8 @@ pub fn run(command: &mut Command) -> io::Result<ExitStatus> {
     /// Makes a group the one that the terminal listens to. Without the signal blocked, asking for
     /// that from another group would stop this process.
     fn give_to(group: libc::pid_t) {
-        // SAFETY: plain system calls, on a set of signals that lives on the stack.
+        // SAFETY: plain system calls, on a set of signals that lives on the stack. They are also
+        // allowed between starting a process and running its program.
         unsafe {
             let mut blocked: libc::sigset_t = std::mem::zeroed();
             let mut before: libc::sigset_t = std::mem::zeroed();
@@ -32,37 +33,39 @@ pub fn run(command: &mut Command) -> io::Result<ExitStatus> {
         }
     }
 
-    // SAFETY: it only reads the group of this process.
-    let own = unsafe { libc::getpgrp() };
-    let child = command.process_group(0).spawn()?;
-    let id = child.id() as libc::pid_t;
-    give_to(id);
-    let result = loop {
-        let mut status = 0;
-        // SAFETY: `status` outlives the call.
-        if unsafe { libc::waitpid(id, &mut status, libc::WUNTRACED) } < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            break Err(e);
-        }
-        if !libc::WIFSTOPPED(status) {
-            break Ok(ExitStatus::from_raw(status));
-        }
-        // SAFETY: the process was not waited for to its end, so its id is still its own.
-        unsafe {
-            if [libc::SIGTTIN, libc::SIGTTOU].contains(&libc::WSTOPSIG(status)) {
-                // It used the terminal before it was given to it.
-                libc::kill(-id, libc::SIGCONT);
-                continue;
-            }
-            // It would end once it goes on. One that does not listen is ended too.
-            libc::kill(-id, libc::SIGKILL);
-            libc::waitpid(id, &mut status, 0);
-        }
-        break Ok(ExitStatus::from_raw(0));
+    // SAFETY: as above.
+    let own = unsafe {
+        command.process_group(0).pre_exec(|| {
+            give_to(libc::getpid());
+            Ok(())
+        });
+        libc::getpgrp()
     };
+    let child = command.spawn();
+    let result = child.and_then(|child| {
+        let id = child.id() as libc::pid_t;
+        loop {
+            let mut status = 0;
+            // SAFETY: `status` outlives the call.
+            if unsafe { libc::waitpid(id, &mut status, libc::WUNTRACED) } < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if !libc::WIFSTOPPED(status) {
+                return Ok(ExitStatus::from_raw(status));
+            }
+            // It ends once it goes on. One that does not listen is killed.
+            // SAFETY: the process was not waited for yet, so its id is still its own.
+            unsafe {
+                libc::kill(-id, libc::SIGKILL);
+                libc::waitpid(id, &mut status, 0);
+            }
+            return Ok(ExitStatus::from_raw(0));
+        }
+    });
     give_to(own);
     result
 }
