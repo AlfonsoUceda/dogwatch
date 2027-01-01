@@ -37,7 +37,7 @@ pub struct Request {
     pub tool_name: String,
     #[serde(default)]
     pub tool_input: Value,
-    /// The conversation that it is from, and the subagent in it.
+    /// The conversation that it is from, and the subagent in it, if it is from one.
     #[serde(default)]
     transcript_path: PathBuf,
     #[serde(default)]
@@ -82,17 +82,15 @@ pub fn hook(
     let mut text = String::new();
     input.read_to_string(&mut text)?;
     let request: Request = serde_json::from_str(&text)?;
+    // Claude Code shows the prompt of a subagent only after its hooks, so waiting here would hide it.
+    if request.agent_id.is_some() {
+        return Ok(());
+    }
     // A plan needs reading in full, which is what opening the agent is for.
     if request.tool_name == "ExitPlanMode" {
         return Ok(());
     }
-    let transcript = match &request.agent_id {
-        Some(agent) => {
-            request.transcript_path.with_extension("").join(format!("subagents/agent-{agent}.jsonl"))
-        }
-        None => request.transcript_path,
-    };
-    let mut call = Call::new(transcript, request.tool_name, request.tool_input);
+    let mut call = Call::new(request.transcript_path, request.tool_name, request.tool_input);
     create_private_dir(folder)?;
     let file = folder.join(format!("{}.json", std::process::id()));
     let new = file.with_extension("new");

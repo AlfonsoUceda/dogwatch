@@ -162,7 +162,8 @@ Press `r` on an agent that needs you:
 
 You can still answer in Claude Code, with `c`. The first answer counts.
 
-Use `c` to approve a plan, allow network access from the sandbox, or stop being asked about a command.
+Use `c` to approve a plan, allow what a subagent asks for or network access from the sandbox, or stop
+being asked about a command.
 
 To deliver a typed reply, dogwatch stops the waiting agent and resumes it with your text. A
 command that the agent left running in the background, such as a dev server, ends with that.

@@ -189,8 +189,12 @@ fn leaves_other_prompts_to_claude_code() {
     let plan = r#"{"session_id":"s1","tool_name":"ExitPlanMode","tool_input":{"plan":"x"}}"#;
     let dir = tempfile::tempdir().unwrap();
     let mut out = Vec::new();
-    hook(dir.path(), plan.as_bytes(), &mut out, || true).unwrap();
-    assert!(out.is_empty());
+    // Waiting for a subagent would hide the prompt of Claude Code.
+    let subagent = r#"{"session_id":"s1","tool_name":"Bash","tool_input":{},"agent_id":"a"}"#;
+    for asks in [plan, subagent] {
+        hook(dir.path(), asks.as_bytes(), &mut out, || true).unwrap();
+        assert!(out.is_empty());
+    }
 }
 
 #[test]
@@ -213,45 +217,37 @@ fn answers_the_requests_of_an_agent_in_another_terminal_but_sends_no_message() {
 
 #[test]
 fn the_hook_ends_when_the_agent_was_answered_in_its_own_terminal() {
-    for agent in [None, Some("sub1")] {
-        let dir = tempfile::tempdir().unwrap();
-        let main = dir.path().join("s1.jsonl");
-        let transcript = match agent {
-            Some(_) => dir.path().join("s1/subagents/agent-sub1.jsonl"),
-            None => main.clone(),
-        };
-        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-        let line = |block: Value| {
-            let mut file = fs::OpenOptions::new().create(true).append(true).open(&transcript).unwrap();
-            writeln!(file, "{}", json!({"type": "user", "message": {"content": [block]}})).unwrap();
-        };
-        let call = |id: &str| {
-            line(json!({"type": "tool_use", "id": id, "name": "Bash", "input": {"command": "ls"}}))
-        };
-        let result = |id: &str| line(json!({"type": "tool_result", "tool_use_id": id, "content": "x"}));
-        // The same command ran before.
-        call("t1");
-        result("t1");
-        call("t2");
-        let input = json!({"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "ls"},
-            "transcript_path": main, "agent_id": agent});
-        let folder = dir.path().join("requests");
-        let started = folder.clone();
-        let running = thread::spawn(move || {
-            let mut out = Vec::new();
-            hook(&started, input.to_string().as_bytes(), &mut out, || true).unwrap();
-            out
-        });
-        while fs::read_dir(&folder).map_or(0, |files| files.count()) == 0 {
-            thread::sleep(Duration::from_millis(10));
-        }
-        result("other");
-        thread::sleep(POLL * 3);
-        assert!(!running.is_finished());
-        result("t2");
-        assert!(running.join().unwrap().is_empty());
-        assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+    let dir = tempfile::tempdir().unwrap();
+    let transcript = dir.path().join("s1.jsonl");
+    let line = |block: Value| {
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(&transcript).unwrap();
+        writeln!(file, "{}", json!({"type": "user", "message": {"content": [block]}})).unwrap();
+    };
+    let call =
+        |id: &str| line(json!({"type": "tool_use", "id": id, "name": "Bash", "input": {"command": "ls"}}));
+    let result = |id: &str| line(json!({"type": "tool_result", "tool_use_id": id, "content": "x"}));
+    // The same command ran before.
+    call("t1");
+    result("t1");
+    call("t2");
+    let input = json!({"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "ls"},
+            "transcript_path": transcript});
+    let folder = dir.path().join("requests");
+    let started = folder.clone();
+    let running = thread::spawn(move || {
+        let mut out = Vec::new();
+        hook(&started, input.to_string().as_bytes(), &mut out, || true).unwrap();
+        out
+    });
+    while fs::read_dir(&folder).map_or(0, |files| files.count()) == 0 {
+        thread::sleep(Duration::from_millis(10));
     }
+    result("other");
+    thread::sleep(POLL * 3);
+    assert!(!running.is_finished());
+    result("t2");
+    assert!(running.join().unwrap().is_empty());
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
 }
 
 #[test]
