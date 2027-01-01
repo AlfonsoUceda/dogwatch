@@ -277,7 +277,11 @@ impl Loop {
             terminal.draw(|frame| ui::draw(frame, &mut self.app, &mut self.view))?;
             self.take_mouse(!self.app.shown.area.is_empty())?;
 
-            let wait = if self.app.is_dragging_outside() { 50 } else { 250 };
+            let wait = match () {
+                _ if self.app.is_dragging_outside() => 50,
+                _ if self.view.spinning => ui::SPIN as u64,
+                _ => 250,
+            };
             if !event::poll(Duration::from_millis(wait))? {
                 self.app.keep_dragging();
                 continue;

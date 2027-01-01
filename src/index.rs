@@ -16,7 +16,7 @@ use std::time::Duration;
 
 const SCHEMA_VERSION: i64 = 2;
 /// Most messages loaded into the preview at once.
-const PREVIEW_LIMIT: i64 = 1500;
+pub const PREVIEW_LIMIT: i64 = 1500;
 
 pub struct Index {
     db: Connection,
@@ -485,6 +485,22 @@ impl Index {
              AND id IN (SELECT rowid FROM fts WHERE fts MATCH ?) ORDER BY id",
         )?;
         let rows = q.query_map(params![session, any], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The id of the message that was indexed last. Later ones have higher ids.
+    pub fn last_message(&self) -> Result<i64> {
+        Ok(self.db.query_row("SELECT coalesce(max(id), 0) FROM messages", [], |r| r.get(0))?)
+    }
+
+    /// The messages of a session after the one with this id.
+    pub fn newer(&self, session: &str, after: i64) -> Result<Vec<(i64, Role)>> {
+        let mut q = self.db.prepare_cached(
+            "SELECT m.id, m.role FROM sessions s JOIN messages m ON m.session = s.row
+             WHERE s.id = ? AND m.id > ? ORDER BY m.id",
+        )?;
+        let rows =
+            q.query_map(params![session, after], |r| Ok((r.get(0)?, Role::parse(&r.get::<_, String>(1)?))))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 

@@ -214,7 +214,7 @@ pub fn can_answer(agent: &Agent) -> bool {
 }
 
 /// Whether Claude Code shows a prompt that a new message would not answer.
-fn is_prompt(agent: &Agent) -> bool {
+pub fn is_prompt(agent: &Agent) -> bool {
     agent.status.as_deref() == Some("waiting") || agent.waiting_for.is_some()
 }
 
@@ -397,6 +397,14 @@ impl Answer {
             To::Hook { request, output } => pass_on(request, output),
             To::Agent { id } => self.prompt(claude, id),
             To::Past => self.revive(claude, past.context("the session is gone")?),
+        }
+    }
+
+    /// The request that it answers, if it is not a message of its own.
+    pub fn request(&self) -> Option<&Request> {
+        match &self.to {
+            To::Hook { request, .. } => Some(request),
+            _ => None,
         }
     }
 

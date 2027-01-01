@@ -71,6 +71,9 @@ Claude Code has no way to attach to it.
 the conversation as a background agent, which joins the list. While an agent is working, wait
 for it or stop it with `x` first.
 
+Your message shows up right away, and a spinner below it turns for as long as Claude works. If
+it could not be delivered, it goes away again, and `r` brings back what you typed.
+
 ## Copy from a conversation
 
 Drag the mouse over any piece of a conversation to copy it. The list beside it stays out of it,
@@ -318,6 +321,7 @@ Unlike the index, the archive can be the only copy of an old session.
 | `src/markdown.rs` | Draws Claude's Markdown, and keeps track of the text it came from |
 | `src/select.rs`, `src/ui_select.rs`, `src/clipboard.rs` | Choose text in a conversation, with the keys or the mouse, and copy it |
 | `src/reply.rs`, `src/ui_reply.rs` | Answer an agent: the hook, the dialog and the delivery |
+| `src/sent.rs` | Shows a message in its conversation until the transcript has it |
 | `src/open.rs` | Opens Claude Code, attaching or resuming, so a conversation is never opened twice |
 
 The sessions in the recordings are made up, and the waits are cut short.
