@@ -189,7 +189,7 @@ fn a_slow_command_shows_a_spinner_in_a_terminal_only() {
     fs::write(w.dir.path().join("slow"), "").unwrap();
     let (mut child, terminal) = w.terminal(w.dir.path(), &["agents"]);
     let mut screen = terminal.try_clone_reader().unwrap();
-    wait_for(&mut screen, "⠋ Asking Claude Code for its agents…");
+    wait_for(&mut screen, "⠋ Looking for agents…");
     // It is gone before the result shows.
     wait_for(&mut screen, "\r\x1b[Kneeds input");
     assert!(child.wait().unwrap().success());
@@ -223,13 +223,13 @@ fn turning_the_archive_off_deletes_the_saved_sessions_only_after_a_yes() {
         wait_for(&mut screen, result);
         assert!(child.wait().unwrap().success());
     };
-    answer("Claude Code still has all of them. [y/N] ", "\r", "Nothing was deleted.");
+    answer("The originals of all of them are still there. [y/N] ", "\r", "Nothing was deleted.");
     assert!(w.stdout(&["archive"]).contains("It holds 2 sessions"));
 
     fs::remove_file(projects.join("past.jsonl")).unwrap();
     fs::write(root.join("p/past.jsonl.1.tmp"), "half").unwrap();
     answer(
-        "no longer has 1 of them, which would be lost for good. [y/N] ",
+        "1 of them is the only copy left, and would be lost for good. [y/N] ",
         "y\r",
         "Deleted 2 saved sessions.",
     );

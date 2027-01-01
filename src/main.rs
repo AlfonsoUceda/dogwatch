@@ -156,7 +156,7 @@ fn run(cli: Cli) -> Result<()> {
             let index = history()?;
             let (_running, output) = ask::start(&cli.claude, &index.folder, &question.join(" "), &[])?;
             // On the error stream, so that a pipe gets the answer only.
-            let progress = Progress::start("Waiting for Claude");
+            let progress = Progress::start("Looking for an answer");
             let raw =
                 output.answer(|step| progress.say(&format!("{}…", one_line(&step.describe(&index), 100))))?;
             drop(progress);
@@ -216,9 +216,9 @@ fn run(cli: Cli) -> Result<()> {
             let asks = io::stdin().is_terminal() && io::stdout().is_terminal();
             if matches!(switch, Some(Switch::Off)) && sessions > 0 && asks {
                 let lost = match archive.only_copies()? {
-                    0 => "Claude Code still has all of them.".into(),
-                    1 => "Claude Code no longer has 1 of them, which would be lost for good.".into(),
-                    n => format!("Claude Code no longer has {n} of them, which would be lost for good."),
+                    0 => "The originals of all of them are still there.".into(),
+                    1 => "1 of them is the only copy left, and would be lost for good.".into(),
+                    n => format!("{n} of them are the only copies left, and would be lost for good."),
                 };
                 write!(out, "\nDelete the saved session{plural}? {lost} [y/N] ")?;
                 out.flush()?;
@@ -259,7 +259,7 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn list_agents(claude: &Path) -> Result<Vec<Agent>> {
-    let _progress = Progress::start("Asking Claude Code for its agents");
+    let _progress = Progress::start("Looking for agents");
     agents::list(claude)
 }
 

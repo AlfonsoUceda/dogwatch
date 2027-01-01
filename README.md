@@ -371,9 +371,9 @@ archive. The archive is off by default. It holds complete transcripts, including
 tools, in your user data directory. The copies are readable only by you, but not encrypted.
 
 `dogwatch archive off` stops saving, and asks whether to delete what was saved. It tells you how
-many of those sessions Claude Code no longer has, because the archive can be the only copy of an
-old session. Unless you answer `y`, and always in a script, everything stays. `dogwatch archive`
-prints the folder, where you can delete one `.jsonl.gz` file to forget one session.
+many of those are the only copy left of an old session. Unless you answer `y`, and always in a
+script, everything stays. `dogwatch archive` prints the folder, where you can delete one
+`.jsonl.gz` file to forget one session.
 
 ## How it works
 
