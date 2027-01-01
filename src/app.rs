@@ -21,7 +21,7 @@ use chrono::{DateTime, Local, TimeZone};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Style;
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -38,6 +38,9 @@ use sent::Sent;
 
 /// This file exists next to the index while the agents are grouped by project.
 const BY_PROJECT: &str = "by-project";
+
+/// How long the list keeps an agent after it finished, in milliseconds.
+const KEPT: i64 = 24 * 60 * 60 * 1000;
 
 /// What a notice is about, which gives it its colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,9 +296,13 @@ pub struct App {
     pub listed: bool,
     /// Whether the agents are grouped by project instead of by state.
     pub by_project: bool,
+    /// How many agents finished too long ago for the list. The history has them.
+    pub older: usize,
+    /// Whether the list has those too.
+    pub show_older: bool,
     /// Whether the left pane lists the past sessions instead of the agents.
     pub history: bool,
-    /// The past session continued last. Once it runs, it is found among the agents.
+    /// The conversation continued last. Once it runs, the list of agents has it.
     opened: Option<String>,
     /// What was selected on each screen that the current one covers.
     covered: Vec<Option<String>>,
@@ -389,6 +396,8 @@ impl App {
             selected: 0,
             listed: false,
             by_project,
+            older: 0,
+            show_older: false,
             history: false,
             opened: None,
             covered: Vec::new(),
@@ -478,10 +487,22 @@ impl App {
             }
         }
 
-        // A past session that was continued is an agent now, so follow it there.
+        // The sessions of agents that finished long ago. Without a session, the history could
+        // not show an agent, so that one is never old.
+        let mut old: HashSet<String> = HashSet::new();
+        for s in &sessions {
+            if by_id.get(s.id.as_str()).is_some_and(|a| self.is_old(a, s)) {
+                old.insert(s.id.clone());
+            }
+        }
+
+        // A past session that was continued is an agent at work now, so follow it there.
         let browsing = self.history && self.search.is_none() && !self.asking;
         if browsing
-            && self.opened.as_ref().is_some_and(|o| key.as_ref() == Some(o) && by_id.contains_key(o.as_str()))
+            && let Some(opened) = &self.opened
+            && key.as_ref() == Some(opened)
+            && by_id.contains_key(opened.as_str())
+            && !old.contains(opened)
         {
             self.history = false;
             self.opened = None;
@@ -509,17 +530,22 @@ impl App {
             let mut seen: HashMap<String, Session> = HashMap::new();
             let mut past = Vec::new();
             for s in sessions {
-                if by_id.contains_key(s.id.as_str()) {
-                    seen.entry(s.id.clone()).or_insert(s);
-                } else {
-                    past.push(s);
+                let agent = by_id.get(s.id.as_str()).copied();
+                if agent.is_some() {
+                    seen.entry(s.id.clone()).or_insert_with(|| s.clone());
+                }
+                if agent.is_none() || old.contains(&s.id) {
+                    past.push((s, agent));
                 }
             }
             self.past = past.len();
+            let is_old = |a: &&Agent| a.session_id.as_ref().is_some_and(|id| old.contains(id));
+            self.older = self.agents.iter().filter(is_old).count();
             if self.history {
-                items.extend(past.into_iter().map(|s| self.session_item(s, None, 0)));
+                items.extend(past.into_iter().map(|(s, agent)| self.session_item(s, agent, 0)));
             }
-            for a in self.agents.iter().filter(|_| !self.history) {
+            let listed = self.agents.iter().filter(|a| !self.history && (self.show_older || !is_old(a)));
+            for a in listed {
                 let session = a.session_id.as_ref().and_then(|id| seen.get(id)).cloned();
                 let title = session.as_ref().map(|s| s.title.clone()).filter(|t| !t.is_empty());
                 let step = match session.as_ref().filter(|_| a.phase() == Phase::Working) {
@@ -539,9 +565,10 @@ impl App {
                     step,
                 });
             }
-            if self.by_project {
+            // The history goes by day.
+            if self.by_project && !self.history {
                 group_by_project(&mut items);
-            } else {
+            } else if !self.history {
                 items.sort_by_key(|i| i.group);
             }
         }
@@ -549,6 +576,13 @@ impl App {
         let same = key.as_ref().and_then(|k| self.items.iter().position(|i| i.key == *k));
         self.selected = same.unwrap_or(self.selected.min(self.items.len().saturating_sub(1)));
         self.load_preview(same.is_some())
+    }
+
+    /// Whether an agent finished too long ago for the list. Claude Code does not say when it
+    /// finished, but the conversation ends there.
+    fn is_old(&self, agent: &Agent, session: &Session) -> bool {
+        let last = session.updated_at.max(agent.started_at);
+        group(agent) == Group::Finished && self.now.timestamp_millis() - last > KEPT
     }
 
     /// A session from the history, or found by searching or asking, which can also be a live agent.
@@ -666,6 +700,7 @@ impl App {
 
     pub fn showing_changes(&self) -> bool {
         self.diff
+            && !self.history
             && !self.asking
             && self.usage.is_none()
             && self.search.is_none()
@@ -718,7 +753,7 @@ impl App {
     }
 
     fn toggle_changes(&mut self) {
-        if self.current().is_some_and(|i| i.agent.is_none()) {
+        if self.history || self.current().is_some_and(|i| i.agent.is_none()) {
             self.say("Only agents have changes to show, not past sessions.".into());
             return;
         }
@@ -732,6 +767,17 @@ impl App {
         // Remembered for the next start. If that fails, it still works until then.
         let file = self.index.folder.join(BY_PROJECT);
         let _ = if self.by_project { fs::write(file, "") } else { fs::remove_file(file) };
+        self.reload()
+    }
+
+    fn toggle_older(&mut self) -> Result<()> {
+        if self.older == 0 {
+            self.say("No agent finished more than a day ago.".into());
+            return Ok(());
+        }
+        self.show_older = !self.show_older;
+        // What is being read can be one that goes.
+        self.reading &= self.show_older;
         self.reload()
     }
 
@@ -879,6 +925,7 @@ impl App {
             KeyCode::Esc => (self.reading, self.diff) = (false, false),
             KeyCode::Char('d') => self.toggle_changes(),
             KeyCode::Char('p') if !self.history => self.toggle_projects()?,
+            KeyCode::Char('f') if !self.history => self.toggle_older()?,
             KeyCode::Right if self.showing_changes() => self.file_step = Some(1),
             KeyCode::Left if self.showing_changes() => self.file_step = Some(-1),
             KeyCode::Right if self.history && !self.reading => self.select_day(true)?,
@@ -1167,6 +1214,7 @@ impl App {
         self.dialog = Dialog::None;
         self.follow = true;
         self.busy.push(moving.session().to_string());
+        self.opened = Some(moving.session().to_string());
         Action::Move(moving, to)
     }
 
@@ -1604,6 +1652,7 @@ impl App {
                 self.replied(answer, Err(e));
                 return Action::None;
             }
+            self.opened = Some(answer.session.clone());
             return Action::Reply(answer, None);
         }
         let session = self.index.by_id(&answer.session).and_then(|s| s.context("the session is gone"));

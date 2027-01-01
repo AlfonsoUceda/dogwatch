@@ -598,7 +598,8 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
     for (i, item) in app.items.iter().enumerate() {
         let start = rows.len();
         let day = item.session.as_ref().filter(|_| app.history).map(|s| app.day(s.updated_at));
-        let here = Some((item.project.is_none().then_some(item.group), item.project.as_ref(), day.clone()));
+        let state_here = (item.project.is_none() && day.is_none()).then_some(item.group);
+        let here = Some((state_here, item.project.as_ref(), day.clone()));
         if app.search.is_none() && !app.asking && section != here {
             let first = section.is_none();
             section = here;
@@ -713,9 +714,23 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
             None if app.history => &["No past sessions yet."],
             None if !app.listed => &["Looking for agents…"],
             None if app.agents_error.is_some() => &[],
+            None if app.older > 0 => &["No agents from the last day.", "", "Press n to start one."],
             None => &["No agents yet.", "", "Press n to start one, or h", "to see your past sessions."],
         };
         rows.extend(text.iter().map(|l| Line::styled(format!(" {l}"), dim())));
+    }
+
+    if app.older > 0 && !app.history && app.search.is_none() && !app.asking {
+        let what = if app.show_older { "hide" } else { "show" };
+        rows.push(Line::default());
+        rows.push(Line::from(vec![
+            Span::styled(" f", bold(plain())),
+            Span::styled(format!(" {what} {} older finished", app.older), dim()),
+        ]));
+        // No key goes further down than the last agent.
+        if app.selected + 1 >= app.items.len() {
+            chosen.end = rows.len();
+        }
     }
 
     let height = area.height as usize;

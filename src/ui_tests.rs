@@ -729,6 +729,128 @@ fn a_resumed_session_is_followed_to_the_agents() {
     assert_eq!(s.app.current().unwrap().key, "billing");
 }
 
+impl Screen {
+    /// Adds agents that finished 2 and 9 days ago, and one of 9 days ago without a conversation.
+    fn with_old_agents(&mut self) {
+        let mut agents = self.app.agents.clone();
+        let old = [
+            ("b1", Some("billing"), "done", 2),
+            ("b2", Some("currency"), "failed", 9),
+            ("b3", None, "done", 9),
+        ];
+        agents.extend(old.map(|(id, session, state, days)| Agent {
+            id: Some(id.into()),
+            session_id: session.map(Into::into),
+            name: Some(format!("old-{id}")),
+            kind: "background".into(),
+            cwd: "/home/me/code/api".into(),
+            state: Some(state.into()),
+            started_at: (now() - Duration::days(days)).timestamp_millis(),
+            ..Default::default()
+        }));
+        self.app.set_agents(Ok(agents)).unwrap();
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        self.app.items.iter().map(|i| i.key.as_str()).collect()
+    }
+}
+
+#[test]
+fn agents_that_finished_long_ago_are_only_in_the_history() {
+    let mut s = Screen::new(80, 30, true, true);
+    assert!(!s.text().contains("older finished"));
+    s.press(KeyCode::Char('f'));
+    assert!(s.text().contains("No agent finished more than a day ago.") && !s.app.show_older);
+
+    s.with_old_agents();
+    let text = s.text();
+    assert!(text.contains(" f show 2 older finished") && text.contains("3 past sessions"), "{text}");
+    // The history could not show the one without a conversation, so it stays.
+    assert!(!text.contains("old-b1") && !text.contains("old-b2") && text.contains("old-b3"), "{text}");
+
+    s.press(KeyCode::Char('h'));
+    assert_eq!(s.keys(), ["webhook", "billing", "currency"]);
+    let text = s.text();
+    assert!(text.contains("✓ old-b1") && text.contains("✕ old-b2"), "{text}");
+    assert!(!text.contains("older finished"), "{text}");
+    s.press(KeyCode::Esc);
+
+    s.press(KeyCode::Char('f'));
+    let text = s.text();
+    assert!(text.contains("old-b1") && text.contains("old-b2") && text.contains(" f hide 2 older"), "{text}");
+    // One that is being read can go.
+    s.press(KeyCode::End);
+    s.press(KeyCode::Up);
+    assert_eq!(s.app.current().unwrap().key, "currency");
+    s.press(KeyCode::Enter);
+    s.press(KeyCode::Char('f'));
+    assert!(!s.app.reading && !s.text().contains("old-b2"));
+    // By project as well.
+    s.press(KeyCode::Char('p'));
+    assert!(s.text().contains(" f show 2 older finished") && !s.text().contains("old-b1"));
+    s.press(KeyCode::Char('h'));
+    assert_eq!(s.keys(), ["webhook", "billing", "currency"]);
+    assert!(s.text().contains(" YESTERDAY"));
+    s.press(KeyCode::Esc);
+    // The usage still finds them.
+    assert!(s.app.show("billing").unwrap() && s.app.history);
+}
+
+#[test]
+fn agents_stay_for_a_day_after_their_last_message() {
+    let mut s = Screen::new(80, 30, true, true);
+    let mut agent = s.app.agents.pop().unwrap();
+    // Its last message is a day old, to the second.
+    (agent.session_id, agent.started_at) = (Some("webhook".into()), 0);
+    s.app.set_agents(Ok(vec![agent.clone()])).unwrap();
+    assert_eq!(s.app.older, 0);
+    s.app.now += Duration::seconds(1);
+    s.app.reload().unwrap();
+    assert_eq!((s.app.older, s.app.items.len()), (1, 0));
+    let text = s.text();
+    assert!(text.contains("No agents from the last day.") && text.contains(" f show 1 older"), "{text}");
+    // Only those that finished go.
+    for state in ["working", "blocked"] {
+        agent.state = Some(state.into());
+        s.app.set_agents(Ok(vec![agent.clone()])).unwrap();
+        assert_eq!((s.app.older, s.app.items.len()), (0, 1), "{state}");
+    }
+}
+
+#[test]
+fn an_old_agent_that_continues_is_followed_to_the_list() {
+    let mut s = Screen::new(80, 30, true, true);
+    s.with_old_agents();
+    s.press(KeyCode::Char('h'));
+    s.press(KeyCode::Right);
+    assert_eq!(s.app.current().unwrap().key, "billing");
+    // The history is for conversations.
+    s.press(KeyCode::Char('d'));
+    assert!(!s.app.diff && s.text().contains("Only agents have changes"));
+    s.press(KeyCode::Char('r'));
+    s.write("Go on");
+    assert!(matches!(s.press(KeyCode::Enter), Action::Reply(_, None)));
+    // It stays in place until Claude Code says that it works again.
+    s.app.reload().unwrap();
+    assert!(s.app.history);
+    let mut agents = s.app.agents.clone();
+    let agent = agents.iter_mut().find(|a| a.id.as_deref() == Some("b1")).unwrap();
+    (agent.state, agent.pid) = (Some("working".into()), Some(9));
+    s.app.set_agents(Ok(agents)).unwrap();
+    assert!(!s.app.history);
+    assert_eq!(s.app.current().unwrap().key, "billing");
+}
+
+#[test]
+fn the_line_about_older_agents_can_be_reached() {
+    let mut s = Screen::new(80, 12, true, true);
+    s.with_old_agents();
+    assert!(!s.text().contains("older finished"));
+    s.press(KeyCode::End);
+    assert!(s.text().contains(" f show 2 older finished"), "{}", s.text());
+}
+
 #[test]
 fn usage_leads_to_past_sessions_and_agents() {
     let mut s = Screen::new(80, 24, true, true);
