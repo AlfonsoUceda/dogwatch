@@ -11,6 +11,7 @@ past session, searchable across all your projects.
   ones still working, then the finished ones.
 - **Answer from the list.** `r` allows a command, picks an option or sends a reply, without
   opening the agent.
+- **Write while they work.** Your message waits in line, and goes out when the agent finishes.
 - **Stay in one place.** `enter` shows a conversation next to the list, and `r` continues it, so
   there is no need to go to Claude Code and back.
 - **See what they changed.** `d` shows the git branch and diff of an agent's folder. Comment on
@@ -45,7 +46,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | Key | Does |
 | - | - |
 | `enter` | Read the conversation in the right pane; `esc` goes back |
-| `r` | Answer an agent that needs you, or write to one that is done or to a past session |
+| `r` | Answer an agent that needs you, or write to any other one or to a past session |
 | `c` | Open the conversation in Claude Code; `ctrl+z` comes back |
 | `←` `→`, `space`, `v`, `y` | In a conversation: choose a message, choose several, choose lines, copy |
 | `/` | Search every conversation; `ctrl+n` and `ctrl+p` step through matches |
@@ -82,14 +83,30 @@ Claude Code has no way to attach to it.
 While you answer, the end of the conversation stays above the question, and `↑` goes further back.
 
 `r` on an agent that is done, or on a past session, sends your next message. dogwatch continues
-the conversation as a background agent, which joins the list. While an agent is working, wait
-for it or stop it with `x` first.
+the conversation as a background agent, which joins the list. An agent that is still working gets
+your message [when it finishes](#write-while-an-agent-works).
 
 `enter` sends it. For a new line, press `ctrl+j`, or `alt+enter` in terminals that pass it on. Text that
 you paste keeps its lines. The same goes for the prompt of a new agent.
 
 Your message shows up right away, and a spinner below it turns for as long as Claude works. If
 it could not be delivered, it goes away again, and `r` brings back what you typed.
+
+### Write while an agent works
+
+Press `r` on an agent that is working and send your next message. It waits in line, below the
+conversation and below the name of the agent in the list, and goes out a few seconds after the agent
+finishes. `r` brings it back to change it, and `esc` takes it out of the line.
+
+![Writing to an agent that is working, adding to the message while it waits, and the message going out when the agent finishes](docs/line.gif)
+
+- **If the agent asks you something first**, your message keeps waiting, so that it is never taken as
+  the answer.
+- **If the agent fails or you stop it**, your message stays there. Press `r` and `enter` to send it.
+- **If you quit dogwatch**, or go to Claude Code with `c`, messages wait until you are back.
+
+A command that an agent left running, such as a dev server, counts as work, so your message waits for
+that too. To send it right away, stop the agent with `x` first.
 
 ## Copy from a conversation
 
@@ -381,7 +398,8 @@ of your agents from GitHub. Its search index is a cache in your user cache direc
 that appeared in a session. Deleting it is safe.
 
 While an agent waits for you, what it wants to do is in a file in that folder too. The file is
-deleted once you answer.
+deleted once you answer. A message that waits in line is a file in `waiting/`, in your user data
+directory, until it is sent.
 
 Asking a question is the exception: Claude Code then sends the question, and the parts of your
 history that it reads, to Claude. dogwatch does not save the question or the answer.
@@ -422,6 +440,7 @@ script, everything stays. `dogwatch archive` prints the folder, where you can de
 | `src/markdown.rs` | Draws Claude's Markdown, and keeps track of the text it came from |
 | `src/select.rs`, `src/ui_select.rs`, `src/clipboard.rs` | Choose text in a conversation, with the keys or the mouse, and copy it |
 | `src/reply.rs`, `src/ui_reply.rs` | Answer an agent: the hook, the dialog and the delivery |
+| `src/line.rs` | Keeps the messages that wait for an agent to finish, and sends them |
 | `src/sent.rs` | Shows a message in its conversation until the transcript has it |
 | `src/open.rs` | Opens Claude Code, attaching or resuming, so a conversation is never opened twice |
 

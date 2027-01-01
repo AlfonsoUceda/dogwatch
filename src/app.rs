@@ -1489,7 +1489,7 @@ impl App {
                 }
                 Next::Send(answer) => {
                     self.dialog = Dialog::None;
-                    return self.send(answer);
+                    return self.send(*answer);
                 }
             },
             Dialog::Comment { .. } => return self.comment_key(code, ctrl),

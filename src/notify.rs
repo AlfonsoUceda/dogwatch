@@ -219,4 +219,14 @@ mod tests {
         assert_eq!(route(&[("TERM_PROGRAM", "Apple_Terminal")]), Route::Desktop);
         assert_eq!(route(&[("TERM", "xterm-256color"), ("SSH_CONNECTION", "x")]), Route::Bell);
     }
+
+    #[test]
+    fn an_agent_that_goes_on_by_itself_needs_no_alert() {
+        let agent =
+            |state: &str| Agent { id: Some("a".into()), state: Some(state.into()), ..Default::default() };
+        let mut watch = Watch::default();
+        watch.update(&[agent("working")], |_| true);
+        assert_eq!(watch.update(&[agent("done")], |_| true), None);
+        assert!(watch.update(&[agent("failed")], |_| true).is_some());
+    }
 }

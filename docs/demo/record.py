@@ -925,6 +925,33 @@ def replies(clip):
         hook.wait(timeout=5)
 
 
+def line(clip):
+    world, name = clip.world, "search-index-rebuild"
+    clip.hold(0.8)
+    clip.press(DOWN, 0.3, "go to an agent that is working")
+    clip.press(DOWN, 1.2)
+    clip.press("r", 1.5, "write to an agent that is still working")
+    clip.type("Then update the docs")
+    clip.hold(1)
+    clip.press("\r", 2.5, "your message waits in line", 1)
+    world.agent_says(name, ("Bash", "npm run search:rebuild"))
+    clip.happen(1.5, "the agent works on")
+    clip.press("r", 1.2, "think of something else")
+    clip.type(", and open a pull request")
+    clip.hold(1)
+    clip.press("\r", 1.8, "back in line", 1)
+    world.agent_says(name, ("assistant", "The new index is live, and search never went down."))
+    world.update_agent(name, state="done", status="idle")
+    clip.happen(1.8, "the agent finishes")
+    clip.happen(1.5, "and your message goes out by itself", 5.5)
+    world.agent_says(name, ("user", "Then update the docs, and open a pull request"))
+    world.update_agent(name, state="working", status="busy")
+    clip.happen(1.5, "and your message goes out by itself")
+    world.agent_says(name, ("assistant", "I'll describe the new index, then open the pull request."),
+                     ("Edit", "docs/search.md"))
+    clip.happen(3, "it goes straight on with that")
+
+
 def history(clip):
     clip.hold(1)
     clip.press("h", 1.5, "your past sessions, by day")
@@ -1008,7 +1035,8 @@ def main():
     parser.add_argument("--fonts", type=Path, default=Path("/usr/share/fonts/truetype/jetbrains-mono"))
     parser.add_argument("--only", nargs="+", help="names of the GIFs to record, instead of all")
     args = parser.parse_args()
-    scenes = {"copy": copy, "demo": tour, "diff": diff, "folders": folders, "history": history, "modes": modes, "move": move,
+    scenes = {"copy": copy, "demo": tour, "diff": diff, "folders": folders, "history": history, "line": line,
+              "modes": modes, "move": move,
               "projects": projects, "prompts": prompts, "pulls": pulls, "replies": replies, "review": review, "skills": skills, "search": search, "usage": usage}
     with ProcessPoolExecutor() as pool:
         films = [pool.submit(film, name, scene, args.binary.resolve(), Painter(args.fonts, 22), args.out)
