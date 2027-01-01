@@ -45,12 +45,13 @@ enum Update {
     /// A pass over the transcripts ended; says whether it changed anything.
     Indexed(Result<bool>),
     ArchiveFailed(anyhow::Error),
-    Stopped(Result<()>),
+    /// The agent with this key was stopped, or not.
+    Stopped(String, Result<()>),
     Replied(Answer, Result<()>),
     /// An agent was started with this task, or not.
     Started(Task, Result<Option<String>>),
-    /// An agent was moved to this folder, or not.
-    Moved(String, Result<Moved>),
+    /// The agent with this conversation was moved to this folder, or not.
+    Moved(String, String, Result<Moved>),
     Logs(String, Result<String>),
     /// The agent with this conversation was switched to another mode, or not.
     Switched(String, Switched),
@@ -123,6 +124,8 @@ pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Ind
         skills: None,
         wanted_pulls,
         mouse: false,
+        jobs: 0,
+        leaving: false,
     };
     let result = context.run(&mut terminal);
     let _ = execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange, DisableMouseCapture);
@@ -209,6 +212,10 @@ struct Loop {
     wanted_pulls: Arc<Mutex<Vec<Wanted>>>,
     /// Whether the terminal sends the mouse here instead of selecting text by itself.
     mouse: bool,
+    /// How many changes to agents are going on.
+    jobs: usize,
+    /// Whether to close once they have ended.
+    leaving: bool,
 }
 
 impl Loop {
@@ -229,16 +236,29 @@ impl Loop {
                     Update::ArchiveFailed(e) => {
                         self.app.notice = Some(Notice::error(format!("Can't save to the archive: {e:#}")));
                     }
-                    Update::Stopped(Ok(())) => {
-                        self.app.notice = Some(Notice::brief("Stopped. Its conversation is kept."))
+                    Update::Stopped(key, result) => {
+                        self.ended(result.is_ok());
+                        self.app.stopped(&key, result);
                     }
-                    Update::Replied(answer, result) => self.app.replied(answer, result),
-                    Update::Started(task, result) => self.app.launched(task, result),
-                    Update::Moved(to, result) => self.app.moved(&to, result),
+                    Update::Replied(answer, result) => {
+                        self.ended(result.is_ok());
+                        self.app.replied(answer, result);
+                    }
+                    Update::Started(task, result) => {
+                        self.ended(result.is_ok());
+                        self.app.launched(task, result);
+                    }
+                    Update::Moved(session, to, result) => {
+                        self.ended(result.is_ok());
+                        self.app.moved(&session, &to, result);
+                    }
                     Update::Logs(id, result) => {
                         self.app.set_logs(&id, result.map_err(|e| format!("{e:#}")));
                     }
-                    Update::Switched(session, done) => self.app.switched(&session, done)?,
+                    Update::Switched(session, done) => {
+                        self.ended(done.result.is_ok());
+                        self.app.switched(&session, done)?;
+                    }
                     Update::SawMode(session, mode) => self.app.saw_mode(&session, mode)?,
                     Update::AlertFailed => Route::Bell.write(&mut io::stdout(), "")?,
                     Update::AskStep(n, step) if n == self.question => self.app.asking_step(&step),
@@ -260,7 +280,7 @@ impl Loop {
                             1 => "1 character".into(),
                             n => format!("{n} characters"),
                         };
-                        self.app.notice = Some(if done {
+                        self.app.tell(if done {
                             Notice::brief(format!("Copied {much}."))
                         } else {
                             clipboard::ask_terminal(&mut io::stdout(), &text)?;
@@ -270,8 +290,10 @@ impl Loop {
                         });
                     }
                     Update::Pulls(pulls) => self.app.pulls = pulls,
-                    Update::Stopped(Err(e)) => self.app.notice = Some(Notice::error(format!("{e:#}"))),
                 }
+            }
+            if self.leaving && self.jobs == 0 {
+                return Ok(());
             }
             // The first pass over a long history takes a while, so show it as it arrives.
             let partial = self.app.indexing && last_reload.elapsed() > Duration::from_secs(1);
@@ -299,6 +321,7 @@ impl Loop {
             // Take all waiting input before drawing again, so held keys do not lag behind.
             loop {
                 let event = event::read()?;
+                let typed = matches!(event, Event::Key(_) | Event::Paste(_));
                 let action = match event {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
                         self.app.key(key, self.view.page, self.view.top)?
@@ -311,18 +334,28 @@ impl Loop {
                     Event::Paste(text) => self.app.paste(&text).map(|()| Action::None)?,
                     _ => Action::None,
                 };
+                // Going on with something else means to stay.
+                self.leaving &= !typed || matches!(action, Action::Quit);
                 match action {
                     Action::None => {}
+                    // An agent can be stopped at this moment, to start again with your message.
+                    Action::Quit if self.jobs > 0 && !self.leaving => {
+                        self.leaving = true;
+                        let text = "Finishing what you started, then closing. Press again to close now.";
+                        self.app.notice = Some(Notice::ongoing(text));
+                    }
                     Action::Quit => return Ok(()),
-                    Action::Stop(id) => {
+                    Action::Stop(id, key) => {
+                        self.jobs += 1;
                         self.app.notice = Some(Notice::ongoing("Stopping…"));
                         let (send, claude) = (self.send.clone(), self.app.claude.clone());
                         thread::spawn(move || {
-                            let _ = send.send(Update::Stopped(agents::stop(&claude, &id)));
+                            let _ = send.send(Update::Stopped(key, agents::stop(&claude, &id)));
                             let _ = send.send(list_agents(&claude));
                         });
                     }
                     Action::Start(mut command, task) => {
+                        self.jobs += 1;
                         self.app.notice = Some(Notice::ongoing("Starting…"));
                         let (send, claude) = (self.send.clone(), self.app.claude.clone());
                         thread::spawn(move || {
@@ -332,11 +365,12 @@ impl Loop {
                         });
                     }
                     Action::Move(moving, to) => {
+                        self.jobs += 1;
                         self.app.notice = Some(Notice::ongoing("Moving…"));
                         let (send, claude) = (self.send.clone(), self.app.claude.clone());
                         thread::spawn(move || {
                             let result = moving.run(&claude, &to);
-                            let _ = send.send(Update::Moved(to, result));
+                            let _ = send.send(Update::Moved(moving.session().into(), to, result));
                             let _ = send.send(list_agents(&claude));
                         });
                     }
@@ -348,6 +382,7 @@ impl Loop {
                         });
                     }
                     Action::Switch { id, session, to } => {
+                        self.jobs += 1;
                         self.app.notice = Some(Notice::ongoing(&format!("Switching to {}…", to.label())));
                         let (send, claude) = (self.send.clone(), self.app.claude.clone());
                         thread::spawn(move || {
@@ -357,6 +392,7 @@ impl Loop {
                         });
                     }
                     Action::Reply(answer, past) => {
+                        self.jobs += 1;
                         self.app.notice = Some(Notice::ongoing("Sending…"));
                         let (send, claude) = (self.send.clone(), self.app.claude.clone());
                         thread::spawn(move || {
@@ -397,6 +433,12 @@ impl Loop {
             }
         }
         Ok(())
+    }
+
+    /// A change to an agent ended. After a failure it stays open, to say so.
+    fn ended(&mut self, well: bool) {
+        self.jobs = self.jobs.saturating_sub(1);
+        self.leaving &= well;
     }
 
     /// Takes the mouse only while a conversation is on screen. Everywhere else the terminal

@@ -28,6 +28,8 @@ pub struct Move {
     pub copy: bool,
     /// Whether moving it interrupts something, which was agreed to.
     pub interrupts: bool,
+    /// What a copy is called. Without this it has no name until it gets a message.
+    pub name: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -51,7 +53,12 @@ impl Move {
         let session = agent.session_id.clone().context("It has no conversation to move.")?;
         let by_path = || transcript::without_worktree(&agent.cwd) != agent.cwd;
         let copy = transcript.and_then(transcript::in_worktree).unwrap_or_else(by_path);
-        Ok(Move { id, session, cwd: agent.cwd.clone(), copy, interrupts: interrupts(agent) })
+        let (cwd, name) = (agent.cwd.clone(), agent.name.clone());
+        Ok(Move { id, session, cwd, copy, interrupts: interrupts(agent), name })
+    }
+
+    pub fn session(&self) -> &str {
+        &self.session
     }
 
     /// The project that it is in now.
@@ -66,29 +73,42 @@ impl Move {
         if interrupts(agent) && !self.interrupts {
             bail!("the agent is working again.");
         }
-        if !self.copy {
-            reply::check_folder(&self.cwd)?;
+        if self.copy {
+            return self.copy_to(claude, to, agent.is_running());
         }
+        reply::check_folder(&self.cwd)?;
         // Claude Code would continue a running session in a copy, and leave it running.
         if agent.is_running() {
-            agents::stop(claude, &self.id)?;
+            agents::stop_to_resume(claude, &self.id)?;
         }
         let mut command = Command::new(claude);
         command.args(["--resume", &self.session]);
-        if self.copy {
-            command.args(["--fork-session", "--bg"]).current_dir(to);
-            // A copy does not keep the settings that the agent was started with.
-            if let Some(settings) = reply::settings() {
-                command.args(["--settings", &settings]);
-            }
-            return agents::start(&mut command).map(Moved::Copied);
-        }
         // Any other option here would start a copy.
         command.args(["--bg", "--", &format!("/cd {to}")]).current_dir(&self.cwd);
         if let Some(other) = agents::start(&mut command)?.filter(|other| *other != self.id) {
             bail!("Claude Code continued in a copy of the agent, {other}.");
         }
         self.wait(claude, to)
+    }
+
+    /// Starts the copy first. When Claude Code refuses it, for example in a folder that it was
+    /// not told to trust yet, the agent goes on where it is.
+    fn copy_to(&self, claude: &Path, to: &str, running: bool) -> Result<Moved> {
+        let mut command = Command::new(claude);
+        command.args(["--resume", &self.session, "--fork-session", "--bg"]).current_dir(to);
+        if let Some(name) = &self.name {
+            command.arg(format!("--name={name}"));
+        }
+        // A copy does not keep the settings that the agent was started with.
+        if let Some(settings) = reply::settings() {
+            command.args(["--settings", &settings]);
+        }
+        let copy = agents::start(&mut command)?;
+        if running {
+            agents::stop(claude, &self.id)
+                .context("a copy was started there, but the original still runs")?;
+        }
+        Ok(Moved::Copied(copy))
     }
 
     fn find<'a>(&self, agents: &'a [Agent]) -> Result<&'a Agent> {

@@ -399,6 +399,7 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) if area.contains((x, y).into()) => {
                 self.notice = None;
+                (self.follow, self.awaited) = (false, None);
                 self.reading = true;
                 if self.mark().is_none() {
                     self.selection = None;

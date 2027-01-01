@@ -87,8 +87,9 @@ pub fn draw(frame: &mut Frame, reply: &mut Reply, area: Rect) {
     let room = Rect { y: area.y + 2, height: area.height.saturating_sub(below + 3), ..area };
     let last = body.len().saturating_sub(room.height as usize);
     reply.top = reply.top.min(last);
-    reply.below = last - reply.top;
-    let used = (body.len() as u16).min(room.height);
+    // Nothing counts as read where there is no room to show it.
+    reply.below = (last - reply.top).max(usize::from(room.height == 0));
+    let used = body.len().min(room.height.into()) as u16;
     frame.render_widget(Paragraph::new(body.into_iter().skip(reply.top).collect::<Vec<_>>()), room);
     let gap = u16::from(used > 0);
     if reply.below > 0 {

@@ -152,6 +152,20 @@ pub fn stop(claude: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Stops an agent that is to start again, and waits until its process is gone. `claude stop`
+/// can return a moment earlier, and resuming a session that still runs starts a copy of it.
+pub fn stop_to_resume(claude: &Path, id: &str) -> Result<()> {
+    stop(claude, id)?;
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    while list(claude)?.iter().any(|a| a.id.as_deref() == Some(id) && a.is_running()) {
+        if Instant::now() >= deadline {
+            bail!("the agent does not stop");
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
 /// Runs a command that starts a background agent. Returns the id of the agent.
 pub fn start(command: &mut Command) -> Result<Option<String>> {
     let out = run(command, START_TIMEOUT)?;

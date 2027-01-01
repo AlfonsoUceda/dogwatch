@@ -104,6 +104,11 @@ impl App {
         self.sent.iter().any(|s| s.to == key)
     }
 
+    /// Whether the agent can be between being stopped and started again with a message.
+    pub(super) fn is_delivering(&self, key: &str) -> bool {
+        self.sent.iter().any(|s| s.to == key && s.delivered.is_none())
+    }
+
     fn sent_here(&self) -> Option<&Sent> {
         let key = &self.current()?.key;
         self.sent.iter().find(|s| s.to == *key).filter(|_| self.preview.to_end)
