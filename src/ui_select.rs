@@ -19,7 +19,8 @@ pub fn wanted(app: &App) -> Option<std::ops::Range<usize>> {
 }
 
 pub fn draw(frame: &mut Frame, app: &App) {
-    let Some(selection) = app.selection.filter(|_| app.reading) else { return };
+    // The pins show which message they are for before the conversation is opened.
+    let Some(selection) = app.selection.filter(|_| app.reading || app.pinned) else { return };
     let t = theme();
     let area = app.shown.area;
     let chosen = wanted(app).unwrap_or_default();

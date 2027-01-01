@@ -50,9 +50,9 @@ fn pins_messages_and_opens_them_in_their_conversation() {
     // The latest pin comes first, and both show where they are from.
     s.press(KeyCode::Char('m'));
     let text = s.text();
-    let order =
-        ["I moved Rounding", "Fix currency totals · ", "Each line is rounded", "fix-refund-rounding ·"];
+    let order = ["I moved Rounding", "Fix currency totals  ", "Each line is rounded", "fix-refund-rounding "];
     let at: Vec<_> = order.iter().map(|t| text.find(t).unwrap_or_else(|| panic!("{t}\n{text}"))).collect();
+    assert!(text.contains("│▌pinned I moved Rounding"), "{text}");
     assert!(at.is_sorted() && text.contains("2 pinned messages"), "{text}");
     assert_eq!(s.app.chosen_message().unwrap().text, "I moved Rounding after the discount.");
     s.press(KeyCode::Down);

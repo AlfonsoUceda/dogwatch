@@ -484,23 +484,26 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         if let Some(pin) = &item.pin {
             // What it says comes first, and below it the conversation that it is from.
             let text = pin.text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let mut said = textwrap::wrap(&text, inner);
+            let options = textwrap::Options::new(inner).wrap_algorithm(textwrap::WrapAlgorithm::FirstFit);
+            let mut said = textwrap::wrap(&text, options);
             if said.len() > PIN_LINES {
                 said.truncate(PIN_LINES);
                 said[PIN_LINES - 1] = format!("{}…", fit_text(&said[PIN_LINES - 1], inner - 1)).into();
             }
-            let mut lines: Vec<Line> = said
-                .iter()
-                .map(|l| vec![bar.clone(), Span::raw(" "), Span::styled(fit_text(l, inner), name)])
-                .map(Line::from)
-                .collect();
-            let source =
-                format!("{} · {}", item.name.replace('\n', " "), folder(without_worktree(&item.cwd)));
-            let source = vec![Span::styled(source, faint)];
-            let mut last = vec![bar, Span::raw(" ")];
-            last.extend(ends(source, vec![Span::styled(item.time.clone(), faint)], width - 3).spans);
-            last.push(Span::raw(" "));
-            lines.push(Line::from(last));
+            let row = |left: String, style: Style, right: &str| {
+                let mut spans = vec![bar.clone(), Span::raw(" ")];
+                let right = vec![Span::styled(right.to_string(), faint)];
+                spans.extend(ends(vec![Span::styled(left, style)], right, inner).spans);
+                spans.push(Span::raw(" "));
+                Line::from(spans)
+            };
+            let mut lines: Vec<Line> = said.iter().map(|l| row(l.to_string(), name, "")).collect();
+            let mut source = item.name.replace('\n', " ");
+            let place = format!(" · {}", folder(without_worktree(&item.cwd)));
+            if source.width() + place.width() + item.time.width() < inner {
+                source.push_str(&place);
+            }
+            lines.push(row(source, faint, &item.time));
             let start = rows.len();
             let color = if selected { Style::new().bg(t.selected) } else { Style::new() };
             rows.extend(lines.into_iter().map(|l| l.style(color)));
