@@ -3,6 +3,7 @@
 //!
 //! `claude rm` refuses when that loses work, and says why. It has no option to lose uncommitted
 //! changes, so once you agreed to that, they are undone here and Claude Code removes the rest.
+//! It deletes files that git ignores without a word, so those are looked for before asking it.
 
 use crate::agents::{self, Agent, Phase};
 use crate::changes;
@@ -14,6 +15,8 @@ use std::time::Duration;
 
 /// A worktree can have many files to delete.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// What Claude Code says about a worktree with such changes.
+const UNCOMMITTED: &str = "has uncommitted changes";
 
 #[derive(Debug, PartialEq)]
 pub enum Removed {
@@ -30,14 +33,16 @@ pub struct Loss {
     /// What git says about the files. Anything else there was not agreed to.
     status: Vec<u8>,
     pub files: Vec<String>,
+    /// What git ignores and no tool makes again, such as `.env`.
+    pub ignored: Vec<String>,
     /// The commits that no other branch has, each with its title.
     pub commits: Vec<String>,
 }
 
 impl Loss {
     #[cfg(test)]
-    pub fn sample(files: Vec<String>, commits: Vec<String>) -> Loss {
-        Loss { folder: PathBuf::new(), head: String::new(), status: Vec::new(), files, commits }
+    pub fn sample(files: Vec<String>, ignored: Vec<String>, commits: Vec<String>) -> Loss {
+        Loss { folder: PathBuf::new(), head: String::new(), status: Vec::new(), files, ignored, commits }
     }
 
     pub fn describe(&self) -> String {
@@ -47,9 +52,14 @@ impl Loss {
             n => Some(format!("{n} {more}")),
         };
         let files = count(self.files.len(), "file that is not committed", "files that are not committed");
+        let ignored = count(self.ignored.len(), "file that git ignores", "files that git ignores");
         let commits = count(self.commits.len(), "commit that is not pushed", "commits that are not pushed");
-        let parts: Vec<String> = files.into_iter().chain(commits).collect();
-        if parts.is_empty() { "commits that are not pushed".into() } else { parts.join(" and ") }
+        let parts: Vec<String> = [files, ignored, commits].into_iter().flatten().collect();
+        match parts.split_last() {
+            None => "commits that are not pushed".into(),
+            Some((last, [])) => last.clone(),
+            Some((last, others)) => format!("{} and {last}", others.join(", ")),
+        }
     }
 }
 
@@ -57,9 +67,15 @@ pub fn has_finished(agent: &Agent) -> bool {
     matches!(agent.phase(), Phase::Failed | Phase::Done | Phase::Stopped)
 }
 
-/// Removes an agent, unless that loses work.
-pub fn remove(claude: &Path, id: &str) -> Result<Removed> {
+/// Removes an agent, unless that loses work. `worktree` is where it worked last, if that is known.
+pub fn remove(claude: &Path, id: &str, worktree: Option<&Path>) -> Result<Removed> {
     check(claude, id, None)?;
+    let worktree = worktree.and_then(|w| w.canonicalize().ok()).filter(|w| changes::is_own_worktree(w));
+    if let Some(worktree) = worktree
+        && !changes::ignored(&worktree)?.is_empty()
+    {
+        return look(&worktree).map(Removed::Loses);
+    }
     match run(claude, id, None)? {
         None => Ok(Removed::Gone),
         Some(why) => match loss(&why)? {
@@ -76,6 +92,12 @@ pub fn discard(claude: &Path, id: &str, agreed: &Loss) -> Result<Removed> {
         bail!("its changes are no longer the same. Press x to look again.");
     }
     if !agreed.status.is_empty() {
+        // It can refuse for another reason, and then nothing should be lost.
+        match run(claude, id, None)? {
+            None => return Ok(Removed::Gone),
+            Some(why) if !why.contains(UNCOMMITTED) => bail!(reason(&why)),
+            Some(_) => {}
+        }
         changes::git(&agreed.folder, &["reset", "--quiet", "--hard"])?;
         changes::git(&agreed.folder, &["clean", "--quiet", "-d", "--force"])?;
     }
@@ -120,7 +142,7 @@ fn run(claude: &Path, id: &str, unpushed: Option<&str>) -> Result<Option<String>
 
 /// The work that Claude Code refused to delete. `None` if it refused for something else.
 fn loss(why: &str) -> Result<Option<Loss>> {
-    if !why.contains("has uncommitted changes") && unpushed(why).is_none() {
+    if !why.contains(UNCOMMITTED) && unpushed(why).is_none() {
         return Ok(None);
     }
     // The folder of a stopped agent in `claude agents` is not always its worktree.
@@ -141,6 +163,7 @@ fn look(folder: &Path) -> Result<Loss> {
         bail!("there is another git repository in its folder. Move it away first.");
     }
     let files = changes::uncommitted(&status);
+    let ignored = changes::ignored(folder)?;
     let mut log = vec!["log".to_string(), "--format=%h %s".into(), "HEAD".into(), "--not".into()];
     // Its own branch goes with the worktree.
     let branch = changes::text(folder, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
@@ -148,7 +171,7 @@ fn look(folder: &Path) -> Result<Loss> {
     log.extend(["--branches", "--remotes", "--tags"].map(String::from));
     let log: Vec<&str> = log.iter().map(String::as_str).collect();
     let commits = String::from_utf8_lossy(&changes::git(folder, &log)?).lines().map(clean).collect();
-    Ok(Loss { folder: folder.into(), head, status, files, commits })
+    Ok(Loss { folder: folder.into(), head, status, files, ignored, commits })
 }
 
 /// The value with which Claude Code deletes commits that are not pushed.

@@ -62,7 +62,7 @@ git worktree remove "$w" && echo 'removed a1'
     }
 
     fn loses(&self) -> Loss {
-        match remove(&self.claude, "a1").unwrap() {
+        match remove(&self.claude, "a1", Some(&self.worktree)).unwrap() {
             Removed::Loses(loss) => loss,
             Removed::Gone => panic!("removed without asking"),
         }
@@ -87,7 +87,7 @@ fn git(dir: &Path, args: &[&str]) {
 #[test]
 fn removes_an_agent_that_loses_nothing() {
     let stub = Stub::new();
-    assert_eq!(remove(&stub.claude, "a1").unwrap(), Removed::Gone);
+    assert_eq!(remove(&stub.claude, "a1", Some(&stub.worktree)).unwrap(), Removed::Gone);
     assert_eq!(stub.calls(), "rm a1\n");
     assert!(!stub.worktree.exists());
 }
@@ -143,10 +143,10 @@ fn an_agent_that_works_or_shares_its_folder_is_kept() {
     stub.list(&format!("{DONE},{other}"));
     assert!(stub.error(discard(&stub.claude, "a1", &loss)).contains("another agent"));
     stub.list(&DONE.replace("}", r#","status":"busy"}"#));
-    assert!(stub.error(remove(&stub.claude, "a1")).contains("working again"));
+    assert!(stub.error(remove(&stub.claude, "a1", Some(&stub.worktree))).contains("working again"));
     assert!(stub.error(discard(&stub.claude, "a1", &loss)).contains("working again"));
     stub.list("");
-    assert!(stub.error(remove(&stub.claude, "a1")).contains("no longer there"));
+    assert!(stub.error(remove(&stub.claude, "a1", Some(&stub.worktree))).contains("no longer there"));
     assert_eq!(stub.calls(), calls);
     assert!(stub.worktree.join("new file.txt").exists());
 }
@@ -155,11 +155,75 @@ fn an_agent_that_works_or_shares_its_folder_is_kept() {
 fn other_reasons_and_repositories_are_left_to_you() {
     let stub = Stub::new();
     fs::write(stub.root.join("hook"), "").unwrap();
-    assert_eq!(stub.error(remove(&stub.claude, "a1")), "The WorktreeRemove hook failed.");
+    assert_eq!(
+        stub.error(remove(&stub.claude, "a1", Some(&stub.worktree))),
+        "The WorktreeRemove hook failed."
+    );
     fs::remove_file(stub.root.join("hook")).unwrap();
     let inner = stub.worktree.join("inner");
     fs::create_dir(&inner).unwrap();
     git(&inner, &["init", "-q"]);
     git(&inner, &["commit", "-q", "--allow-empty", "-m", "x"]);
-    assert!(stub.error(remove(&stub.claude, "a1")).contains("another git repository"));
+    assert!(stub.error(remove(&stub.claude, "a1", Some(&stub.worktree))).contains("another git repository"));
+}
+
+/// Lets git ignore some names, and writes files below a folder.
+fn ignore(stub: &Stub, names: &str, folder: &Path, files: &[&str]) {
+    fs::write(stub.root.join("shop/.git/info/exclude"), names).unwrap();
+    for file in files {
+        fs::create_dir_all(folder.join(file).parent().unwrap()).unwrap();
+        fs::write(folder.join(file), "secret").unwrap();
+    }
+}
+
+#[test]
+fn ignored_files_are_lost_only_when_agreed() {
+    let stub = Stub::new();
+    ignore(
+        &stub,
+        "*.env\ndata\ntarget\n",
+        &stub.worktree,
+        &["my.env", "data/orders.db", "new/deep/b.env", "target/debug/app"],
+    );
+    let loss = stub.loses();
+    assert_eq!(loss.ignored, ["data/", "my.env", "new/"]);
+    assert_eq!(loss.describe(), "3 files that git ignores");
+    // Claude Code would not have refused, so it was not asked.
+    assert_eq!(stub.calls(), "");
+    stub.change();
+    assert!(stub.error(discard(&stub.claude, "a1", &loss)).contains("no longer the same"));
+    stub.commit("fix.txt");
+    let all = stub.loses();
+    let expected = "2 files that are not committed, 3 files that git ignores and 1 commit that is not pushed";
+    assert_eq!(all.describe(), expected);
+    assert_eq!(discard(&stub.claude, "a1", &all).unwrap(), Removed::Gone);
+    assert!(!stub.worktree.exists());
+}
+
+#[test]
+fn ignored_files_that_are_elsewhere_or_made_again_are_no_loss() {
+    let stub = Stub::new();
+    let names = "*.env\ndata\ntarget\nnode_modules\n*.log\nconfig\n";
+    let files = ["target/debug/app", "web/node_modules/left/index.js", "test.log"];
+    ignore(&stub, names, &stub.worktree, &files);
+    // Copies of what the project has, and a link to it.
+    for folder in [stub.root.join("shop"), stub.worktree.clone()] {
+        ignore(&stub, names, &folder, &["my.env", "config/local/keys"]);
+    }
+    std::os::unix::fs::symlink(stub.root.join("shop/config"), stub.worktree.join("data")).unwrap();
+    assert!(changes::ignored(&stub.worktree).unwrap().is_empty());
+    fs::write(stub.worktree.join("config/local/keys"), "changed").unwrap();
+    assert_eq!(changes::ignored(&stub.worktree).unwrap(), ["config/"]);
+    fs::write(stub.worktree.join("config/local/keys"), "secret").unwrap();
+    assert_eq!(remove(&stub.claude, "a1", Some(&stub.worktree)).unwrap(), Removed::Gone);
+}
+
+#[test]
+fn nothing_is_undone_when_it_cannot_be_removed() {
+    let stub = Stub::new();
+    stub.change();
+    let loss = stub.loses();
+    fs::write(stub.root.join("hook"), "").unwrap();
+    assert!(stub.error(discard(&stub.claude, "a1", &loss)).contains("hook failed"));
+    assert!(stub.worktree.join("new file.txt").exists());
 }

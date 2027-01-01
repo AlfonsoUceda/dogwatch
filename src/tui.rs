@@ -16,6 +16,7 @@ use crate::relocate::Moved;
 use crate::remove::{self, Removed};
 use crate::reply::Answer;
 use crate::skills::{self, Skill};
+use crate::transcript;
 use crate::ui::{self, View};
 use anyhow::{Context, Result, bail};
 use chrono::Local;
@@ -477,7 +478,10 @@ impl Loop {
                         self.change(move |claude| {
                             let result = match loss {
                                 Some(loss) => remove::discard(claude, &of.id, &loss),
-                                None => remove::remove(claude, &of.id),
+                                None => {
+                                    let worktree = of.transcript.as_deref().and_then(transcript::worktree);
+                                    remove::remove(claude, &of.id, worktree.as_deref())
+                                }
                             };
                             Update::Removed(of, result)
                         });
