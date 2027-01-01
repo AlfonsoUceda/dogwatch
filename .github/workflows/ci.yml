@@ -1,9 +1,12 @@
 name: CI
 
+# A change that only touches the docs or the website skips all of this.
 on:
   push:
     branches: [main]
+    paths-ignore: ["docs/**", "*.md"]
   pull_request:
+    paths-ignore: ["docs/**", "*.md"]
 
 permissions:
   contents: read
