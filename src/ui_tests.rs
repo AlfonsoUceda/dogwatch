@@ -927,11 +927,13 @@ fn frames_the_side_that_the_keys_go_to() {
         let top: Vec<char> = text.lines().nth(1).unwrap().chars().collect();
         let buffer = s.terminal.backend().buffer();
         let colour = |x: u16| buffer[(x, 3)].fg;
-        (top[0], top[33], top[79], colour(2), colour(4))
+        // The title of the right side is one line up.
+        (top[0], top[33], top[79], colour(2), colour(4), buffer[(35, 2)].fg)
     };
     let t = theme();
-    let list = ('━', '┱', '─', t.attention, t.text);
-    let right = ('─', '┲', '━', t.attention, crate::theme::fade(t.text, 40));
+    let faded = |percent| crate::theme::fade(t.text, percent);
+    let list = ('━', '┱', '─', t.attention, t.text, faded(30));
+    let right = ('─', '┲', '━', t.attention, faded(40), t.text);
     assert_eq!(look(&mut s), list);
     s.press(KeyCode::Enter);
     assert_eq!(look(&mut s), right);

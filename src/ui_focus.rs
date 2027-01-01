@@ -7,9 +7,10 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Span;
 
-/// How far the list fades while the keys go to the right side, in percent. Names stay easy
-/// to read at this much.
-const FADED: u32 = 40;
+/// How far each side fades while the keys go to the other one, in percent. The right side fades
+/// less: it shows what is selected in the list, to read while you go through it.
+const LIST_FADES: u32 = 40;
+const RIGHT_FADES: u32 = 30;
 
 /// Whether the keys go to the right side. What you type there counts too.
 pub fn on_right(app: &App) -> bool {
@@ -41,16 +42,20 @@ pub fn draw(frame: &mut Frame, app: &App, split: u16) {
     for y in [1, bottom] {
         frame.render_widget(Span::styled(line.as_str(), style), Rect::new(from, y, to - from, 1));
     }
-    if !right {
-        // The right side shows what is selected in the list, to read while you go through it.
-        return;
-    }
-    for at in Rect::new(0, 2, split, bottom - 2).positions() {
+    let (idle, percent) = if right {
+        (Rect::new(0, 2, split, bottom - 2), LIST_FADES)
+    } else {
+        (Rect::new(split + 1, 2, width - split - 1, bottom - 2), RIGHT_FADES)
+    };
+    for at in idle.positions() {
         let cell = &mut frame.buffer_mut()[at];
-        // An agent that needs you stands out from anywhere.
-        if cell.fg != t.attention {
-            cell.fg = fade(cell.fg, FADED);
+        // An agent that needs you and the words that a search found stand out from anywhere.
+        if cell.bg == t.attention {
+            continue;
         }
-        cell.bg = fade(cell.bg, FADED);
+        if cell.fg != t.attention {
+            cell.fg = fade(cell.fg, percent);
+        }
+        cell.bg = fade(cell.bg, percent);
     }
 }
