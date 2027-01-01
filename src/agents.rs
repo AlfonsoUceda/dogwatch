@@ -8,7 +8,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -182,6 +182,25 @@ pub fn start(command: &mut Command) -> Result<Option<String>> {
     Ok(id.and_then(|l| l.split(' ').next()).map(Into::into))
 }
 
+/// This program, for Claude Code to start. Looked up once, when dogwatch starts: an update
+/// can replace or remove the file while it runs.
+pub fn program() -> Option<&'static Path> {
+    static PROGRAM: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let find = || {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        Some(lasting(std::env::current_exe().ok()?, std::env::split_paths(&path)))
+    };
+    PROGRAM.get_or_init(find).as_deref()
+}
+
+/// The name that `program` has in one of the folders of the `PATH`, if any. Package managers
+/// keep a link there that outlives the version it points to.
+fn lasting(program: PathBuf, folders: impl Iterator<Item = PathBuf>) -> PathBuf {
+    let (Some(name), Ok(real)) = (program.file_name(), program.canonicalize()) else { return program };
+    let mut named = folders.filter(|f| f.is_absolute()).map(|f| f.join(name));
+    named.find(|p| p.canonicalize().is_ok_and(|p| p == real)).unwrap_or(program)
+}
+
 /// What an agent printed lately, as it would look in a terminal.
 pub fn logs(claude: &Path, id: &str) -> Result<String> {
     let out = run(Command::new(claude).args(["logs", id]), LIST_TIMEOUT)?;
@@ -347,6 +366,25 @@ mod tests {
         assert!(began.elapsed() < Duration::from_secs(15));
         let e = start(Command::new("sh").args(["-c", "echo 'Workspace not trusted' >&2; exit 1"]));
         assert!(e.unwrap_err().to_string().contains("Run `claude` there once"));
+    }
+
+    #[test]
+    fn a_program_goes_by_the_name_that_outlives_an_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (version, bin) = (tmp.path().join("Cellar/1.0"), tmp.path().join("bin"));
+        let program = version.join("dogwatch");
+        for folder in [&version, &bin] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(&program, "").unwrap();
+        let find = || lasting(program.clone(), ["other".into(), bin.clone()].into_iter());
+        assert_eq!(find(), program);
+        // Another dogwatch does not count.
+        fs::write(bin.join("dogwatch"), "").unwrap();
+        assert_eq!(find(), program);
+        fs::remove_file(bin.join("dogwatch")).unwrap();
+        std::os::unix::fs::symlink(&program, bin.join("dogwatch")).unwrap();
+        assert_eq!(find(), bin.join("dogwatch"));
     }
 
     #[test]

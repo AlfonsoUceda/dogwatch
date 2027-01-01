@@ -1,9 +1,10 @@
 //! Runs the real binary against a stand-in `claude`, which records how it was called.
 #![cfg(unix)]
 
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 struct World {
@@ -46,6 +47,20 @@ impl World {
         self.dir.path().join("claude")
     }
 
+    /// Starts the interface in a terminal.
+    fn interface(&self, folder: &Path) -> (Box<dyn Child + Send + Sync>, Box<dyn MasterPty + Send>) {
+        let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 80, ..Default::default() }).unwrap();
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_dogwatch"));
+        command.env("DOGWATCH_CLAUDE", self.claude());
+        command.env("CLAUDE_CONFIG_DIR", self.dir.path().join("config"));
+        command.env("HOME", self.dir.path());
+        command.env("XDG_CACHE_HOME", self.dir.path().join("cache"));
+        command.env("XDG_DATA_HOME", self.dir.path().join("data"));
+        command.env("TERM", "xterm-256color");
+        command.cwd(folder);
+        (pair.slave.spawn_command(command).unwrap(), pair.master)
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_dogwatch"))
             .args(args)
@@ -79,6 +94,23 @@ fn lists_agents_and_searches_history() {
     fs::copy(folder.join("past.jsonl"), folder.join("0a1b2c3d-1111-4111-8111-111111111111.jsonl")).unwrap();
     assert!(w.stdout(&["show", "0a1b2c3d"]).contains("[user] Fix the flaky login test"));
     assert!(!w.run(&["show", "0a1b2c3e"]).status.success());
+}
+
+#[test]
+fn a_damaged_index_is_made_again() {
+    let w = World::new();
+    assert!(w.stdout(&["history", "flaky"]).contains("past"));
+    let folders = [w.dir.path().join("Library/Caches/dogwatch"), w.dir.path().join("cache/dogwatch")];
+    let files = folders.iter().filter_map(|f| fs::read_dir(f).ok()).flatten().map(|f| f.unwrap().path());
+    let index = files.into_iter().find(|f| f.extension().is_some_and(|e| e == "db")).unwrap();
+    let good = fs::read(&index).unwrap();
+    let mut holes = good.clone();
+    holes[4096..].fill(7);
+    for bad in [&b"not an index".repeat(1000)[..], &good[..9000], &holes] {
+        fs::write(&index, bad).unwrap();
+        assert!(w.stdout(&["history", "flaky"]).contains("past"));
+        assert!(w.stdout(&["history", "database"]).contains("live"));
+    }
 }
 
 #[test]
@@ -141,32 +173,25 @@ fn archived_sessions_can_be_found_and_resumed_after_they_are_deleted() {
     assert_eq!(fs::read(&transcript).unwrap(), original);
 }
 
-/// Closing a terminal ends the programs in it. Reading a terminal that is gone never returns.
-#[test]
-fn ends_when_its_terminal_is_closed() {
-    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-    use std::io::Read;
-    use std::time::{Duration, Instant};
-    let world = World::new();
-    let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 80, ..Default::default() }).unwrap();
-    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_dogwatch"));
-    command.env("DOGWATCH_CLAUDE", world.claude());
-    command.env("CLAUDE_CONFIG_DIR", world.dir.path().join("config"));
-    command.env("HOME", world.dir.path());
-    command.env("XDG_CACHE_HOME", world.dir.path().join("cache"));
-    command.env("XDG_DATA_HOME", world.dir.path().join("data"));
-    command.env("TERM", "xterm-256color");
-    command.cwd(world.dir.path());
-    let mut child = pair.slave.spawn_command(command).unwrap();
-    drop(pair.slave);
-    let mut screen = pair.master.try_clone_reader().unwrap();
+/// Waits until the interface in a terminal shows `text`.
+fn wait_for(screen: &mut impl std::io::Read, text: &str) {
     let (mut seen, mut part) = (Vec::new(), [0; 4096]);
-    while !String::from_utf8_lossy(&seen).contains("db-upgrade") {
+    while !String::from_utf8_lossy(&seen).contains(text) {
         let n = screen.read(&mut part).unwrap();
         assert!(n > 0, "it ended early");
         seen.extend_from_slice(&part[..n]);
     }
-    drop((screen, pair.master));
+}
+
+/// Closing a terminal ends the programs in it. Reading a terminal that is gone never returns.
+#[test]
+fn ends_when_its_terminal_is_closed() {
+    use std::time::{Duration, Instant};
+    let world = World::new();
+    let (mut child, terminal) = world.interface(world.dir.path());
+    let mut screen = terminal.try_clone_reader().unwrap();
+    wait_for(&mut screen, "db-upgrade");
+    drop((screen, terminal));
     let deadline = Instant::now() + Duration::from_secs(20);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() > deadline {
@@ -175,4 +200,30 @@ fn ends_when_its_terminal_is_closed() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Claude Code does not start in a folder that is gone, like a git worktree that was removed.
+#[test]
+fn goes_on_when_the_folder_it_was_started_in_is_deleted() {
+    let world = World::new();
+    let folder = world.dir.path().join("worktree");
+    fs::create_dir(&folder).unwrap();
+    let (mut child, terminal) = world.interface(&folder);
+    let mut screen = terminal.try_clone_reader().unwrap();
+    wait_for(&mut screen, "db-upgrade");
+    fs::remove_dir(&folder).unwrap();
+    let script = fs::read_to_string(world.claude()).unwrap().replace("db-upgrade", "renamed");
+    let script = script.replacen('\n', "\n/bin/pwd > /dev/null 2>&1 || exit 1\n", 1);
+    let new = world.dir.path().join("new");
+    fs::write(&new, script).unwrap();
+    fs::set_permissions(&new, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(new, world.claude()).unwrap();
+    // A watchdog, because reading the terminal waits for as long as nothing changes.
+    let mut stop = child.clone_killer();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        let _ = stop.kill();
+    });
+    wait_for(&mut screen, "renamed");
+    child.kill().unwrap();
 }

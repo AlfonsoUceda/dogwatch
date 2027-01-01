@@ -5,7 +5,7 @@ use crate::app::{Action, App, Notice, Task, Tone};
 use crate::ask::{self, Running, Step};
 use crate::changes::{self, Changes, Target};
 use crate::clipboard;
-use crate::index::Index;
+use crate::index::{self, Index};
 use crate::modes::{self, Mode, Switched};
 use crate::notify::{self, Channel, Route, Watch};
 use crate::prompts;
@@ -168,6 +168,10 @@ fn wait_for(jobs: &AtomicUsize) {
 fn watch_agents(claude: PathBuf, send: Sender<Update>, paused: Arc<AtomicBool>) {
     thread::spawn(move || {
         loop {
+            // Claude Code does not start in a folder that is gone, like a removed git worktree.
+            if std::env::current_dir().is_err() {
+                let _ = std::env::set_current_dir(dirs::home_dir().unwrap_or_else(|| "/".into()));
+            }
             if !paused.load(Ordering::Relaxed) && send.send(list_agents(&claude)).is_err() {
                 return;
             }
@@ -264,6 +268,9 @@ impl Loop {
                         stale |= self.app.indexing || matches!(result, Ok(true));
                         self.app.indexing = false;
                         if let Err(e) = result {
+                            if index::is_damaged(&e) {
+                                return Err(e);
+                            }
                             self.app.notice = Some(Notice::error(format!("Can't read the history: {e:#}")));
                         }
                     }
