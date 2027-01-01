@@ -222,8 +222,6 @@ pub struct App {
     pub pressed: Option<(Place, Place)>,
     /// Where the mouse was dragged to.
     pointer: (u16, u16),
-    /// A message outside of the usual part of a conversation that was asked for.
-    around: Option<i64>,
 
     /// Whether the right pane shows what an agent changed instead of what it said.
     pub diff: bool,
@@ -279,7 +277,6 @@ impl App {
             shown: Shown::default(),
             pressed: None,
             pointer: (0, 0),
-            around: None,
             diff: false,
             changes: None,
             changes_version: 0,
@@ -493,7 +490,7 @@ impl App {
         };
         if !same {
             self.scroll = None;
-            (self.selection, self.pressed, self.around) = (None, None, None);
+            (self.selection, self.pressed) = (None, None);
         }
         // Stay on the match being looked at while the conversation grows.
         let current =
@@ -510,21 +507,13 @@ impl App {
 
     /// Reads the end of the conversation, or the part around what is being looked at.
     fn load_messages(&mut self) -> Result<()> {
-        let around = self.around.or(self.preview.matches.get(self.preview.current).copied());
+        let around = self.preview.matches.get(self.preview.current).copied();
         self.preview.messages = match self.current().and_then(|i| i.session.as_ref()).map(|s| s.row) {
             Some(row) => self.index.messages(row, around)?,
             None => Vec::new(),
         };
         self.preview_version += 1;
         Ok(())
-    }
-
-    fn scroll_to_end(&mut self) -> Result<Action> {
-        if self.around.take().is_some() {
-            self.load_messages()?;
-        }
-        self.scroll = Some(usize::MAX);
-        Ok(Action::None)
     }
 
     pub fn showing_changes(&self) -> bool {
@@ -620,7 +609,7 @@ impl App {
         if n > 0 {
             self.preview.current = (self.preview.current as isize + step).rem_euclid(n) as usize;
             self.jump = true;
-            (self.selection, self.around) = (None, None);
+            self.selection = None;
             self.load_messages()?;
         }
         Ok(())
@@ -728,7 +717,7 @@ impl App {
             KeyCode::End | KeyCode::Char('G') if self.reading && self.showing_changes() => {
                 self.changes_top = usize::MAX;
             }
-            KeyCode::End | KeyCode::Char('G') if self.reading => return self.scroll_to_end(),
+            KeyCode::End | KeyCode::Char('G') if self.reading => self.scroll = None,
             KeyCode::Up | KeyCode::Char('k') => self.select(self.selected.saturating_sub(1))?,
             KeyCode::Down | KeyCode::Char('j') => self.select(self.selected + 1)?,
             KeyCode::Home | KeyCode::Char('g') => self.select(0)?,
@@ -770,7 +759,7 @@ impl App {
             KeyCode::PageUp => return Ok(self.scroll_to(top.saturating_sub(page.max(2) - 1))),
             KeyCode::PageDown => return Ok(self.scroll_to(top + page.max(2) - 1)),
             KeyCode::Home | KeyCode::Char('g') => return Ok(self.scroll_to(0)),
-            KeyCode::End | KeyCode::Char('G') => return self.scroll_to_end(),
+            KeyCode::End | KeyCode::Char('G') => return Ok(self.scroll_to(usize::MAX)),
             KeyCode::Char('r') => self.reply(),
             KeyCode::Char('c') => return Ok(self.open()),
             KeyCode::Char('?') => self.dialog = Dialog::Help,

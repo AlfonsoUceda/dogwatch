@@ -1257,13 +1257,13 @@ fn chooses_messages_and_lines_with_the_keys() {
 #[test]
 fn what_is_chosen_stays_in_place_while_the_conversation_grows() {
     let mut s = Screen::new(80, 24, true, true);
-    let many: Vec<Turn> = (0..1600).map(|i| ("assistant", if i == 3 { "early" } else { "more" })).collect();
+    let many: Vec<Turn> = vec![("assistant", "more"); 100];
     s.say("docs", &[("user", "start")]);
     s.app.show("docs").unwrap();
     s.press(KeyCode::Enter);
     let first = s.press(KeyCode::Left);
     assert!(matches!(first, Action::None));
-    s.say("docs", &many[..100]);
+    s.say("docs", &many);
     assert!(s.text().contains("▌you    start"));
 
     // The wheel scrolls the conversation, and moves the selection elsewhere.
@@ -1288,16 +1288,6 @@ fn what_is_chosen_stays_in_place_while_the_conversation_grows() {
     let text = copied(s.mouse(MouseEventKind::Up(MouseButton::Left), (50, 23)));
     assert!(text.matches("more").count() > 30, "{text}");
 
-    // A message from before the part that is loaded.
-    s.say("docs", &many);
-    let id =
-        s.app.index.messages(s.app.current().unwrap().session.as_ref().unwrap().row, Some(0)).unwrap()[3].id;
-    assert!(!s.app.preview.messages.iter().any(|m| m.id == id));
-    assert!(s.app.choose_message(id).unwrap());
-    assert!(s.text().contains("▌claude more"));
-    s.app.reload().unwrap();
-    assert!(s.text().contains("▌claude more"));
-    assert!(!s.app.choose_message(i64::MAX).unwrap());
     s.press(KeyCode::Esc);
     s.press(KeyCode::Char('G'));
     s.text();
