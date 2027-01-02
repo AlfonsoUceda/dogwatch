@@ -51,7 +51,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `r` | Answer an agent that needs you, or write to any other one or to a past session |
 | `c` | Open the conversation in Claude Code; `ctrl+z` comes back |
 | `←` `→`, `space`, `v`, `y` | In a conversation: choose a message, choose several, choose lines, copy |
-| `s` | Open the conversation of an agent's subagent, and go to the next one; `esc` goes back to Claude |
+| `s` | Open the conversation of an agent's subagent, and go to the next one; `esc` goes back to the agent |
 | `t` | Show what Claude did with its tools, or hide it again |
 | `/` | Search every conversation; `ctrl+n` and `ctrl+p` step through matches |
 | `h` | Show your past sessions by day; `←` and `→` go from one day to the next |
@@ -131,7 +131,7 @@ runs. Removing the agent ends the command, so `x` names it before you confirm.
 
 Press `s` to open the conversation of a subagent in place of Claude's, and again to go to the next one.
 It follows the subagent as it works, and you can scroll, copy and show the tools as in any other.
-`esc` goes back to Claude. You cannot write to a subagent, so `r` writes to Claude. The subagents that Claude
+`esc` goes back to the conversation of the agent. You cannot write to a subagent, so `r` writes to Claude. The subagents that Claude
 started last can still be opened after they have finished.
 
 ![Following the command of an agent, then its three subagents, opening their conversations, and the agent finishing while its server keeps running](docs/subagents.gif)

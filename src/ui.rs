@@ -414,7 +414,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
                 if app.selection.is_none() {
                     keys = vec![
                         ("s", "next subagent"),
-                        ("esc", "back to Claude"),
+                        ("esc", "back"),
                         ("↑↓", "scroll"),
                         ("t", if app.show_tools { "hide tools" } else { "show tools" }),
                         ("←→", "message"),
