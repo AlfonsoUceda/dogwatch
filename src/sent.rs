@@ -124,12 +124,16 @@ impl App {
 
     /// What the end of the conversation waits for, while it is Claude's turn.
     pub fn progress(&self) -> Option<&'static str> {
+        if let Some(opened) = &self.subagent {
+            return opened.of.ended.is_none().then_some("Working…");
+        }
         match self.sent_here() {
             Some(sent) if sent.delivered.is_none() => Some("Sending…"),
             Some(_) => Some("Working…"),
             None => {
                 let agent = self.current()?.agent.as_ref()?;
-                (self.preview.to_end && agent.phase() == Phase::Working).then_some("Working…")
+                let working = agent.phase() == Phase::Working && self.left_running(agent).is_none();
+                (self.preview.to_end && working).then_some("Working…")
             }
         }
     }

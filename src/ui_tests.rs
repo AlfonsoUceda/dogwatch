@@ -2569,13 +2569,14 @@ fn a_message_in_line_can_be_changed_after_a_question_in_words() {
     let Action::Reply(answer, None) = s.later(5) else { panic!("did not send") };
     assert_eq!((answer.typed.as_str(), answer.is_reply()), ("And the docs too", false));
 
-    // A command that it left running would end with the message, so that waits.
-    let mut s = Screen::new(100, 30, true, true);
-    s.put_in_line("And the docs");
-    s.first_is("blocked", "busy");
-    s.later(0);
-    assert!(matches!(s.later(60), Action::None));
-    assert!(s.text().contains("Waits until Claude has your answer"), "{}", s.text());
+    // A command that it left running goes on, so there is nothing to wait for.
+    for state in ["blocked", "done"] {
+        let mut s = Screen::new(100, 30, true, true);
+        s.put_in_line("And the docs");
+        s.first_is(state, "busy");
+        s.later(0);
+        assert!(matches!(s.later(5), Action::Reply(..)), "{state}: {}", s.text());
+    }
 }
 
 #[test]
@@ -3392,3 +3393,6 @@ fn says_when_a_conversation_has_nothing_but_hidden_tools() {
     s.press(KeyCode::Char('t'));
     assert!(s.text().contains("Only tools so far. Press t to show them."), "{}", s.text());
 }
+
+#[path = "ui_work_tests.rs"]
+mod work_tests;

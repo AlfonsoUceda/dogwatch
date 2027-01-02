@@ -18,6 +18,7 @@ use crate::relocate::Moved;
 use crate::remove::{self, Removed};
 use crate::reply::Answer;
 use crate::skills::{self, Skill};
+use crate::transcript::work;
 use crate::ui::{self, View};
 use anyhow::{Context, Result, bail};
 use chrono::Local;
@@ -48,6 +49,8 @@ const REFRESH_WORKING: Duration = Duration::from_secs(5);
 const REFRESH_QUIET: Duration = Duration::from_secs(10);
 /// The longest that the screen stays as it is when nothing happens.
 const REDRAW: Duration = Duration::from_secs(1);
+/// How often to look at what the agents do, while dogwatch is in use.
+const FOLLOW: Duration = Duration::from_secs(1);
 /// How long changes to agents can go on after dogwatch was told to end.
 const LAST_JOBS: Duration = Duration::from_secs(60);
 /// Asks for clicks, drags and the wheel. Crossterm's own command also asks for every movement,
@@ -85,6 +88,8 @@ enum Update {
     Changes(Target, Result<Changes>),
     Skills(String, Result<Vec<Skill>>),
     Pulls(HashMap<String, Pull>),
+    /// What the agents do has changed.
+    Work(work::Seen),
     BrowserFailed(anyhow::Error),
     /// The text went to the clipboard, or no command could do that.
     Copied(String, bool),
@@ -126,6 +131,8 @@ pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Ind
     watch_history(writer, send.clone(), paused.clone());
     let wanted_pulls = Arc::new(Mutex::new(Vec::new()));
     watch_pulls(wanted_pulls.clone(), send.clone(), paused.clone());
+    let (follow, followed) = mpsc::channel();
+    watch_work(followed, send.clone(), paused.clone(), pace.clone());
 
     // Otherwise a shell would get the mouse as typed text after a crash.
     let report = std::panic::take_hook();
@@ -151,6 +158,8 @@ pub fn run(claude: PathBuf, alerts: Channel, open_index: impl Fn() -> Result<Ind
         changes: None,
         skills: None,
         wanted_pulls,
+        wanted_work: None,
+        follow,
         mouse: false,
         jobs: jobs.clone(),
         leaving: false,
@@ -278,6 +287,38 @@ fn watch_pulls(wanted: Arc<Mutex<Vec<Wanted>>>, send: Sender<Update>, paused: Ar
     });
 }
 
+/// Follows what the agents do. Something else to follow ends the wait.
+fn watch_work(
+    wanted: Receiver<work::Wanted>,
+    send: Sender<Update>,
+    paused: Arc<AtomicBool>,
+    pace: Arc<Mutex<Duration>>,
+) {
+    thread::spawn(move || {
+        let mut watcher = work::Watcher::default();
+        let mut follow = work::Wanted::default();
+        let mut last = work::Seen::default();
+        loop {
+            let wait = pace.lock().map_or(REFRESH, |pace| *pace);
+            match wanted.recv_timeout(if wait == REFRESH { FOLLOW } else { wait }) {
+                Ok(new) => follow = wanted.try_iter().last().unwrap_or(new),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            if paused.load(Ordering::Relaxed) {
+                continue;
+            }
+            let seen = watcher.look(&follow);
+            if seen != last {
+                if send.send(Update::Work(seen.clone())).is_err() {
+                    return;
+                }
+                last = seen;
+            }
+        }
+    });
+}
+
 struct Loop {
     app: App,
     view: View,
@@ -300,6 +341,9 @@ struct Loop {
     skills: Option<String>,
     /// The agents on screen, for the thread that looks for their pull requests.
     wanted_pulls: Arc<Mutex<Vec<Wanted>>>,
+    /// Whose work is being followed, and the thread that does it.
+    wanted_work: Option<work::Wanted>,
+    follow: Sender<work::Wanted>,
     /// Whether the terminal sends the mouse here instead of selecting text by itself.
     mouse: bool,
     /// How many changes to agents are going on.
@@ -412,6 +456,7 @@ impl Loop {
                         });
                     }
                     Update::Pulls(pulls) => self.app.pulls = pulls,
+                    Update::Work(seen) => self.app.set_work(seen)?,
                 }
             }
             if self.leaving && idle {
@@ -433,6 +478,9 @@ impl Loop {
                 drawn = None;
             }
             self.set_pace();
+            if drawn.is_none() {
+                self.follow_work()?;
+            }
             let had_notice = self.app.notice.is_some();
             self.app.expire_notice(Instant::now());
             self.read_changes();
@@ -626,6 +674,15 @@ impl Loop {
         self.app.set_agents(listed)?;
         if let Ok(mut wanted) = self.wanted_pulls.lock() {
             *wanted = self.app.wanted_pulls()?;
+        }
+        Ok(())
+    }
+
+    fn follow_work(&mut self) -> Result<()> {
+        let wanted = self.app.wanted_work()?;
+        if self.wanted_work.as_ref() != Some(&wanted) {
+            let _ = self.follow.send(wanted.clone());
+            self.wanted_work = Some(wanted);
         }
         Ok(())
     }

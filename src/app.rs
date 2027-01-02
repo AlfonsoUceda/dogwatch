@@ -13,6 +13,7 @@ use crate::relocate::{Move, Moved};
 use crate::remove::{Loss, Removed};
 use crate::reply::{self, Next, Reply};
 use crate::skills::{self, Skill};
+use crate::transcript::work::Work;
 use crate::transcript::{Role, Settings, without_worktree};
 use crate::ui::folder;
 use crate::usage::Screen;
@@ -38,11 +39,15 @@ pub mod review;
 pub mod select;
 #[path = "sent.rs"]
 mod sent;
+#[path = "subagents.rs"]
+mod subagents;
 
 use line::Line;
 use review::{Choice, Comment};
 use select::{Place, Selection, Shown};
 use sent::Sent;
+use subagents::Doing;
+pub use subagents::Opened;
 
 /// This file exists next to the index while the agents are grouped by project.
 const BY_PROJECT: &str = "by-project";
@@ -131,8 +136,8 @@ pub struct Item {
     pub hits: usize,
     pub agent: Option<Agent>,
     pub session: Option<Session>,
-    /// What an agent that is working said or did last.
-    pub step: Option<String>,
+    /// What an agent is doing, or else what it said last.
+    pub step: Option<Doing>,
 }
 
 pub struct Search {
@@ -326,6 +331,10 @@ pub struct App {
     pub agents_error: Option<String>,
     /// The pull requests of the agents that have one, by the key of the agent.
     pub pulls: HashMap<String, Pull>,
+    /// What the agents that are busy do, by the key of the agent.
+    work: HashMap<String, Work>,
+    /// Set while the conversation of a subagent is in the place of its agent's.
+    pub subagent: Option<Opened>,
     pub indexing: bool,
     pub items: Vec<Item>,
     pub past: usize,
@@ -489,6 +498,8 @@ impl App {
             awaited: None,
             reading: false,
             notice: None,
+            work: HashMap::new(),
+            subagent: None,
             preview: Preview::default(),
             preview_version: 0,
             messages_version: 0,
@@ -630,9 +641,14 @@ impl App {
             for a in listed {
                 let session = a.session_id.as_ref().and_then(|id| seen.get(id)).cloned();
                 let title = session.as_ref().map(|s| s.title.clone()).filter(|t| !t.is_empty());
-                let step = match session.as_ref().filter(|_| a.phase() == Phase::Working) {
-                    Some(s) => self.index.latest(s.row)?.and_then(|(role, text)| in_short(role, &text)),
-                    None => None,
+                let step = match (self.doing(a), &session) {
+                    (Some(doing), _) => Some(doing),
+                    (None, Some(s)) if a.phase() == Phase::Working => {
+                        let latest = self.index.latest(s.row)?;
+                        let what = latest.and_then(|(role, text)| in_short(role, &text));
+                        what.map(|what| Doing { what, since: None })
+                    }
+                    _ => None,
                 };
                 items.push(Item {
                     key: a.key(),
@@ -665,7 +681,10 @@ impl App {
     /// finished, but the conversation ends there.
     fn is_old(&self, agent: &Agent, session: &Session) -> bool {
         let last = session.updated_at.max(agent.started_at);
-        group(agent) == Group::Finished && self.now.timestamp_millis() - last > KEPT
+        // A command that it left running is worth seeing.
+        group(agent) == Group::Finished
+            && self.left_running(agent).is_none()
+            && self.now.timestamp_millis() - last > KEPT
     }
 
     /// A session from the history, or found by searching or asking, which can also be a live agent.
@@ -752,6 +771,7 @@ impl App {
             None => Vec::new(),
         };
         if !same {
+            self.subagent = None;
             self.scroll = None;
             (self.selection, self.pressed) = (None, None);
         }
@@ -773,6 +793,9 @@ impl App {
 
     /// Reads the end of the conversation, or the part around what is being looked at.
     fn load_messages(&mut self) -> Result<()> {
+        if self.load_subagent() {
+            return Ok(());
+        }
         // You write at the end of a conversation, also when a search found something further up.
         let around = self.preview.matches.get(self.preview.current).copied().filter(|_| !self.chatting());
         let row = self.current().and_then(|i| i.session.as_ref()).map(|s| s.row);
@@ -990,6 +1013,17 @@ impl App {
         if let Some(action) = self.select_key(key, page).or_else(|| self.review_key(key, page)) {
             return Ok(action);
         }
+        if self.subagent.is_some() && !ctrl {
+            match key.code {
+                KeyCode::Esc => return self.leave_subagent().map(|()| Action::None),
+                // These are about the agent, or leave its conversation.
+                KeyCode::BackTab
+                | KeyCode::Char('r' | 'c' | 'd' | 'l' | 'x' | 'm' | 'o' | 'n' | '/' | 'a' | 'u' | 'h') => {
+                    self.leave_subagent()?;
+                }
+                _ => {}
+            }
+        }
         if self.reading && (self.asking || self.usage.is_some() || self.search.is_some()) {
             return self.reading_key(key.code, ctrl, page, top);
         }
@@ -1077,6 +1111,7 @@ impl App {
             KeyCode::Char('x') => self.ask_to_stop(),
             KeyCode::Char('r') => self.reply(),
             KeyCode::Char('m') => self.pick_move(),
+            KeyCode::Char('s') => return self.next_subagent(),
             KeyCode::Char('n') => {
                 let saved = self.prompts.as_deref().map_or(Ok(Vec::new()), prompts::read);
                 let saved = saved.unwrap_or_else(|e| {
@@ -2101,7 +2136,7 @@ impl App {
     }
 
     /// Time since an agent started, short enough for the list.
-    fn since(&self, at_ms: i64) -> String {
+    pub fn since(&self, at_ms: i64) -> String {
         match (self.now.timestamp_millis() - at_ms).max(0) / 60_000 {
             0 => "now".into(),
             m @ 1..60 => format!("{m}m"),

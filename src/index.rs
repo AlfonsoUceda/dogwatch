@@ -90,7 +90,7 @@ impl Session {
 /// Differs after the index changed, by this connection or by another one.
 pub type Stamp = (i64, u64);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Message {
     pub id: i64,
     pub role: Role,
