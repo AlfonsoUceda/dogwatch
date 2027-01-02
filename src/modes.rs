@@ -5,6 +5,7 @@
 
 use crate::agents::{self, Agent, Phase};
 use crate::reply;
+use crate::tool::Tool;
 use anyhow::{Context, Result, anyhow, bail};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
@@ -35,6 +36,10 @@ pub enum Mode {
     Auto,
     DontAsk,
     Bypass,
+    /// Of OpenCode, next to its plan mode.
+    Build,
+    /// Of Codex, next to its plan mode.
+    Work,
 }
 
 impl Mode {
@@ -43,6 +48,15 @@ impl Mode {
     /// The ones to choose from, in the order of Claude Code. It allows the others only in
     /// sessions that were started for them.
     pub const CHOICES: [Mode; 4] = [Mode::Manual, Mode::AcceptEdits, Mode::Plan, Mode::Auto];
+
+    /// The ones to choose from for an agent of this tool.
+    pub fn choices(tool: Tool) -> &'static [Mode] {
+        match tool {
+            Tool::Claude => &Mode::CHOICES,
+            Tool::OpenCode => &[Mode::Build, Mode::Plan],
+            Tool::Codex => &[Mode::Work, Mode::Plan],
+        }
+    }
 
     /// The name in settings and transcripts.
     pub fn id(self) -> &'static str {
@@ -53,6 +67,8 @@ impl Mode {
             Mode::Auto => "auto",
             Mode::DontAsk => "dontAsk",
             Mode::Bypass => "bypassPermissions",
+            Mode::Build => "build",
+            Mode::Work => "work",
         }
     }
 
@@ -61,7 +77,7 @@ impl Mode {
         if id == "manual" {
             return Some(Mode::Manual);
         }
-        Mode::ALL.into_iter().find(|m| m.id() == id)
+        Mode::ALL.into_iter().chain([Mode::Build, Mode::Work]).find(|m| m.id() == id)
     }
 
     /// The name that Claude Code shows.
@@ -73,6 +89,8 @@ impl Mode {
             Mode::Auto => "auto mode",
             Mode::DontAsk => "don't ask",
             Mode::Bypass => "bypass permissions",
+            Mode::Build => "build mode",
+            Mode::Work => "default mode",
         }
     }
 
@@ -84,6 +102,7 @@ impl Mode {
             Mode::Auto => "checks instead of asking",
             Mode::DontAsk => "refuses instead of asking",
             Mode::Bypass => "does everything without asking",
+            Mode::Build | Mode::Work => "asks as you set it up",
         }
     }
 
@@ -91,7 +110,7 @@ impl Mode {
     fn freedom(self) -> u8 {
         match self {
             Mode::Plan => 0,
-            Mode::Manual | Mode::DontAsk => 1,
+            Mode::Manual | Mode::DontAsk | Mode::Build | Mode::Work => 1,
             Mode::AcceptEdits => 2,
             Mode::Auto => 3,
             Mode::Bypass => 4,

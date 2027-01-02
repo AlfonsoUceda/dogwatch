@@ -8,6 +8,7 @@ use crate::markdown;
 use crate::modes::Mode;
 use crate::pulls::{Checks, Pull, Stage};
 use crate::theme::theme;
+use crate::tool::Tool;
 use crate::transcript::{Role, without_worktree};
 use crate::usage::model_name;
 use crate::usage_ui;
@@ -52,7 +53,7 @@ const DIFF_ALONE: u16 = 140;
 /// How long a spinner takes for each step, in milliseconds.
 pub const SPIN: i64 = 100;
 /// Width of the speaker column in the conversation.
-pub const SPEAKER: usize = 7;
+const SPEAKER: usize = 7;
 /// How many lines of a message in line show below the conversation.
 const NEXT_LINES: usize = 5;
 
@@ -337,7 +338,11 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             } else if !picking && !prompt.trim().is_empty() {
                 keys.push(("ctrl+s", "save"));
             }
-            keys.extend([("tab", "project"), ("esc", "cancel")]);
+            keys.push(("tab", "project"));
+            if app.installed.len() > 1 {
+                keys.push(("shift+tab", "tool"));
+            }
+            keys.push(("esc", "cancel"));
             hints(&keys)
         }
         (Dialog::Reply(reply), _) => reply::keys(reply),
@@ -397,7 +402,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
                 None => {}
             }
             keys.extend(app.can_reply().map(|what| ("r", what)));
-            keys.push(("c", "Claude Code"));
+            keys.push(("c", app.tool().name()));
             if app.can_switch() && app.selection.is_none() {
                 keys.push(("shift+tab", "mode"));
             }
@@ -429,15 +434,14 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             ("esc", "clear"),
         ]),
         _ if app.reading && app.showing_changes() => changes::keys(app),
-        _ if app.history => hints(&[
-            ("enter", "read"),
-            ("r", "continue"),
-            ("←→", "day"),
-            ("/", "search"),
-            ("a", "ask"),
-            ("?", "help"),
-            ("esc", "agents"),
-        ]),
+        _ if app.history => {
+            let mut keys = vec![("enter", "read"), ("r", "continue"), ("←→", "day"), ("/", "search")];
+            if app.can_ask() {
+                keys.push(("a", "ask"));
+            }
+            keys.extend([("?", "help"), ("esc", "agents")]);
+            hints(&keys)
+        }
         _ => {
             let mut keys = vec![
                 ("enter", "read"),
@@ -458,13 +462,19 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             keys.extend([
                 ("l", "logs"),
-                ("c", "Claude Code"),
+                ("c", app.tool().name()),
                 ("shift+tab", "mode"),
                 ("tab", "pane"),
                 ("?", "help"),
             ]);
+            if app.tool() != Tool::Claude {
+                keys.retain(|(key, _)| *key != "l");
+            }
             if !app.can_switch() {
                 keys.retain(|(key, _)| *key != "shift+tab");
+            }
+            if !app.can_ask() {
+                keys.retain(|(key, _)| *key != "a");
             }
             if app.can_end().is_none() {
                 keys.retain(|(key, _)| *key != "x");
@@ -472,7 +482,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             // The logs of an agent that failed can tell why.
             let failed = |i: &Item| i.agent.as_ref().is_some_and(|a| a.phase() == Phase::Failed);
             let failed = app.current().is_some_and(failed);
-            if failed {
+            if failed && app.tool() == Tool::Claude {
                 keys.retain(|(key, _)| *key != "l");
                 keys.insert(1, ("l", "logs"));
             }
@@ -520,6 +530,12 @@ fn mark(item: &Item) -> (&'static str, Style) {
     }
 }
 
+/// The tool of an agent or a session, where it is another one than Claude Code.
+fn other_tool(item: &Item) -> Option<&'static str> {
+    let tool = item.agent.as_ref().map(|a| a.tool).or(item.session.as_ref().map(|s| s.tool));
+    tool.filter(|t| *t != Tool::Claude).map(Tool::name)
+}
+
 /// Short reason for the list, and a full sentence for the conversation.
 fn waiting(item: &Item) -> (String, String) {
     let reason = item.agent.as_ref().and_then(|a| a.waiting_for.as_deref());
@@ -537,7 +553,8 @@ fn waiting(item: &Item) -> (String, String) {
 fn archive_state(frame: &mut Frame, app: &App, area: Rect) -> Rect {
     /// Rows that the list keeps, whatever there is to say below it.
     const LIST: u16 = 10;
-    let Some(archive) = app.archive.as_ref().filter(|_| app.history && app.search.is_none() && !app.asking)
+    let Some(archive) =
+        app.archive.as_ref().filter(|_| app.can_ask() && app.history && app.search.is_none() && !app.asking)
     else {
         return area;
     };
@@ -716,11 +733,12 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
                 1 => "1 hit".into(),
                 n => format!("{n} hits"),
             };
-            Some((folder(without_worktree(&item.cwd)), hits))
+            let tool = other_tool(item).map(|t| format!(" · {t}"));
+            Some((folder(without_worktree(&item.cwd)) + &tool.unwrap_or_default(), hits))
         } else if item.group == Group::NeedsYou {
             let reason = waiting(item).0;
             let place = item.project.is_none().then(|| format!(" · {}", folder(without_worktree(&item.cwd))));
-            Some((reason + &place.unwrap_or_default(), String::new()))
+            Some((reason + &place.unwrap_or_default(), other_tool(item).unwrap_or_default().into()))
         } else {
             None
         };
@@ -844,16 +862,19 @@ fn tail(text: &str, width: usize) -> String {
 
 fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     match &mut app.dialog {
-        Dialog::Help { top, below } => return help::draw(frame, top, below, area),
+        Dialog::Help { top, below } => return help::draw(frame, &app.installed, top, below, area),
         dialog @ Dialog::Discard { .. } => return remove::draw(frame, dialog, area),
         dialog @ Dialog::Mode { .. } => return modes::draw(frame, dialog, area),
         Dialog::Reply(reply) => return reply::draw(frame, reply, area),
         Dialog::NewAgent { picker: Some(_), .. } | Dialog::Move { .. } => {
             return projects::draw(frame, app, area);
         }
-        Dialog::NewAgent { prompt, dir, saved, .. } => {
-            let (prompt, dir, saved) = (prompt.clone(), dir.clone(), saved.clone());
-            let below = new_agent(frame, &prompt, &app.short_path(&dir), &saved, area);
+        Dialog::NewAgent { tool, prompt, dir, saved, .. } => {
+            let (tool, prompt, dir, saved) = (*tool, prompt.clone(), dir.clone(), saved.clone());
+            let place = format!("in {}", app.short_path(&dir));
+            // Who has one tool only needs no word about it.
+            let place = if app.installed.len() > 1 { format!("{} {place}", tool.name()) } else { place };
+            let below = new_agent(frame, &prompt, &place, &saved, area);
             return skills::draw(frame, app, below);
         }
         Dialog::Logs { name, text, top, .. } => return logs(frame, name, text.as_ref(), top, area),
@@ -884,7 +905,7 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     frame.render_widget(ends(vec![title], vec![corner], width), Rect { height: 1, ..area });
 
     let mut facts = vec![app.short_path(&item.cwd)];
-    // Claude Code says HEAD when the folder is on no branch.
+    // Git says HEAD when the folder is on no branch.
     let branch = item.session.as_ref().map(|s| s.branch.clone());
     facts.extend(branch.filter(|b| !b.is_empty() && b != "HEAD"));
     if let Some(agent) = &item.agent {
@@ -952,13 +973,13 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     let below = view.conversation.below_progress + 1;
     if view.waiting && view.top == last && end >= below {
         view.spinning = true;
-        let place = Rect::new(area.x + SPEAKER as u16, area.y + (end - below) as u16, 1, 1);
+        let place = Rect::new(area.x + app.tool().gutter() as u16, area.y + (end - below) as u16, 1, 1);
         frame.render_widget(Span::styled(spinner(app), Style::new().fg(theme().working)), place);
     }
     select::draw(frame, app);
 }
 
-/// The model, effort and mode of a conversation, as far as Claude Code reported them.
+/// The model, effort and mode of a conversation, as far as its tool reported them.
 fn settings(app: &App) -> Vec<Span<'static>> {
     let known = |text: &Option<String>| text.clone().filter(|t| !t.is_empty());
     let settings = &app.preview.settings;
@@ -995,16 +1016,17 @@ pub struct Laid {
 /// The wrapped lines of a message.
 pub fn message(m: &Message, query: &str, width: usize) -> Vec<Laid> {
     let t = theme();
-    let options = textwrap::Options::new(width.saturating_sub(SPEAKER).max(10))
+    let gutter = m.tool.gutter();
+    let options = textwrap::Options::new(width.saturating_sub(gutter).max(10))
         .wrap_algorithm(textwrap::WrapAlgorithm::FirstFit);
     let (speaker, speaker_style, style) = match m.role {
         Role::User => ("you", bold(Style::new().fg(t.working)), plain()),
-        Role::Assistant => ("claude", bold(Style::new().fg(t.done)), plain()),
+        Role::Assistant => (m.tool.id(), bold(Style::new().fg(t.done)), plain()),
         Role::Tool => ("tool", bold(dim()), dim()),
     };
     let styled_row = |spans: Vec<Span<'static>>, first: bool| {
         let who = if first { speaker } else { "" };
-        let mut all = vec![Span::styled(format!("{who:<SPEAKER$}"), speaker_style)];
+        let mut all = vec![Span::styled(format!("{who:<gutter$}"), speaker_style)];
         all.extend(highlight_spans(spans, query));
         Line::from(fit(all, width))
     };
@@ -1013,7 +1035,7 @@ pub fn message(m: &Message, query: &str, width: usize) -> Vec<Laid> {
     if tool && query.is_empty() {
         // One line per tool call keeps the conversation readable.
         let text = m.text.replace('\n', " ");
-        let cut = SPEAKER + text.width() > width;
+        let cut = gutter + text.width() > width;
         let cells = cells(&m.text, 0);
         return vec![Laid { line: row(&text, true), text: 0..m.text.len(), cells, cut }];
     }
@@ -1140,11 +1162,11 @@ fn next(m: &Message, why: &str, width: usize) -> Vec<Line<'static>> {
     // A long one leaves room for the conversation. `r` shows all of it.
     let cut = all.len() > NEXT_LINES;
     lines.extend(all.into_iter().take(NEXT_LINES).map(|l| l.line));
-    let space = " ".repeat(SPEAKER);
+    let space = " ".repeat(m.tool.gutter());
     if cut {
         lines.push(Line::styled(format!("{space}…"), dim()));
     }
-    let room = width.saturating_sub(SPEAKER).max(10);
+    let room = width.saturating_sub(m.tool.gutter()).max(10);
     lines.extend(textwrap::wrap(why, room).iter().map(|l| Line::styled(format!("{space}{l}"), dim())));
     lines
 }
@@ -1167,9 +1189,11 @@ fn end(app: &App, item: &Item, width: usize, previous: Option<Role>) -> Vec<Line
         if !empty {
             lines.push(Line::default());
         }
-        let claude = Span::styled(format!("{:<SPEAKER$}", "claude"), bold(Style::new().fg(t.done)));
+        let tool = app.tool();
+        let speaker = format!("{:<1$}", tool.id(), tool.gutter());
+        let speaker = Span::styled(speaker, bold(Style::new().fg(t.done)));
         // The view draws the spinner itself in the space before the text.
-        lines.push(Line::from(fit(vec![claude, Span::styled(format!("  {what}"), dim())], width)));
+        lines.push(Line::from(fit(vec![speaker, Span::styled(format!("  {what}"), dim())], width)));
     } else if empty {
         lines.push(Line::styled("No conversation to show yet.", dim()));
     }
@@ -1178,15 +1202,16 @@ fn end(app: &App, item: &Item, width: usize, previous: Option<Role>) -> Vec<Line
     if progress.is_none() && item.group == Group::NeedsYou {
         let away = item.agent.as_ref().is_some_and(|a| a.id.is_none());
         let here = item.agent.as_ref().is_some_and(crate::reply::can_answer);
+        let only = format!("Only {} can show what it asks.", app.tool().name());
         let what = match (here, away) {
             (true, _) => ["Press r to answer it here.", ""],
             (_, true) => ["It is open in another terminal.", "Go there to answer."],
-            _ => ["Only Claude Code can show what it asks.", "Press c to open it, and ctrl+z to return."],
+            _ => [only.as_str(), "Press c to open it, and ctrl+z to return."],
         };
         // The hook does not carry other prompts, such as network access from the sandbox.
         let permission =
             item.agent.as_ref().is_some_and(|a| a.waiting_for.as_deref() == Some("permission prompt"));
-        let offer = (!here && permission && app.offers_answers())
+        let offer = (!here && permission && app.tool() == Tool::Claude && app.offers_answers())
             .then_some("To answer agents like this here from now on, run: dogwatch answers on");
         let boxed = Style::new().bg(t.waiting).fg(t.waiting_text);
         lines.push(Line::default());
@@ -1200,7 +1225,9 @@ fn end(app: &App, item: &Item, width: usize, previous: Option<Role>) -> Vec<Line
         let boxed = Style::new().bg(t.broken).fg(t.broken_text);
         lines.push(Line::default());
         lines.push(filled("✕ It failed", width, bold(boxed.fg(t.failed))));
-        if agent.id.is_some() {
+        let why = agent.problem.as_deref().map(|p| textwrap::wrap(p, width.saturating_sub(2).max(10)));
+        lines.extend(why.unwrap_or_default().iter().map(|l| filled(l, width, boxed)));
+        if agent.id.is_some() && agent.tool == Tool::Claude {
             lines.push(filled("Press l to read its logs.", width, boxed));
         }
         if crate::reply::can_write(agent) {
@@ -1322,11 +1349,11 @@ fn fit_text(text: &str, width: usize) -> String {
 }
 
 /// Returns the area below the field.
-fn new_agent(frame: &mut Frame, prompt: &str, dir: &str, saved: &[String], area: Rect) -> Rect {
+fn new_agent(frame: &mut Frame, prompt: &str, place: &str, saved: &[String], area: Rect) -> Rect {
     let width = area.width as usize;
     let mut lines = vec![
         Line::styled("New agent", bold(plain())),
-        Line::from(fit(vec![Span::styled(format!("in {dir}"), dim())], width)),
+        Line::from(fit(vec![Span::styled(place.to_string(), dim())], width)),
         Line::default(),
     ];
     let field = Style::new().bg(theme().field);

@@ -29,6 +29,10 @@ pub struct Watch {
 }
 
 impl Watch {
+    pub fn has_begun(&self) -> bool {
+        self.phases.is_some()
+    }
+
     /// Returns the alert that a new listing calls for, one for all agents that changed.
     /// Agents that go on by themselves need no alert when they finish.
     pub fn update(&mut self, agents: &[Agent], goes_on: impl Fn(&Agent) -> bool) -> Option<String> {

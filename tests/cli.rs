@@ -3,6 +3,7 @@
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -62,8 +63,13 @@ impl World {
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_dogwatch"));
         command.args(args);
         command.env("DOGWATCH_CLAUDE", self.claude());
+        command.env("DOGWATCH_CODEX", self.dir.path().join("codex"));
+        command.env("DOGWATCH_OPENCODE", "/no/such/opencode");
         command.env("CLAUDE_CONFIG_DIR", self.dir.path().join("config"));
         command.env("HOME", self.dir.path());
+        // So that it can never find the real agents of who runs the tests.
+        command.env_remove("CODEX_HOME");
+        command.env_remove("XDG_STATE_HOME");
         command.env("XDG_CACHE_HOME", self.dir.path().join("cache"));
         command.env("XDG_DATA_HOME", self.dir.path().join("data"));
         command.env("TERM", "xterm-256color");
@@ -75,8 +81,12 @@ impl World {
         Command::new(env!("CARGO_BIN_EXE_dogwatch"))
             .args(args)
             .env("DOGWATCH_CLAUDE", self.claude())
+            .env("DOGWATCH_CODEX", self.dir.path().join("codex"))
+            .env("DOGWATCH_OPENCODE", "/no/such/opencode")
             .env("CLAUDE_CONFIG_DIR", self.dir.path().join("config"))
             .env("HOME", self.dir.path())
+            .env_remove("CODEX_HOME")
+            .env_remove("XDG_STATE_HOME")
             .env("XDG_CACHE_HOME", self.dir.path().join("cache"))
             .env("XDG_DATA_HOME", self.dir.path().join("data"))
             .output()
@@ -282,7 +292,7 @@ fn wait_for(screen: &mut impl std::io::Read, text: &str) {
     let (mut seen, mut part) = (Vec::new(), [0; 4096]);
     while !String::from_utf8_lossy(&seen).contains(text) {
         let n = screen.read(&mut part).unwrap();
-        assert!(n > 0, "it ended early");
+        assert!(n > 0, "it ended early: {}", String::from_utf8_lossy(&seen));
         seen.extend_from_slice(&part[..n]);
     }
 }
@@ -330,4 +340,67 @@ fn goes_on_when_the_folder_it_was_started_in_is_deleted() {
     });
     wait_for(&mut screen, "renamed");
     child.kill().unwrap();
+}
+
+/// Codex suspends itself on ctrl+z, where Claude Code ends.
+#[test]
+fn comes_back_from_a_tool_that_suspends_itself() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let world = World::new();
+    let id = "01a2d391-e88d-7980-b467-9590b6784bf4";
+    let sessions = world.dir.path().join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let work = world.dir.path().join("work").canonicalize().unwrap();
+    let meta = serde_json::json!({"timestamp": "2026-12-31T11:00:00Z", "type": "session_meta", "payload": {"cwd": work}});
+    let said = serde_json::json!({"timestamp": "2026-12-31T11:00:00Z", "type": "response_item", "payload": {"type": "message",
+        "role": "user", "content": [{"type": "input_text", "text": "Tidy the shelves"}]}});
+    fs::write(sessions.join(format!("rollout-x-{id}.jsonl")), format!("{meta}\n{said}\n")).unwrap();
+    let codex = world.dir.path().join("codex");
+    fs::write(&codex, "#!/bin/sh\necho \"opened $*\"\nread line\nkill -STOP $$\necho went on\n").unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(world.stdout(&["history", "shelves"]).contains(id));
+
+    let (mut child, terminal) = world.interface(world.dir.path());
+    let mut screen = terminal.try_clone_reader().unwrap();
+    let mut keys = terminal.take_writer().unwrap();
+    // Read to the end: on a Mac, a program only ends once all that it wrote was read.
+    let (send, parts) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut part = [0; 4096];
+        while let Ok(n @ 1..) = screen.read(&mut part) {
+            let _ = send.send(part[..n].to_vec());
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut stop = child.clone_killer();
+    let mut wait_for = |text: &str| {
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains(text) {
+            let Ok(part) = parts.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+                let _ = stop.kill();
+                panic!("no {text:?} in {:?}", String::from_utf8_lossy(&seen));
+            };
+            seen.extend(part);
+        }
+    };
+    wait_for("db-upgrade");
+    keys.write_all(b"h").unwrap();
+    wait_for("shelves");
+    keys.write_all(b"c").unwrap();
+    wait_for(&format!("opened resume {id}"));
+    // It reads from the terminal, which only the program in front may do.
+    keys.write_all(b"\n").unwrap();
+    // Back in dogwatch, which asks the terminal where the cursor is.
+    wait_for("\x1b[6n");
+    keys.write_all(b"\x1b[1;1R").unwrap();
+    wait_for("shelves");
+    keys.write_all(b"q").unwrap();
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("it still runs after q");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

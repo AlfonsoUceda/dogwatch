@@ -69,7 +69,7 @@ fn parse(output: &[u8]) -> Result<Vec<Skill>> {
     Ok(skills)
 }
 
-fn one_line(text: &str) -> String {
+pub fn one_line(text: &str) -> String {
     crate::transcript::printable(text).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

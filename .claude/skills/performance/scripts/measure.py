@@ -33,9 +33,12 @@ with open(binary, "rb") as f:
     index = f"{DIR}/index/{hashlib.sha256(f.read()).hexdigest()[:12]}-{os.path.basename(data)}"
 run = f"{index}-{os.getpid()}"
 agents = "agents-in-repo.json" if a.screen == "diff" else "agents.json"
-env = dict(os.environ, CLAUDE_CONFIG_DIR=f"{data}/config", XDG_CACHE_HOME=index, XDG_DATA_HOME=f"{run}-data",
+env = dict(os.environ, HOME=f"{run}-home", DOGWATCH_OPENCODE="/none", DOGWATCH_CODEX="/none",
+           CLAUDE_CONFIG_DIR=f"{data}/config", XDG_CACHE_HOME=index, XDG_DATA_HOME=f"{run}-data",
            DOGWATCH_CLAUDE=f"{DIR}/claude", DOGWATCH_NOTIFY="off", AGENTS=f"{data}/{agents}",
            SPAWNS=f"{run}-spawns", TERM="xterm-256color", COLORTERM="" if a.is_256 else "truecolor")
+for name in ("CODEX_HOME", "XDG_STATE_HOME"):
+    env.pop(name, None)
 os.makedirs(f"{DIR}/index", exist_ok=True)
 
 

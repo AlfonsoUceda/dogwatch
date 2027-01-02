@@ -1,6 +1,7 @@
 # dogwatch
 
-A terminal app in Rust that shows live Claude Code agents and searches past sessions. The
+A terminal app in Rust that shows live agents of Claude Code, OpenCode and Codex, and searches past
+sessions. The
 [README](README.md) describes every feature and key, and its "How it works" table says what each
 file in `src/` does. Each file also starts with a comment about its job.
 
@@ -28,18 +29,22 @@ Skills in `.claude/skills/` for the rest. If your tool does not load them, read 
 - **This repository is public.** Never put real session names, prompts, transcripts, paths or
   account details in code, tests, recordings, commits or pull requests. Make them up, as
   `docs/demo/record.py` does.
-- **Never touch the real thing in a test.** Use a temporary home, and a stand-in for `claude` or for
-  the model. Real agents cost the user's tokens, and stopping one loses its work.
+- **Never touch the real thing in a test.** Use a temporary home, and a stand-in for the tool or for
+  the model. `src/fake.rs` and `docs/demo/others.py` stand in for OpenCode and Codex. Real agents cost the user's tokens, and stopping one loses its work.
 - **Nothing is allowed by mistake.** A permission can be granted only after every line of it was on
   screen.
 - **Typed text is never lost,** not by `esc`, an error, or quitting while it is being sent.
 - **The screen never waits.** `src/app.rs` and the drawing do no slow work. Anything that runs
-  `claude`, `git` or `gh` goes on another thread, and can hang or fail.
+  a program or talks to OpenCode or Codex goes on another thread, and can hang or fail.
 
 ## Where things go
 
-- Live agents come only from `claude agents --json`. Do not read the state files of Claude Code.
-- Only `src/transcript.rs` knows the format of transcripts, which changes between versions.
+- What differs between the tools goes through `src/tool.rs`. A tool that is not installed shows up nowhere.
+- Live agents of Claude Code come only from `claude agents --json`, and those of OpenCode and Codex from
+  their background programs. Do not read the state files of a tool, other than to find that program.
+- Looking at agents never starts a background program. Starting, writing to or changing one can.
+- Only `src/transcript.rs` knows the format of transcripts, and `src/rollout.rs` that of Codex. Both
+  change between versions.
 - The index is a cache that can be deleted at any time. The archive is not: it can hold the only copy
   of a session.
 - A new key goes in `src/app.rs`, the help in `src/ui_help.rs`, the footer in `src/ui.rs` and the

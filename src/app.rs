@@ -13,6 +13,7 @@ use crate::relocate::{Move, Moved};
 use crate::remove::{Loss, Removed};
 use crate::reply::{self, Next, Reply};
 use crate::skills::{self, Skill};
+use crate::tool::{self, KEPT, Listing, Tool, Tools};
 use crate::transcript::{Role, Settings, without_worktree};
 use crate::ui::folder;
 use crate::usage::Screen;
@@ -44,9 +45,6 @@ use sent::Sent;
 
 /// This file exists next to the index while the agents are grouped by project.
 const BY_PROJECT: &str = "by-project";
-
-/// How long the list keeps an agent after it finished, in milliseconds.
-const KEPT: i64 = 24 * 60 * 60 * 1000;
 
 /// What a notice is about, which gives it its colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +143,7 @@ pub enum Dialog {
     },
     /// Holds the agent itself: the list can move while the question is open.
     Stop {
+        tool: Tool,
         id: String,
         /// Its key in the list.
         key: String,
@@ -158,16 +157,19 @@ pub enum Dialog {
         loss: Loss,
     },
     Mode {
+        tool: Tool,
         /// The agent, and its conversation.
         id: String,
         session: String,
         name: String,
         /// The one it is in, if that is known.
         now: Option<Mode>,
-        /// Position in `Mode::CHOICES`.
+        /// Position in `Mode::choices`.
         at: usize,
     },
     NewAgent {
+        /// The tool that runs it.
+        tool: Tool,
         prompt: String,
         /// The folder that it starts in.
         dir: String,
@@ -210,6 +212,7 @@ pub enum Dialog {
 /// The agent to remove, which can leave the list while the question is open.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Removal {
+    pub tool: Tool,
     pub id: String,
     /// Its key in the list.
     pub key: String,
@@ -267,6 +270,7 @@ impl Ask {
 
 /// What a new agent is to do, and in which folder.
 pub struct Task {
+    pub tool: Tool,
     pub prompt: String,
     pub dir: String,
 }
@@ -276,18 +280,19 @@ pub enum Action {
     None,
     Quit,
     /// Stop an agent, with its id and its key in the list.
-    Stop(String, String),
+    Stop(Tool, String, String),
     /// Remove an agent, along with the work that you agreed to lose.
     Remove(Removal, Option<Loss>),
     /// With the past session that it continues, if it is for one.
     Reply(reply::Answer, Option<Session>),
     /// Start a background agent, with the task to give back if that fails.
-    Start(Command, Task),
+    Start(Task),
     /// Move an agent to this folder.
     Move(Move, String),
     Logs(String),
     /// Switch an agent, with its id and its conversation, to a mode.
     Switch {
+        tool: Tool,
         id: String,
         session: String,
         to: Mode,
@@ -300,21 +305,27 @@ pub enum Action {
     Copy(String),
     /// Show an address in the browser.
     Browse(String),
-    /// Lend the terminal to Claude Code. Only the key for that leads here.
+    /// Lend the terminal to the tool of an agent. Only the key for that leads here.
     /// Opens the conversation with this key, which is this past session if it is no agent.
-    Open(String, Option<Session>),
+    Open(Tool, String, Option<Session>),
 }
 
+/// The tool and the folder that skills are of.
+type SkillsOf = (Tool, String);
+
 pub struct App {
-    pub claude: PathBuf,
+    pub tools: Tools,
+    /// The tools that a new agent can run in, and the one that was used last.
+    pub installed: Vec<Tool>,
+    last_tool: Option<Tool>,
     pub index: Index,
     pub now: DateTime<Local>,
     pub home: String,
     pub launch_dir: String,
     /// The file with the saved prompts.
     pub prompts: Option<PathBuf>,
-    /// The skills read last, and the folder they are for.
-    skills: Option<(String, Result<Vec<Skill>, String>)>,
+    /// The skills read last, and the tool and the folder they are for.
+    skills: Option<(SkillsOf, Result<Vec<Skill>, String>)>,
 
     pub agents: Vec<Agent>,
     pub agents_error: Option<String>,
@@ -432,10 +443,12 @@ fn in_short(role: Role, text: &str) -> Option<String> {
 }
 
 impl App {
-    pub fn new(claude: PathBuf, index: Index, home: String, launch_dir: String) -> App {
+    pub fn new(tools: Tools, index: Index, home: String, launch_dir: String) -> App {
         let by_project = index.folder.join(BY_PROJECT).exists();
         App {
-            claude,
+            installed: tools.installed(),
+            last_tool: None,
+            tools,
             index,
             now: Local::now(),
             home,
@@ -536,6 +549,26 @@ impl App {
         self.reload()
     }
 
+    /// Takes in what the tools said. The agents of one that failed stay as they were.
+    pub fn set_listing(&mut self, listing: Listing) -> Result<()> {
+        let Listing { mut agents, failed } = listing;
+        let is_failed = |tool: Tool| failed.iter().any(|(t, _)| *t == tool);
+        agents.extend(self.agents.iter().filter(|a| is_failed(a.tool)).cloned());
+        tool::sort(&mut agents);
+        self.set_agents(Ok(agents))?;
+        if !failed.is_empty() {
+            self.agents_error = Some(failed.into_iter().map(|(_, e)| e).collect::<Vec<_>>().join("\n"));
+        }
+        Ok(())
+    }
+
+    /// The tool of the selected conversation.
+    pub fn tool(&self) -> Tool {
+        let item = self.current();
+        let agent = item.and_then(|i| i.agent.as_ref()).map(|a| a.tool);
+        agent.or_else(|| item?.session.as_ref().map(|s| s.tool)).unwrap_or(self.installed[0])
+    }
+
     /// Rebuilds the list from the agents and the index, keeping the selection.
     pub fn reload(&mut self) -> Result<()> {
         if let Some(usage) = &mut self.usage {
@@ -547,6 +580,13 @@ impl App {
 
     fn reload_at(&mut self, key: Option<String>) -> Result<()> {
         self.settle_sent()?;
+        // Codex goes on listing an agent in the folder where it began, also after a move.
+        for agent in self.agents.iter_mut().filter(|a| a.tool == Tool::Codex) {
+            let session = agent.session_id.as_deref().map(|id| self.index.by_id(id)).transpose()?.flatten();
+            if let Some(session) = session.filter(|s| !s.folder().is_empty()) {
+                agent.cwd = session.folder().into();
+            }
+        }
         let query = self.query().to_string();
         let sessions = self.index.search(&query)?;
         let mut by_id: HashMap<&str, &Agent> = HashMap::new();
@@ -992,6 +1032,9 @@ impl App {
                 self.search = Some(Search { query: String::new(), project: None });
                 self.search_again()?;
             }
+            KeyCode::Char('a') if !self.can_ask() => {
+                return Ok(self.fail("Asking your history needs Claude Code.".into()));
+            }
             KeyCode::Char('a') => {
                 self.cover();
                 self.asking = true;
@@ -1048,10 +1091,11 @@ impl App {
                     self.notice = Some(Notice::error(format!("{e:#}")));
                     Vec::new()
                 });
-                let new = || Task { prompt: String::new(), dir: self.launch_dir.clone() };
-                let Task { prompt, dir } = self.unstarted.pop().unwrap_or_else(new);
+                let tool = self.last_tool.unwrap_or(self.installed[0]);
+                let new = || Task { tool, prompt: String::new(), dir: self.launch_dir.clone() };
+                let Task { tool, prompt, dir } = self.unstarted.pop().unwrap_or_else(new);
                 self.dialog =
-                    Dialog::NewAgent { prompt, dir, picker: None, saved, drafts: Vec::new(), skill: 0 };
+                    Dialog::NewAgent { tool, prompt, dir, picker: None, saved, drafts: Vec::new(), skill: 0 };
             }
             _ => {}
         }
@@ -1200,10 +1244,10 @@ impl App {
         if self.asking { self.reload() } else { Ok(()) }
     }
 
-    /// The folder whose skills the screen needs, for the event loop to read them.
-    pub fn wanted_skills(&self) -> Option<String> {
-        let Dialog::NewAgent { prompt, dir, .. } = &self.dialog else { return None };
-        prompt.starts_with('/').then(|| dir.clone())
+    /// The tool and the folder whose skills the screen needs, for the event loop to read them.
+    pub fn wanted_skills(&self) -> Option<(Tool, String)> {
+        let Dialog::NewAgent { tool, prompt, dir, .. } = &self.dialog else { return None };
+        prompt.starts_with('/').then(|| (*tool, dir.clone()))
     }
 
     /// The projects to pick from: the folder chosen now, if any, the project of what is selected in the
@@ -1345,14 +1389,14 @@ impl App {
         }
     }
 
-    pub fn set_skills(&mut self, folder: String, result: Result<Vec<Skill>, String>) {
-        self.skills = Some((folder, result));
+    pub fn set_skills(&mut self, of: (Tool, String), result: Result<Vec<Skill>, String>) {
+        self.skills = Some((of, result));
     }
 
     /// The skills for the new agent, once they have been read.
     pub fn skills(&self) -> Option<&Result<Vec<Skill>, String>> {
-        let folder = self.wanted_skills()?;
-        self.skills.as_ref().filter(|(of, _)| *of == folder).map(|(_, result)| result)
+        let wanted = self.wanted_skills()?;
+        self.skills.as_ref().filter(|(of, _)| *of == wanted).map(|(_, result)| result)
     }
 
     /// The skills that fit what is typed. Empty unless the prompt is the start of a skill's name.
@@ -1388,15 +1432,15 @@ impl App {
         }
         let found = self.found_projects();
         match &mut self.dialog {
-            Dialog::Stop { id, key, .. } => {
-                let (id, key) = (id.clone(), key.clone());
+            Dialog::Stop { tool, id, key, .. } => {
+                let (tool, id, key) = (*tool, id.clone(), key.clone());
                 self.dialog = Dialog::None;
                 if code == KeyCode::Char('y') {
                     if self.is_getting_message(&key) {
                         return self.say("Not stopped: it is getting a message.".into());
                     }
                     self.busy.push(key.clone());
-                    return Action::Stop(id, key);
+                    return Action::Stop(tool, id, key);
                 }
             }
             Dialog::Remove(of) => {
@@ -1417,8 +1461,8 @@ impl App {
                     (self.diff, self.reading, self.changes_top) = (true, true, 0);
                 }
             }
-            Dialog::Mode { id, session, now, at, .. } => {
-                let count = Mode::CHOICES.len();
+            Dialog::Mode { tool, id, session, now, at, .. } => {
+                let count = Mode::choices(*tool).len();
                 match code {
                     KeyCode::Down | KeyCode::Char('j') => *at = (*at + 1).min(count - 1),
                     KeyCode::Up | KeyCode::Char('k') => *at = at.saturating_sub(1),
@@ -1426,8 +1470,8 @@ impl App {
                     KeyCode::BackTab | KeyCode::Tab => *at = (*at + 1) % count,
                     KeyCode::Esc => self.dialog = Dialog::None,
                     KeyCode::Enter => {
-                        let (id, session, now) = (id.clone(), session.clone(), *now);
-                        let to = Mode::CHOICES[*at];
+                        let (tool, id, session, now) = (*tool, id.clone(), session.clone(), *now);
+                        let to = Mode::choices(tool)[*at];
                         self.dialog = Dialog::None;
                         if now == Some(to) {
                             return self.say(format!("It is already in {}.", to.label()));
@@ -1436,7 +1480,7 @@ impl App {
                             return self.say("Not switched: it is getting a message.".into());
                         }
                         self.busy.push(session.clone());
-                        return Action::Switch { id, session, to };
+                        return Action::Switch { tool, id, session, to };
                     }
                     _ => {}
                 }
@@ -1460,12 +1504,13 @@ impl App {
                     return self.start_move(moving, to);
                 }
             }
-            Dialog::NewAgent { prompt, dir, saved, drafts, skill, .. } => match code {
+            Dialog::NewAgent { tool, prompt, dir, saved, drafts, skill, .. } => match code {
                 KeyCode::Esc => {
                     if !prompt.trim().is_empty() && chosen(saved, prompt).is_none() {
                         drafts.push(std::mem::take(prompt));
                     }
-                    let kept = drafts.drain(..).map(|prompt| Task { prompt, dir: dir.clone() });
+                    let tool = *tool;
+                    let kept = drafts.drain(..).map(|prompt| Task { tool, prompt, dir: dir.clone() });
                     let before = self.unstarted.len();
                     self.unstarted.extend(kept);
                     self.dialog = Dialog::None;
@@ -1474,21 +1519,26 @@ impl App {
                     }
                 }
                 KeyCode::Tab => self.pick_project(),
+                // The next tool that is installed.
+                KeyCode::BackTab => {
+                    let at = self.installed.iter().position(|t| t == tool).map_or(0, |i| i + 1);
+                    *tool = self.installed[at % self.installed.len()];
+                    *skill = 0;
+                }
                 KeyCode::Enter if !prompt.trim().is_empty() => {
-                    let mut command = Command::new(&self.claude);
-                    // After `--`, a prompt that starts with a dash is not read as an option.
-                    command.arg("--bg").current_dir(&*dir);
-                    if let Some(settings) = reply::settings() {
-                        command.args(["--settings", &settings]);
-                    }
+                    let tool = *tool;
                     let prompt = prompt.trim().to_string();
-                    command.args(["--", &prompt]);
                     // Starting a saved prompt does not take away what was typed before it.
-                    self.unstarted.extend(drafts.drain(..).map(|prompt| Task { prompt, dir: dir.clone() }));
-                    let task = Task { prompt, dir: std::mem::take(dir) };
+                    self.unstarted.extend(drafts.drain(..).map(|prompt| Task {
+                        tool,
+                        prompt,
+                        dir: dir.clone(),
+                    }));
+                    self.last_tool = Some(tool);
+                    let task = Task { tool, prompt, dir: std::mem::take(dir) };
                     self.dialog = Dialog::None;
                     self.follow = true;
-                    return Action::Start(command, task);
+                    return Action::Start(task);
                 }
                 KeyCode::Down => match chosen(saved, prompt) {
                     Some(i) => *prompt = saved[(i + 1).min(saved.len() - 1)].clone(),
@@ -1585,7 +1635,7 @@ impl App {
         Action::None
     }
 
-    /// Hands the terminal to Claude Code, for what only it can show.
+    /// Hands the terminal to the tool of an agent, for what only that can show.
     fn open(&mut self) -> Action {
         if self.is_taken() {
             return Action::None;
@@ -1598,10 +1648,14 @@ impl App {
         }
         self.busy.push(item.key.clone());
         self.opening = Some(item.key.clone());
-        Action::Open(item.key, item.session)
+        // The history knows where an agent of Codex works, and its daemon only where it began.
+        let known = || self.index.by_id(&item.key).ok().flatten();
+        let tool = self.tool();
+        let past = item.session.or_else(|| (tool == Tool::Codex).then(known).flatten());
+        Action::Open(tool, item.key, past)
     }
 
-    /// Claude Code can open a conversation now, or not. Returns the command that does it, unless
+    /// A tool can open a conversation now, or not. Returns the command that does it, unless
     /// you went on with something else in the meantime.
     pub fn ready_to_open(&mut self, key: String, result: Result<Command>) -> Option<Command> {
         self.freed(&key);
@@ -1619,6 +1673,10 @@ impl App {
     }
 
     fn logs(&mut self) -> Action {
+        let tool = self.tool();
+        if tool != Tool::Claude {
+            return self.say(format!("{} keeps no logs. Press c to open it there.", tool.name()));
+        }
         let Some(item) = self.current() else { return Action::None };
         let Some(id) = item.agent.as_ref().and_then(|a| a.id.clone()) else {
             return self.say("Only background agents have logs.".into());
@@ -1685,8 +1743,9 @@ impl App {
         }
         let (Some(id), Some(session)) = (agent.id.clone(), agent.session_id.clone()) else { return };
         let (name, now) = (item.name.replace('\n', " "), self.mode());
-        let at = Mode::CHOICES.iter().position(|m| Some(*m) == now).unwrap_or(0);
-        self.dialog = Dialog::Mode { id, session, name, now, at };
+        let tool = agent.tool;
+        let at = Mode::choices(tool).iter().position(|m| Some(*m) == now).unwrap_or(0);
+        self.dialog = Dialog::Mode { tool, id, session, name, now, at };
     }
 
     /// Notes the mode that an agent was seen in.
@@ -1813,17 +1872,18 @@ impl App {
             return;
         }
         let Some(item) = self.current() else { return };
+        let tool = self.tool();
         match item.agent.as_ref().map(|a| (a.id.clone(), item.group)) {
             Some((Some(id), Group::Finished)) => {
                 let name = item.name.replace('\n', " ");
                 let transcript = item.session.as_ref().and_then(|s| self.index.transcript(s.row).ok());
-                self.dialog = Dialog::Remove(Removal { id, key: item.key.clone(), name, transcript });
+                self.dialog = Dialog::Remove(Removal { tool, id, key: item.key.clone(), name, transcript });
             }
             None => {
                 self.say("It is not running.".into());
             }
             Some((Some(id), _)) => {
-                self.dialog = Dialog::Stop { id, key: item.key.clone(), name: item.name.clone() };
+                self.dialog = Dialog::Stop { tool, id, key: item.key.clone(), name: item.name.clone() };
             }
             Some((None, _)) => {
                 self.say("It is open in another terminal. Stop it there.".into());
@@ -1937,6 +1997,11 @@ impl App {
                 self.say(e.to_string());
             }
         }
+    }
+
+    /// Whether Claude Code is there to answer questions about the history.
+    pub fn can_ask(&self) -> bool {
+        self.installed.contains(&Tool::Claude)
     }
 
     pub fn offers_answers(&self) -> bool {

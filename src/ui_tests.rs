@@ -332,7 +332,7 @@ fn stop_asks_first_and_keeps_its_target() {
     // The agent leaves the list while the question is open.
     let agents: Vec<Agent> = s.app.agents.drain(1..).collect();
     s.app.set_agents(Ok(agents)).unwrap();
-    assert!(matches!(s.press(KeyCode::Char('y')), Action::Stop(id, _) if id == "a1"));
+    assert!(matches!(s.press(KeyCode::Char('y')), Action::Stop(_, id, _) if id == "a1"));
 }
 
 /// Selects an agent that is done, in a worktree with work that is nowhere else, and removes it.
@@ -405,7 +405,8 @@ fn new_agent_prompt_is_passed_as_text() {
         s.press(key);
     }
     assert!(s.text().contains("in ~/code/checkout-api"));
-    let Action::Start(command, _) = s.press(KeyCode::Enter) else { panic!("did not start") };
+    let Action::Start(task) = s.press(KeyCode::Enter) else { panic!("did not start") };
+    let command = crate::agents::new_agent(Path::new("/no/such/claude"), &task);
     let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
     let [first, "--settings", settings, "--", prompt] = args[..] else { panic!("{args:?}") };
     assert_eq!((first, prompt), ("--bg", "--help two\nlines"));
@@ -461,7 +462,8 @@ fn picks_the_project_of_a_new_agent() {
     s.app.paste("w/\n").unwrap();
     assert!(s.text().contains("▌ brand new  ~/code"), "{}", s.text());
     s.press(KeyCode::Enter);
-    let Action::Start(command, task) = s.press(KeyCode::Enter) else { panic!("did not start") };
+    let Action::Start(task) = s.press(KeyCode::Enter) else { panic!("did not start") };
+    let command = crate::agents::new_agent(Path::new("/no/such/claude"), &task);
     let new = Path::new(&home).join("code/brand new");
     assert_eq!(command.get_current_dir().unwrap(), new);
 
@@ -534,7 +536,8 @@ fn starts_an_agent_from_a_saved_prompt() {
     s.press(KeyCode::Down);
     s.write(" in billing");
     assert!(!s.text().contains("▌ Fix"), "{}", s.text());
-    let Action::Start(command, _) = s.press(KeyCode::Enter) else { panic!("did not start") };
+    let Action::Start(task) = s.press(KeyCode::Enter) else { panic!("did not start") };
+    let command = crate::agents::new_agent(Path::new("/no/such/claude"), &task);
     assert_eq!(command.get_args().last().unwrap(), "Fix the failing tests in billing");
 
     // What is forgotten stays in the field, so it can be saved again.
@@ -600,14 +603,16 @@ fn starts_an_agent_with_a_skill() {
         s.text()
     );
     s.write("42");
-    let Action::Start(command, _) = s.press(KeyCode::Enter) else { panic!("did not start") };
+    let Action::Start(task) = s.press(KeyCode::Enter) else { panic!("did not start") };
+    let command = crate::agents::new_agent(Path::new("/no/such/claude"), &task);
     assert_eq!(command.get_args().last().unwrap(), "/fix-issue 42");
 
     // A name typed in full starts at once, and so does something that is no skill.
     for prompt in ["/deploy", "/etc/hosts is wrong"] {
         s.press(KeyCode::Char('n'));
         s.write(prompt);
-        let Action::Start(command, _) = s.press(KeyCode::Enter) else { panic!("did not start") };
+        let Action::Start(task) = s.press(KeyCode::Enter) else { panic!("did not start") };
+        let command = crate::agents::new_agent(Path::new("/no/such/claude"), &task);
         assert_eq!(command.get_args().last().unwrap(), prompt);
     }
 
@@ -776,11 +781,11 @@ fn a_resumed_session_is_followed_to_the_agents() {
     );
     fs::write(&claude, script).unwrap();
     fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    s.app.claude = claude;
+    s.app.tools.claude = claude;
     s.app.items[1].session.as_mut().unwrap().cwd = "/tmp".into();
     let action = s.press(KeyCode::Char('c'));
-    let Action::Open(key, past) = action else { panic!("{:?}", s.app.notice) };
-    let command = crate::open::prepare(&s.app.claude, &key, past.as_ref());
+    let Action::Open(_, key, past) = action else { panic!("{:?}", s.app.notice) };
+    let command = crate::open::prepare(&s.app.tools.claude, &key, past.as_ref());
     let command = s.app.ready_to_open(key, command).unwrap();
     assert_eq!(command.get_args().collect::<Vec<_>>(), ["attach", "b9"]);
     let mut agents = s.app.agents.clone();
@@ -975,7 +980,8 @@ fn a_message_can_have_several_lines() {
     s.press_with(KeyCode::Char('s'), KeyModifiers::CONTROL);
     let saved = fs::read_to_string(s.app.prompts.as_ref().unwrap()).unwrap();
     assert_eq!(saved, "def f():     return 1 Fix it\n");
-    let Action::Start(command, _) = s.press(KeyCode::Enter) else { panic!("did not start") };
+    let Action::Start(task) = s.press(KeyCode::Enter) else { panic!("did not start") };
+    let command = crate::agents::new_agent(Path::new("/no/such/claude"), &task);
     assert_eq!(command.get_args().last().unwrap(), "def f():\n    return 1\nFix\nit");
 
     // The same in an answer. Elsewhere a new line is the enter key.
@@ -1411,7 +1417,7 @@ fn an_answer_that_was_not_delivered_can_be_sent_again() {
     assert!(s.text().contains("Tests pass. Pushing the branch."));
     s.write("Keep q and y");
     let Action::Reply(answer, None) = s.press(KeyCode::Enter) else { panic!("did not answer") };
-    let result = answer.send(&s.app.claude, None);
+    let result = answer.send(&s.app.tools.claude, None);
     s.app.replied(answer, result);
     assert!(s.text().contains("Not sent: "));
     s.press(KeyCode::Char('r'));
@@ -1511,7 +1517,7 @@ fn a_new_agent_shows_its_task_before_the_transcript_does() {
     let mut s = Screen::new(80, 30, true, true);
     s.press(KeyCode::Char('n'));
     s.write("Tidy up");
-    let Action::Start(_, task) = s.press(KeyCode::Enter) else { panic!("did not start") };
+    let Action::Start(task) = s.press(KeyCode::Enter) else { panic!("did not start") };
     s.app.launched(task, Ok(Some("b9".into())));
     let mut agents = s.app.agents.clone();
     let (id, session_id) = (Some("b9".into()), Some("tidy".into()));
@@ -1596,8 +1602,8 @@ fn enter_reads_on_the_right_and_only_c_opens_claude_code() {
     assert_eq!(s.app.current().unwrap().key, "refund");
 
     // There is no Claude Code here, and only this key looks for it.
-    let Action::Open(key, past) = s.press(KeyCode::Char('c')) else { panic!("{}", s.text()) };
-    let result = crate::open::prepare(&s.app.claude, &key, past.as_ref());
+    let Action::Open(_, key, past) = s.press(KeyCode::Char('c')) else { panic!("{}", s.text()) };
+    let result = crate::open::prepare(&s.app.tools.claude, &key, past.as_ref());
     assert!(s.app.ready_to_open(key, result).is_none());
     assert!(s.text().contains("Can't open it"));
 }
@@ -1605,7 +1611,7 @@ fn enter_reads_on_the_right_and_only_c_opens_claude_code() {
 #[test]
 fn opening_does_not_interrupt_what_you_do_next() {
     let mut s = Screen::new(80, 24, true, true);
-    let Action::Open(key, _) = s.press(KeyCode::Char('c')) else { panic!("{}", s.text()) };
+    let Action::Open(_, key, _) = s.press(KeyCode::Char('c')) else { panic!("{}", s.text()) };
     // Not twice at once.
     assert!(matches!(s.press(KeyCode::Char('c')), Action::None));
     assert!(s.text().contains("still going on"));
@@ -1625,7 +1631,7 @@ fn a_new_agent_is_selected_and_a_failed_one_keeps_its_prompt() {
     let start = |s: &mut Screen| {
         s.press(KeyCode::Char('n'));
         s.write("Do it");
-        let Action::Start(_, prompt) = s.press(KeyCode::Enter) else { panic!("did not start") };
+        let Action::Start(prompt) = s.press(KeyCode::Enter) else { panic!("did not start") };
         prompt
     };
     let prompt = start(&mut s);
@@ -1704,6 +1710,7 @@ fn draws_markdown_and_finds_words_in_it() {
         id: 1,
         role: Role::Assistant,
         text: "The **re**fund is `rounded`:\n\n```\nround(sum)\n```".into(),
+        tool: Default::default(),
     }];
     s.app.preview_version += 1;
     s.app.messages_version += 1;
@@ -1963,7 +1970,8 @@ fn notices_go_away_on_their_own() {
         s.text()
     };
 
-    let task = || crate::app::Task { prompt: "Fix it".into(), dir: "/home/me".into() };
+    let task =
+        || crate::app::Task { tool: Default::default(), prompt: "Fix it".into(), dir: "/home/me".into() };
     s.app.launched(task(), Ok(None));
     assert!(after(&mut s, 2).contains("Started."));
     assert_eq!(after(&mut s, 5), keys);
@@ -2129,7 +2137,7 @@ fn switches_the_mode_of_an_agent() {
     s.press(KeyCode::BackTab);
     s.press(KeyCode::Down);
     let action = s.press(KeyCode::Enter);
-    let Action::Switch { id, session, to } = action else { panic!("did not switch") };
+    let Action::Switch { id, session, to, .. } = action else { panic!("did not switch") };
     assert_eq!((&*id, &*session, to), ("a1", "refund", Mode::Plan));
 
     s.app.switched(&session, Switched { mode: Some(Mode::Plan), result: Ok(()) }).unwrap();
@@ -2323,7 +2331,7 @@ fn saved_prompts_do_not_take_away_what_was_typed() {
     s.press(KeyCode::Char('n'));
     s.write("Typed");
     s.press(KeyCode::Down);
-    assert!(matches!(s.press(KeyCode::Enter), Action::Start(_, task) if task.prompt == "Saved one"));
+    assert!(matches!(s.press(KeyCode::Enter), Action::Start(task) if task.prompt == "Saved one"));
     s.press(KeyCode::Char('n'));
     assert!(s.text().contains("Typed█"), "{}", s.text());
 }
@@ -2345,7 +2353,7 @@ fn a_growing_conversation_looks_as_if_it_was_laid_out_at_once() {
             1 => (Role::Assistant, format!("Answer **{id}**:\n\n- one\n- two")),
             _ => (Role::Tool, format!("Bash  echo {id}")),
         };
-        crate::index::Message { id, role, text }
+        crate::index::Message { id, role, text, tool: Default::default() }
     };
     let mut s = Screen::new(80, 24, true, true);
     let mut show = |messages: Vec<crate::index::Message>, fresh: bool| {
@@ -2381,7 +2389,12 @@ fn a_growing_conversation_looks_as_if_it_was_laid_out_at_once() {
 fn only_the_messages_on_screen_keep_their_lines() {
     let mut s = Screen::new(80, 24, true, true);
     let text = |id| format!("Answer {id}");
-    let messages = (1..500).map(|id| crate::index::Message { id, role: Role::Assistant, text: text(id) });
+    let messages = (1..500).map(|id| crate::index::Message {
+        id,
+        role: Role::Assistant,
+        text: text(id),
+        tool: Default::default(),
+    });
     s.app.preview.messages = messages.collect();
     (s.app.preview_version, s.app.messages_version) = (100, 100);
     assert!(s.text().contains("Answer 499"));
@@ -2445,7 +2458,7 @@ fn a_message_to_a_working_agent_waits_until_it_finishes() {
     let mut s = Screen::new(100, 30, true, true);
     s.put_in_line("And the docs");
     let text = s.text();
-    assert!(text.contains("next: And the docs") && text.contains("Sent when Claude finishes."), "{text}");
+    assert!(text.contains("next: And the docs") && text.contains("Sent when it finishes."), "{text}");
     assert!(s.view.spinning);
     assert!(matches!(s.later(60), Action::None));
 
@@ -2454,7 +2467,7 @@ fn a_message_to_a_working_agent_waits_until_it_finishes() {
     assert!(matches!(s.later(0), Action::None));
     s.first_is("blocked", "idle");
     assert!(matches!(s.later(60), Action::None));
-    assert!(s.text().contains("Waits until Claude has your answer"));
+    assert!(s.text().contains("Waits until it has your answer"));
     s.press(KeyCode::Char('r'));
     assert!(!from_line(&s.text(), "Answer").contains("docs█"));
     s.write("Yes");

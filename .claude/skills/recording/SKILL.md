@@ -6,7 +6,8 @@ description: Record dogwatch with made-up sessions, as a before and after video 
 # Record dogwatch
 
 Everything uses the made-up sessions in `docs/demo/record.py`, which has a temporary home and stand-ins for
-`claude`, `gh` and the clipboard. Never record real sessions: the repository is public.
+`claude`, `gh` and the clipboard. `docs/demo/others.py` has the ones for OpenCode and Codex, which only
+recordings that call `add_other_tools` have. Never record real sessions: the repository is public.
 
 ```
 pip install pyte pillow

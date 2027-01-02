@@ -1,6 +1,8 @@
 //! Live sessions, read from `claude agents --json`. That command is the documented
 //! interface; the state files behind it are not stable, so they are never read here.
 
+use crate::app::Task;
+use crate::tool::Tool;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::fs;
@@ -21,6 +23,9 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Agent {
+    /// Whose agent it is. Claude Code does not say, and the other tools fill it in.
+    #[serde(skip)]
+    pub tool: Tool,
     /// Present for background sessions only; what `claude attach|logs|stop` take.
     pub id: Option<String>,
     pub session_id: Option<String>,
@@ -39,6 +44,9 @@ pub struct Agent {
     /// What it asks, when it can be answered from here. Filled in by `list` too.
     #[serde(skip)]
     pub request: Option<crate::reply::Request>,
+    /// Why it failed, if its tool says so. Claude Code has logs for that.
+    #[serde(skip)]
+    pub problem: Option<String>,
 }
 
 /// Ordered by how much the session wants your attention.
@@ -87,7 +95,9 @@ impl Agent {
 
     /// Whether some process currently has this conversation open.
     pub fn is_running(&self) -> bool {
-        self.pid.is_some()
+        // The other tools have one process for all of their agents.
+        let at_work = matches!(self.phase(), Phase::Working | Phase::NeedsInput);
+        self.pid.is_some() || self.tool != Tool::Claude && at_work
     }
 }
 
@@ -115,11 +125,13 @@ pub fn list(claude: &Path) -> Result<Vec<Agent>> {
         let own = own.canonicalize().unwrap_or(own);
         agents.retain(|a| Path::new(&a.cwd) != own);
     }
-    for a in &mut agents {
-        a.project = project(Path::new(&a.cwd)).to_string_lossy().into_owned();
-    }
+    agents.iter_mut().for_each(find_project);
     crate::reply::attach_requests(&mut agents, began);
     Ok(agents)
+}
+
+pub fn find_project(agent: &mut Agent) {
+    agent.project = project(Path::new(&agent.cwd)).to_string_lossy().into_owned();
 }
 
 /// The project a folder belongs to. All worktrees of a repository are one project. Reads the
@@ -164,6 +176,18 @@ pub fn stop_to_resume(claude: &Path, id: &str) -> Result<()> {
         thread::sleep(Duration::from_millis(100));
     }
     Ok(())
+}
+
+/// The command that starts a background agent of Claude Code.
+pub fn new_agent(claude: &Path, task: &Task) -> Command {
+    let mut command = Command::new(claude);
+    command.arg("--bg").current_dir(&task.dir);
+    if let Some(settings) = crate::reply::settings() {
+        command.args(["--settings", &settings]);
+    }
+    // After `--`, a prompt that starts with a dash is not read as an option.
+    command.args(["--", &task.prompt]);
+    command
 }
 
 /// Runs a command that starts a background agent. Returns the id of the agent.

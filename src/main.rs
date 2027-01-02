@@ -4,13 +4,18 @@ mod archive;
 mod ask;
 mod changes;
 mod clipboard;
+mod codex;
 mod everywhere;
+#[cfg(all(test, unix))]
+mod fake;
 mod history_tools;
 mod index;
+mod lend;
 mod markdown;
 mod modes;
 mod notify;
 mod open;
+mod opencode;
 mod progress;
 mod projects;
 mod prompts;
@@ -20,6 +25,7 @@ mod remove;
 mod reply;
 mod skills;
 mod theme;
+mod tool;
 mod transcript;
 mod tui;
 mod ui;
@@ -27,16 +33,19 @@ mod usage;
 mod usage_ui;
 
 use agents::Agent;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use archive::Archive;
 use clap::{Parser, Subcommand, ValueEnum};
+use codex::Codex;
 use index::Index;
+use opencode::OpenCode;
 use progress::Progress;
 use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
+use tool::{Tool, Tools};
 
-/// Watch over your Claude Code agents, live and past
+/// Watch over your Claude Code, OpenCode and Codex agents, live and past
 #[derive(Parser)]
 ///
 /// Without a command, opens the full-screen interface.
@@ -45,6 +54,12 @@ struct Cli {
     /// Claude Code executable to use
     #[arg(long, env = "DOGWATCH_CLAUDE", default_value = "claude", global = true)]
     claude: PathBuf,
+    /// OpenCode executable to use
+    #[arg(long, env = "DOGWATCH_OPENCODE", default_value = "opencode", global = true)]
+    opencode: PathBuf,
+    /// Codex executable to use
+    #[arg(long, env = "DOGWATCH_CODEX", default_value = "codex", global = true)]
+    codex: PathBuf,
     /// How the interface alerts you when a background agent needs you, finishes or fails
     #[arg(long, env = "DOGWATCH_NOTIFY", value_enum, default_value = "auto")]
     notify: notify::Channel,
@@ -123,19 +138,30 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let Some(command) = cli.command else { return tui::run(cli.claude, cli.notify, open_index) };
+    let tools = Tools {
+        claude: cli.claude,
+        opencode: OpenCode { program: cli.opencode, service: opencode::default_service() },
+        codex: Codex::new(cli.codex, codex::default_home()),
+    }
+    .only_installed();
+    let installed = tools.installed();
+    let open_index = || Ok(open_index()?.with_tools(tools.clone()).only(&installed));
+    let history = || history(open_index()?);
+    let Some(command) = cli.command else { return tui::run(tools.clone(), cli.notify, open_index) };
     let mut out = io::stdout().lock();
     match command {
         Cmd::Agents => {
-            let agents = list_agents(&cli.claude)?;
+            let agents = list_agents(&tools)?;
             if agents.is_empty() {
-                writeln!(out, "No agents. Start one with: claude --bg \"your prompt\"")?;
+                writeln!(out, "No agents. Press n in dogwatch to start one.")?;
             }
             for a in agents {
+                // Who has one tool needs no column for it.
+                let tool = if installed.len() > 1 { format!("{:<9} ", a.tool.id()) } else { String::new() };
                 let what = a.waiting_for.as_deref().unwrap_or("");
                 writeln!(
                     out,
-                    "{:<12} {:<10} {:<9} {:<30} {}  {}",
+                    "{:<12} {tool}{:<10} {:<9} {:<30} {}  {}",
                     a.phase().label(),
                     a.id.as_deref().unwrap_or("-"),
                     age(a.started_at),
@@ -160,7 +186,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Ask { question } => {
             let index = history()?;
-            let (_running, output) = ask::start(&cli.claude, &index.folder, &question.join(" "), &[])?;
+            let (_running, output) = ask::start(&tools, &index.folder, &question.join(" "), &[])?;
             // On the error stream, so that a pipe gets the answer only.
             let progress = Progress::start("Looking for an answer");
             let raw =
@@ -251,14 +277,24 @@ fn run(cli: Cli) -> Result<()> {
             writeln!(out, "{}", everywhere::describe(&settings)?)?;
         }
         Cmd::Open { id } => {
-            let agents = list_agents(&cli.claude)?;
+            let agents = list_agents(&tools)?;
             let is = |a: &&Agent| a.id.as_deref() == Some(&id);
             let cmd = match agents.iter().find(is) {
-                Some(agent) => open::attach(&cli.claude, agent)?,
+                Some(agent) if agent.tool == Tool::Claude => open::attach(&tools.claude, agent)?,
+                // Codex lists an agent in the folder where it began. The history knows where it is.
+                Some(agent) if agent.tool == Tool::OpenCode => tools.command(agent.tool, &id, &agent.cwd)?,
+                Some(agent) => {
+                    let known = history()?.by_id(&id)?;
+                    let folder = known.as_ref().map_or(agent.cwd.as_str(), |s| s.folder());
+                    tools.command(agent.tool, &id, folder)?
+                }
                 None => {
                     let index = history()?;
                     let s = index.by_any_id(&id)?.with_context(|| format!("no agent or session {id}"))?;
-                    let cmd = open::session(&cli.claude, &s, &agents)?;
+                    let cmd = match s.tool {
+                        Tool::Claude => open::session(&tools.claude, &s, &agents)?,
+                        tool => tools.command(tool, &s.id, s.folder())?,
+                    };
                     index.restore(s.row)?;
                     cmd
                 }
@@ -268,7 +304,10 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Stop { id } => {
             let progress = Progress::start(format!("Stopping {id}"));
-            agents::stop(&cli.claude, &id)?;
+            // Only Claude Code gives its agents short ids, and it says what is wrong with others.
+            let others = if id.len() > 8 { tools.list().agents } else { Vec::new() };
+            let tool = others.iter().find(|a| a.id.as_deref() == Some(&id)).map_or(Tool::Claude, |a| a.tool);
+            tools.stop(tool, &id)?;
             drop(progress);
             writeln!(out, "Stopped {id}")?;
         }
@@ -276,13 +315,20 @@ fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-fn list_agents(claude: &Path) -> Result<Vec<Agent>> {
-    let _progress = Progress::start("Looking for agents");
-    agents::list(claude)
+fn list_agents(tools: &Tools) -> Result<Vec<Agent>> {
+    let progress = Progress::start("Looking for agents");
+    let listing = tools.list();
+    drop(progress);
+    for (tool, why) in listing.failed {
+        if tool == Tool::Claude {
+            bail!(why);
+        }
+        eprintln!("dogwatch: {why}");
+    }
+    Ok(listing.agents)
 }
 
-fn history() -> Result<Index> {
-    let mut index = open_index()?;
+fn history(mut index: Index) -> Result<Index> {
     let progress = Progress::start("Reading your history");
     let read = index.refresh_with(|done, total| progress.count(done, total));
     drop(progress);
@@ -319,16 +365,16 @@ fn open_index() -> Result<Index> {
     Ok(Index::open(&index::default_path(&projects)?, &projects)?.with_archive(open_archive()?))
 }
 
-/// Replaces this process, so that Claude Code gets the terminal and its signals directly.
+/// Replaces this process, so that the tool gets the terminal and its signals directly.
 #[cfg(unix)]
 fn hand_over(mut cmd: Command) -> Result<()> {
     use std::os::unix::process::CommandExt;
-    Err(cmd.exec()).context("could not start claude")
+    Err(cmd.exec()).with_context(|| format!("could not start {}", cmd.get_program().display()))
 }
 
 #[cfg(not(unix))]
 fn hand_over(mut cmd: Command) -> Result<()> {
-    let status = cmd.status().context("could not start claude")?;
+    let status = cmd.status().with_context(|| format!("could not start {}", cmd.get_program().display()))?;
     std::process::exit(status.code().unwrap_or(1));
 }
 

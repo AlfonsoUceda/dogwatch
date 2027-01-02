@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Presses random keys, clicks, pastes and changes the window size, to find crashes and freezes.
 
-usage: random_keys.py BINARY [--seed N] [--seconds N]
+usage: random_keys.py BINARY [--seed N] [--seconds N] [--all-tools]
 
 Uses the made-up sessions of docs/demo/record.py. The same seed tries the same keys again, but
 what they hit also depends on time. Needs pyte and pillow.
@@ -32,10 +32,13 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--seconds", type=int, default=60)
+    parser.add_argument("--all-tools", action="store_true", help="with agents of OpenCode and Codex too")
     args = parser.parse_args()
     chance = random.Random(args.seed)
     with tempfile.TemporaryDirectory() as root:
         world = record.World(Path(root))
+        if args.all_tools:
+            record.add_other_agents(world)
         terminal = record.Terminal(args.binary.resolve(), world.env | {"RUST_BACKTRACE": "1"})
         # Takes the output without drawing it: pyte fails on some sizes that dogwatch must survive.
         output = bytearray()
