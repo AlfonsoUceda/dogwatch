@@ -57,8 +57,8 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `n` | Start a background agent, from a new prompt, a saved one or a skill; `tab` picks its project |
 | `m` | Move an agent to another project, with its conversation |
 | `shift+tab` | Switch an agent's permission mode, such as plan or accept edits |
-| `p` | Group the agents by project, or by state again |
-| `f` | Show the agents that finished more than a day ago, or hide them again |
+| `p` | In the list: group the agents by project, or by state again |
+| `f` | In the list: show the agents that finished more than a day ago, or hide them again |
 | `d` | Show what an agent changed; `←` and `→` step through the files |
 | `v`, `enter`, `s` | In what an agent changed: choose lines, comment on them, send all comments |
 | `o` | Open the agent's pull request in the browser |

@@ -842,13 +842,11 @@ fn agents_that_finished_long_ago_are_only_in_the_history() {
     s.press(KeyCode::Char('f'));
     let text = s.text();
     assert!(text.contains("old-b1") && text.contains("old-b2") && text.contains(" f hide 2 older"), "{text}");
-    // One that is being read can go.
     s.press(KeyCode::End);
     s.press(KeyCode::Up);
     assert_eq!(s.app.current().unwrap().key, "currency");
-    s.press(KeyCode::Enter);
     s.press(KeyCode::Char('f'));
-    assert!(!s.app.reading && !s.text().contains("old-b2"));
+    assert!(!s.text().contains("old-b2"));
     // By project as well.
     s.press(KeyCode::Char('p'));
     assert!(s.text().contains(" f show 2 older finished") && !s.text().contains("old-b1"));
@@ -858,6 +856,27 @@ fn agents_that_finished_long_ago_are_only_in_the_history() {
     s.press(KeyCode::Esc);
     // The usage still finds them.
     assert!(s.app.show("billing").unwrap() && s.app.history);
+}
+
+#[test]
+fn keys_of_the_list_do_nothing_on_the_right_side() {
+    let mut s = Screen::new(120, 30, true, true);
+    s.with_old_agents();
+    // In a conversation, and in what an agent changed.
+    for side in [KeyCode::Enter, KeyCode::Char('d')] {
+        s.press(side);
+        let before = (s.app.current().unwrap().key.clone(), s.app.diff);
+        for key in ['f', 'p'] {
+            s.press(KeyCode::Char(key));
+            assert!(s.text().contains(&format!("{key} works in the list. Press tab first.")), "{}", s.text());
+            assert!(s.app.reading && !s.app.show_older && !s.app.by_project);
+            assert_eq!((s.app.current().unwrap().key.clone(), s.app.diff), before);
+        }
+    }
+    s.press(KeyCode::Tab);
+    s.press(KeyCode::Char('f'));
+    s.press(KeyCode::Char('p'));
+    assert!(!s.app.reading && s.app.show_older && s.app.by_project);
 }
 
 #[test]

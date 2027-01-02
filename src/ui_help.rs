@@ -27,6 +27,7 @@ const AGENTS: Keys = (
         ("n", "new; tab project, / skills"),
     ],
 );
+const LIST: Keys = ("In the list", &[("p", "group by project or state"), ("f", "older finished agents")]);
 const CONVERSATION: Keys = (
     "In a conversation",
     &[
@@ -56,8 +57,6 @@ const MOVE: Keys = (
         ("enter", "read it"),
         ("esc", "back"),
         ("tab", "other side"),
-        ("p", "group by project or state"),
-        ("f", "older finished agents"),
         ("q", "quit, agents keep running"),
     ],
 );
@@ -65,9 +64,9 @@ const MOVE: Keys = (
 pub fn draw(frame: &mut Frame, top: &mut usize, below: &mut usize, area: Rect) {
     let wide = area.width >= 2 * COLUMN - 1;
     let columns: &[&[Keys]] = if wide {
-        &[&[AGENTS, CONVERSATION], &[CHANGES, FIND, MOVE]]
+        &[&[AGENTS, LIST, CHANGES], &[CONVERSATION, FIND, MOVE]]
     } else {
-        &[&[AGENTS, CONVERSATION, CHANGES, FIND, MOVE]]
+        &[&[AGENTS, LIST, CONVERSATION, CHANGES, FIND, MOVE]]
     };
     let mut columns: Vec<Vec<Line>> = columns.iter().map(|groups| column(groups)).collect();
     // The signs are below the longest column.
