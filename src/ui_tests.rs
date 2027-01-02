@@ -2503,19 +2503,13 @@ fn a_message_to_a_working_agent_waits_until_it_finishes() {
     assert!(s.view.spinning);
     assert!(matches!(s.later(60), Action::None));
 
-    // Done for a moment only: it turns out to ask something, and this is no answer to that.
+    // Done for a moment only: it turns out to ask for a permission, and this is no answer to that.
     s.first_is("done", "idle");
     assert!(matches!(s.later(0), Action::None));
-    s.first_is("blocked", "idle");
+    s.first_is("blocked", "waiting");
     assert!(matches!(s.later(60), Action::None));
-    assert!(s.text().contains("Waits until Claude has your answer"));
-    s.press(KeyCode::Char('r'));
     let text = s.text();
-    assert!(text.contains("Your answer") && !text.contains("docs█"), "{text}");
-    s.write("Yes");
-    let Action::Reply(answer, None) = s.press(KeyCode::Enter) else { panic!("did not answer") };
-    assert_eq!((answer.typed.as_str(), answer.is_reply()), ("Yes", true));
-    s.app.replied(answer, Ok(()));
+    assert!(text.contains("Waits until Claude has your answer") && text.contains("! Waiting"), "{text}");
     s.first_is("working", "busy");
     s.later(60);
 
@@ -2529,6 +2523,59 @@ fn a_message_to_a_working_agent_waits_until_it_finishes() {
     s.app.replied(answer, Ok(()));
     assert!(s.text().contains("Sent to fix-refund-rounding."));
     assert_eq!(s.app.in_line_count(), 0);
+}
+
+#[test]
+fn a_message_in_line_follows_a_question_in_words() {
+    // With the text field still open, as it is after you send.
+    let mut s = Screen::new(100, 30, true, true);
+    s.put_in_line("And the docs");
+    s.first_is("working", "busy");
+    s.app.write("refund", "Please".into());
+    s.press(KeyCode::Char('r'));
+    s.press(KeyCode::Enter);
+    assert!(s.app.chatting());
+    s.first_is("blocked", "idle");
+    assert!(matches!(s.later(0), Action::None));
+    let text = s.text();
+    assert!(text.contains("Sent in a moment.") && !text.contains("! Waiting for you"), "{text}");
+
+    // An answer that you began to type goes first.
+    s.write("Yes");
+    assert!(matches!(s.later(60), Action::None));
+    let text = s.text();
+    assert!(text.contains("Waits until Claude has your answer") && text.contains("! Waiting"), "{text}");
+    for _ in 0..3 {
+        s.press(KeyCode::Backspace);
+    }
+    s.later(0);
+    let Action::Reply(answer, None) = s.later(5) else { panic!("did not send") };
+    assert_eq!((answer.typed.as_str(), answer.is_by_itself()), ("And the docs\n\nPlease", true));
+    let text = s.text();
+    assert!(!text.contains("! Waiting for you") && !text.contains("Your answer"), "{text}");
+}
+
+#[test]
+fn a_message_in_line_can_be_changed_after_a_question_in_words() {
+    let mut s = Screen::new(100, 30, true, true);
+    s.put_in_line("And the docs");
+    s.first_is("blocked", "idle");
+    s.press(KeyCode::Char('r'));
+    let text = s.text();
+    assert!(text.contains("And the docs█") && text.contains("Your message"), "{text}");
+    s.write(" too");
+    assert!(matches!(s.press(KeyCode::Enter), Action::None));
+    s.later(0);
+    let Action::Reply(answer, None) = s.later(5) else { panic!("did not send") };
+    assert_eq!((answer.typed.as_str(), answer.is_reply()), ("And the docs too", false));
+
+    // A command that it left running would end with the message, so that waits.
+    let mut s = Screen::new(100, 30, true, true);
+    s.put_in_line("And the docs");
+    s.first_is("blocked", "busy");
+    s.later(0);
+    assert!(matches!(s.later(60), Action::None));
+    assert!(s.text().contains("Waits until Claude has your answer"), "{}", s.text());
 }
 
 #[test]
@@ -3070,8 +3117,9 @@ fn a_question_that_comes_while_you_type_is_not_answered_by_mistake() {
     s.write("y");
     s.first_is("blocked", "idle");
     let text = s.text();
-    assert!(text.contains("It needs your answer first. This waits."), "{text}");
+    assert!(text.contains("─ Your message ─"), "{text}");
     assert!(text.contains("Press esc, then r to answer it here."), "{text}");
+    // It does not go out at once, so that you can still change it.
     assert!(matches!(s.press(KeyCode::Enter), Action::None));
     assert_eq!(s.app.in_line("refund"), Some("y"));
 

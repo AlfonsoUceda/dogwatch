@@ -1910,6 +1910,9 @@ impl App {
     pub fn can_reply(&self) -> Option<&'static str> {
         let item = self.current().filter(|i| !self.is_sending(&i.key) && !self.busy.contains(&i.key))?;
         match &item.agent {
+            Some(agent) if reply::asks_in_words(agent) && self.in_line(&item.key).is_some() => {
+                Some("send message")
+            }
             Some(agent) if reply::can_answer(agent) => Some("answer"),
             Some(agent) if !reply::can_write(agent) => None,
             Some(agent) if self.in_line(&item.key).is_some() => {
@@ -1967,6 +1970,8 @@ impl App {
         // More than fits on a screen, and little enough to draw again with every key.
         let earlier = messages[messages.len().saturating_sub(20)..].to_vec();
         let name = item.name.replace('\n', " ");
+        // The message that waits is next, also after a question that the agent ended with.
+        let next = item.agent.as_ref().is_some_and(reply::asks_in_words) && self.in_line(&item.key).is_some();
         let reply = match (&item.agent, &item.session) {
             (Some(agent), _) => Reply::new(&name, agent, earlier),
             (None, Some(session)) => Ok(Reply::past(&name, session, earlier)),
@@ -1974,6 +1979,7 @@ impl App {
         };
         match reply {
             Ok(mut reply) => {
+                reply.asked &= !next;
                 let session = reply.session().to_string();
                 // Its agent was removed elsewhere, so there is no diff to show them in.
                 if reply.is_past()
