@@ -194,7 +194,7 @@ fn s_opens_one_subagent_after_the_other_and_esc_goes_back() {
     // Claude is the one who asks here.
     assert!(text.contains("claude List every caller.") && !text.contains("you    "), "{text}");
     assert!(text.contains("agent  ⠋ Grep  rounding  4s") && s.view.spinning, "{text}");
-    assert!(text.contains("s next subagent") && text.contains("esc back to Claude"), "{text}");
+    assert!(text.contains("s next subagent") && text.contains("esc back   "), "{text}");
     assert!(!text.contains("Refunds are a cent off"), "{text}");
 
     s.press(KeyCode::Char('s'));
@@ -213,6 +213,20 @@ fn s_opens_one_subagent_after_the_other_and_esc_goes_back() {
     assert!(text.contains("Refunds are a cent off") && !text.contains("›"), "{text}");
     // It started in the list, so that has the keys again.
     assert!(!s.app.reading);
+}
+
+#[test]
+fn esc_goes_back_to_the_agent_after_scrolling_too() {
+    let mut s = with_subagents();
+    s.press(KeyCode::Enter);
+    s.press(KeyCode::Char('s'));
+    look(&mut s);
+    s.press(KeyCode::Left);
+    assert!(s.app.selection.is_some());
+    assert!(matches!(s.press(KeyCode::Esc), Action::None));
+    let text = s.text();
+    assert!(text.contains("Refunds are a cent off") && !text.contains("›"), "{text}");
+    assert!(s.app.reading);
 }
 
 #[test]

@@ -1019,7 +1019,7 @@ def subagents(clip):
                ("call", 0, "c1", "Grep", {"pattern": "toBeEnabled"}), subagent="b")
     clip.happen(3, "follow its conversation")
     clip.press("s", 2.5, "go to the next one", 1)
-    clip.press(ESC, 1.5, "back to Claude", 1)
+    clip.press(ESC, 1.5, "back", 1)
     world.work(name, ("result", 0, "e0", {}), ("result", 0, "e1", {}),
                ("assistant", 0, "All eight now wait for the form. 50 runs in a row pass."))
     world.update_agent(name, state="done")
