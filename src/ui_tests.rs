@@ -1099,6 +1099,30 @@ fn shows_what_an_agent_changed() {
 }
 
 #[test]
+fn closing_the_changes_keeps_the_keys_on_their_side() {
+    let mut s = Screen::new(140, 24, true, true);
+    s.press(KeyCode::Char('d'));
+    assert!(s.app.reading && s.app.showing_changes());
+    s.press(KeyCode::Char('d'));
+    // The conversation takes their place, and the keys scroll it.
+    assert!(s.app.reading && !s.app.showing_changes());
+    let selected = s.app.selected;
+    s.press(KeyCode::Down);
+    assert_eq!(s.app.selected, selected);
+
+    // From the list, they close without leaving it.
+    s.press(KeyCode::Char('d'));
+    s.press(KeyCode::Tab);
+    s.press(KeyCode::Char('d'));
+    assert!(!s.app.reading && !s.app.showing_changes());
+
+    // `esc` still goes back to the list.
+    s.press(KeyCode::Char('d'));
+    s.press(KeyCode::Esc);
+    assert!(!s.app.reading && !s.app.showing_changes());
+}
+
+#[test]
 fn warns_when_agents_share_a_folder() {
     let mut s = Screen::new(80, 24, true, true);
     s.app.agents[1].cwd = "/home/me/code/checkout-api".into();
