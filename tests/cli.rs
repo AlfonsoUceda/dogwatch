@@ -345,6 +345,8 @@ fn goes_on_when_the_folder_it_was_started_in_is_deleted() {
 /// Codex suspends itself on ctrl+z, where Claude Code ends.
 #[test]
 fn comes_back_from_a_tool_that_suspends_itself() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
     let world = World::new();
     let id = "01a2d391-e88d-7980-b467-9590b6784bf4";
     let sessions = world.dir.path().join(".codex/sessions");
@@ -362,22 +364,43 @@ fn comes_back_from_a_tool_that_suspends_itself() {
     let (mut child, terminal) = world.interface(world.dir.path());
     let mut screen = terminal.try_clone_reader().unwrap();
     let mut keys = terminal.take_writer().unwrap();
-    let mut stop = child.clone_killer();
+    // Read to the end: on a Mac, a program only ends once all that it wrote was read.
+    let (send, parts) = mpsc::channel();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(20));
-        let _ = stop.kill();
+        let mut part = [0; 4096];
+        while let Ok(n @ 1..) = screen.read(&mut part) {
+            let _ = send.send(part[..n].to_vec());
+        }
     });
-    wait_for(&mut screen, "db-upgrade");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut stop = child.clone_killer();
+    let mut wait_for = |text: &str| {
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains(text) {
+            let Ok(part) = parts.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+                let _ = stop.kill();
+                panic!("no {text:?} in {:?}", String::from_utf8_lossy(&seen));
+            };
+            seen.extend(part);
+        }
+    };
+    wait_for("db-upgrade");
     keys.write_all(b"h").unwrap();
-    wait_for(&mut screen, "shelves");
+    wait_for("shelves");
     keys.write_all(b"c").unwrap();
-    wait_for(&mut screen, &format!("opened resume {id}"));
+    wait_for(&format!("opened resume {id}"));
     // It reads from the terminal, which only the program in front may do.
     keys.write_all(b"\n").unwrap();
     // Back in dogwatch, which asks the terminal where the cursor is.
-    wait_for(&mut screen, "\x1b[6n");
+    wait_for("\x1b[6n");
     keys.write_all(b"\x1b[1;1R").unwrap();
-    wait_for(&mut screen, "shelves");
+    wait_for("shelves");
     keys.write_all(b"q").unwrap();
-    child.wait().unwrap();
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("it still runs after q");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
