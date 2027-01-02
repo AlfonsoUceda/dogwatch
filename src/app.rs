@@ -846,7 +846,8 @@ impl App {
             self.leave_review();
         }
         self.diff = !self.diff;
-        self.reading = self.diff;
+        // Closing them shows the conversation in their place, and the keys stay where they are.
+        self.reading |= self.diff;
         self.changes_top = 0;
     }
 

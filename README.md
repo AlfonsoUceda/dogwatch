@@ -313,6 +313,7 @@ project's hooks or MCP servers.
 Press `d` on an agent to review its work: the commits on its branch since it left the main
 one, along with edits and new files that are not committed yet. The diff follows the agent
 as it works, and `tab` puts it next to the list to go from one agent to the next.
+Press `d` again to read the conversation in its place, or `esc` to go back to the list.
 
 ![The diff of an agent growing while it fixes a rounding mistake, adds a test and commits](docs/diff.gif)
 
