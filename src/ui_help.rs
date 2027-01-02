@@ -29,7 +29,13 @@ const AGENTS: Keys = (
 );
 const CONVERSATION: Keys = (
     "In a conversation",
-    &[("←→", "choose a message"), ("space", "choose several"), ("v", "choose lines"), ("y", "copy")],
+    &[
+        ("←→", "choose a message"),
+        ("space", "choose several"),
+        ("v", "choose lines"),
+        ("y", "copy"),
+        ("t", "show the tools, or hide them"),
+    ],
 );
 const CHANGES: Keys =
     ("In its changes", &[("v", "choose lines"), ("enter", "comment on them"), ("s", "send your comments")]);

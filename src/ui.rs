@@ -401,6 +401,9 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             keys.extend(app.can_reply().map(|what| ("r", what)));
             keys.push(("c", "Claude Code"));
+            if !matches!(app.selection, Some(Selection::Text { .. })) {
+                keys.push(("t", if app.show_tools { "hide tools" } else { "show tools" }));
+            }
             if app.can_switch() && app.selection.is_none() {
                 keys.push(("shift+tab", "mode"));
             }
@@ -943,6 +946,12 @@ fn conversation(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     {
         app.scroll = Some(line.saturating_sub(view.page / 3));
     }
+    if let Some((message, line, down)) = app.anchor.take() {
+        let rows = app.shown.rows_of(message);
+        if !rows.is_empty() {
+            app.scroll = Some((rows.start + line).saturating_sub(down));
+        }
+    }
     view.top = app.scroll.unwrap_or(last).min(last);
     if std::mem::take(&mut app.reveal)
         && let Some(lines) = select::wanted(app)
@@ -1182,7 +1191,12 @@ fn end(app: &App, item: &Item, width: usize, previous: Option<Role>) -> Vec<Line
         // The view draws the spinner itself in the space before the text.
         lines.push(Line::from(fit(vec![claude, Span::styled(format!("  {what}"), dim())], width)));
     } else if empty {
-        lines.push(Line::styled("No conversation to show yet.", dim()));
+        let what = match (&item.session, app.show_tools) {
+            (Some(_), false) if app.chatting() => "Only tools so far, which are hidden.",
+            (Some(_), false) => "Only tools so far. Press t to show them.",
+            _ => "No conversation to show yet.",
+        };
+        lines.push(Line::styled(what, dim()));
     }
 
     // An answer that is on its way needs nothing more from you.

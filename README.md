@@ -49,6 +49,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `r` | Answer an agent that needs you, or write to any other one or to a past session |
 | `c` | Open the conversation in Claude Code; `ctrl+z` comes back |
 | `←` `→`, `space`, `v`, `y` | In a conversation: choose a message, choose several, choose lines, copy |
+| `t` | Show what Claude did with its tools, or hide it again |
 | `/` | Search every conversation; `ctrl+n` and `ctrl+p` step through matches |
 | `h` | Show your past sessions by day; `←` and `→` go from one day to the next |
 | `a` | Ask a question about your past sessions |
@@ -135,6 +136,15 @@ a code block you copy only the code, ready to paste.
 While a conversation is on screen, dogwatch gets the mouse instead of your terminal. To select
 the way your terminal does, hold `shift`, or `option` in iTerm2 and `fn` in the Terminal app of
 macOS. Over SSH, dogwatch asks your terminal to copy, which some terminals don't allow.
+
+## Show the tools
+
+A working agent can run dozens of commands between two messages, so a conversation shows only what you
+and Claude said. Press `t` to show each tool that Claude used as well, and `t` again to hide them. What
+you are reading stays in its place, and dogwatch remembers your choice.
+
+The list always shows what each working agent is doing, and `r` shows everything that an agent asks to
+run. When a search finds something in a hidden tool, that one is shown while you are on it.
 
 ## Open Claude Code
 

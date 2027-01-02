@@ -47,6 +47,9 @@ use sent::Sent;
 /// This file exists next to the index while the agents are grouped by project.
 const BY_PROJECT: &str = "by-project";
 
+/// The same for while conversations show the tools.
+const SHOW_TOOLS: &str = "show-tools";
+
 /// How long the list keeps an agent after it finished, in milliseconds.
 const KEPT: i64 = 24 * 60 * 60 * 1000;
 
@@ -230,8 +233,9 @@ pub struct Preview {
     pub settings: Settings,
     /// Whether the messages go on to the end of the conversation.
     pub to_end: bool,
-    /// What the messages were read for: the session, the match, and the state of the index.
-    read: Option<(i64, Option<i64>, Stamp)>,
+    /// What the messages were read for: the session, the match, whether with the tools, and the
+    /// state of the index.
+    read: Option<(i64, Option<i64>, bool, Stamp)>,
 }
 
 /// One question and what came of it.
@@ -334,6 +338,8 @@ pub struct App {
     pub listed: bool,
     /// Whether the agents are grouped by project instead of by state.
     pub by_project: bool,
+    /// Whether conversations show each tool that Claude used, and not only what was said.
+    pub show_tools: bool,
     /// How many agents finished too long ago for the list. The history has them.
     pub older: usize,
     /// Whether the list has those too.
@@ -386,6 +392,9 @@ pub struct App {
     pub messages_version: u64,
     /// First visible line; `None` follows the end of the conversation.
     pub scroll: Option<usize>,
+    /// Set to make the view keep a line in its place: its message, which of the lines of that it
+    /// is, and how far down the screen it was.
+    pub anchor: Option<(i64, usize, usize)>,
     /// Set to make the view scroll to the current match.
     pub jump: bool,
     /// What is chosen in the conversation, to copy it.
@@ -436,6 +445,7 @@ fn in_short(role: Role, text: &str) -> Option<String> {
 impl App {
     pub fn new(claude: PathBuf, index: Index, home: String, launch_dir: String) -> App {
         let by_project = index.folder.join(BY_PROJECT).exists();
+        let show_tools = index.folder.join(SHOW_TOOLS).exists();
         App {
             claude,
             index,
@@ -455,6 +465,7 @@ impl App {
             selected: 0,
             listed: false,
             by_project,
+            show_tools,
             older: 0,
             show_older: false,
             history: false,
@@ -482,6 +493,7 @@ impl App {
             preview_version: 0,
             messages_version: 0,
             scroll: None,
+            anchor: None,
             jump: false,
             selection: None,
             reveal: false,
@@ -766,12 +778,12 @@ impl App {
         let row = self.current().and_then(|i| i.session.as_ref()).map(|s| s.row);
         // Asked before reading, so that what comes in between is read next time.
         let wanted = match row {
-            Some(row) => Some((row, around, self.index.stamp()?)),
+            Some(row) => Some((row, around, self.show_tools, self.index.stamp()?)),
             None => None,
         };
         if wanted.is_none() || self.preview.read != wanted {
             self.preview.messages = match row {
-                Some(row) => self.index.messages(row, around)?,
+                Some(row) => self.index.messages(row, around, self.show_tools)?,
                 None => Vec::new(),
             };
             self.preview.read = wanted;
@@ -857,6 +869,19 @@ impl App {
         let file = self.index.folder.join(BY_PROJECT);
         let _ = if self.by_project { fs::write(file, "") } else { fs::remove_file(file) };
         self.reload()
+    }
+
+    fn toggle_tools(&mut self) -> Result<()> {
+        // First, while it is known where everything is on the screen.
+        self.anchor = self.scroll.and_then(|_| self.line_to_keep());
+        self.show_tools = !self.show_tools;
+        let file = self.index.folder.join(SHOW_TOOLS);
+        let _ = if self.show_tools { fs::write(file, "") } else { fs::remove_file(file) };
+        self.pressed = None;
+        if !self.show_tools && self.chosen_ends_in_tool() {
+            self.selection = None;
+        }
+        self.load_messages()
     }
 
     fn toggle_older(&mut self) -> Result<()> {
@@ -1023,6 +1048,7 @@ impl App {
             KeyCode::Char('d') => self.toggle_changes(),
             KeyCode::Char('p') if !self.history => self.toggle_projects()?,
             KeyCode::Char('f') if !self.history => self.toggle_older()?,
+            KeyCode::Char('t') if !self.showing_changes() => self.toggle_tools()?,
             KeyCode::Right if self.showing_changes() => self.file_step = Some(1),
             KeyCode::Left if self.showing_changes() => self.file_step = Some(-1),
             KeyCode::Right if self.history && !self.reading => self.select_day(true)?,
@@ -1076,6 +1102,7 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => return Ok(self.scroll_to(0)),
             KeyCode::End | KeyCode::Char('G') => return Ok(self.scroll_to(usize::MAX)),
             KeyCode::Char('r') => self.reply(),
+            KeyCode::Char('t') => self.toggle_tools()?,
             KeyCode::BackTab => self.choose_mode(),
             KeyCode::Char('c') => return Ok(self.open()),
             KeyCode::Char('?') => self.dialog = Dialog::Help { top: 0, below: 0 },
@@ -1906,7 +1933,9 @@ impl App {
         }
         // Around a match in a long conversation, its end is not loaded.
         let end = match &item.session {
-            Some(session) if !self.preview.to_end => self.index.messages(session.row, None).ok(),
+            Some(session) if !self.preview.to_end => {
+                self.index.messages(session.row, None, self.show_tools).ok()
+            }
             _ => None,
         };
         let messages = end.as_ref().unwrap_or(&self.preview.messages);

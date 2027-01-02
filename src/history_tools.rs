@@ -151,13 +151,13 @@ fn read(index: &Index, args: &Value) -> Result<String> {
     let session = index.by_id(id)?.with_context(|| format!("no session {id}"))?;
     let (messages, start) = match (args["around"].as_i64(), args["from"].as_i64()) {
         (Some(around), _) => {
-            let messages = index.messages(session.row, Some(around))?;
+            let messages = index.messages(session.row, Some(around), true)?;
             let at = messages.iter().position(|m| m.id >= around).unwrap_or(messages.len());
             (messages, at.saturating_sub(4))
         }
         (None, from) => {
             let from = from.unwrap_or(0);
-            let messages = index.messages(session.row, Some(from))?;
+            let messages = index.messages(session.row, Some(from), true)?;
             let at = messages.iter().position(|m| m.id >= from).unwrap_or(messages.len());
             (messages, at)
         }
@@ -175,7 +175,9 @@ fn read(index: &Index, args: &Value) -> Result<String> {
         out.push_str(&next);
     }
     match messages.last() {
-        Some(last) if !index.messages(session.row, Some(last.id + 1))?.iter().any(|m| m.id > last.id) => {
+        Some(last)
+            if !index.messages(session.row, Some(last.id + 1), true)?.iter().any(|m| m.id > last.id) =>
+        {
             out.push_str("\nEnd of the session.");
         }
         Some(last) => write!(out, "\nThe session goes on. To read more, use from: {}", last.id + 1)?,

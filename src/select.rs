@@ -226,6 +226,25 @@ impl App {
         if step < 0 { said.rfind(|m| *m < id) } else { said.find(|m| *m > id) }
     }
 
+    /// The line that stays in place when the tools go or come back: the chosen message, or else the
+    /// first line on screen that is not from a tool, or the last one above.
+    pub(super) fn line_to_keep(&self) -> Option<(i64, usize, usize)> {
+        let Shown { rows, area, top, .. } = &self.shown;
+        let said = |at: &usize| rows[*at].as_ref().is_some_and(|r| !r.tool);
+        let visible = *top..(top + area.height as usize).min(rows.len());
+        let chosen = self.chosen_in_view();
+        let is_chosen = |at: &usize| said(at) && rows[*at].as_ref().map(|r| r.message) == chosen;
+        let at = visible.clone().find(is_chosen).or_else(|| visible.clone().find(said));
+        let at = at.or_else(|| (0..visible.start.min(rows.len())).rev().find(said))?;
+        rows[at].as_ref().map(|r| (r.message, r.line, at.saturating_sub(*top)))
+    }
+
+    /// Whether the chosen lines or text start or end in a tool, and not in what was said.
+    pub(super) fn chosen_ends_in_tool(&self) -> bool {
+        let is_tool = |id| self.message(id).is_some_and(|m| m.role == Role::Tool);
+        self.chosen_span().is_some_and(|(from, to)| is_tool(from.message) || is_tool(to.message))
+    }
+
     fn mark(&self) -> Option<i64> {
         match self.selection {
             Some(Selection::Messages { mark, .. }) => mark,
