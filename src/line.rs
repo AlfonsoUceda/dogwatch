@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// How long an agent has to be done. Claude Code calls it done for a moment before it notices
-/// that the agent asked something at the end.
+/// that the agent asked something at the end. It also leaves you time to change the message.
 const SETTLED: Duration = Duration::seconds(5);
 
 struct Waiting {
@@ -237,11 +237,9 @@ impl App {
         let mut next = None;
         for i in 0..self.line.waiting.len() {
             let w = &self.line.waiting[i];
-            let agent = self.agent(&w.to).filter(|a| a.phase() == Phase::Done && reply::can_take(a));
+            let agent = self.agent(&w.to).filter(|a| reply::has_finished(a) && reply::can_take(a));
             // One that you are changing is held. What you write next goes out after this one.
-            let open = matches!(&self.dialog, Dialog::Reply(reply)
-                if reply.session() == w.to && !reply.is_message());
-            let taken = open
+            let taken = self.is_answering(&w.to)
                 || w.failed.is_some()
                 || self.line.is_held(&w.to)
                 || self.is_sending(&w.to)
@@ -260,7 +258,16 @@ impl App {
             self.replied(answer, Err(e));
             return Action::None;
         }
+        // What you type from now on no longer answers the question that this one followed.
+        self.refresh_chat();
         Action::Reply(answer, None)
+    }
+
+    /// Whether you are answering an agent. An empty text field is no answer yet.
+    fn is_answering(&self, key: &str) -> bool {
+        matches!(&self.dialog, Dialog::Reply(reply) if reply.session() == key
+            && !reply.is_message()
+            && !(reply.is_open_to(key) && reply.text.trim().is_empty()))
     }
 
     /// Takes in how a message fared that was to be sent. Returns whether it was one of the line.
@@ -334,7 +341,11 @@ impl App {
 
     /// Whether an agent that finished goes on by itself, with a message that waits for it.
     pub fn goes_on(&self, agent: &Agent) -> bool {
-        self.line.get(&agent.key()).is_some_and(|w| w.failed.is_none())
+        let key = agent.key();
+        reply::has_finished(agent)
+            && self.line.get(&key).is_some_and(|w| w.failed.is_none())
+            && (!self.line.is_held(&key) || self.is_sending(&key))
+            && !self.is_answering(&key)
     }
 
     /// How many messages wait for agents.
@@ -347,12 +358,13 @@ impl App {
         let item = self.current().filter(|_| self.preview.to_end)?;
         let text = self.in_line(&item.key)?.to_string();
         let phase = item.agent.as_ref().map(Agent::phase);
+        let goes_on = item.agent.as_ref().is_some_and(|a| self.goes_on(a));
         let r = if self.chatting() { "esc, then r" } else { "r" };
         let failed = self.line.get(&item.key).and_then(|w| w.failed.as_ref());
         let why = match (failed, phase) {
             (Some(e), _) => format!("Not sent: {e}. Press {r} to try again."),
             (_, Some(Phase::Working)) => format!("Sent when Claude finishes. Press {r} to change it."),
-            (_, Some(Phase::Done)) => format!("Sent in a moment. Press {r} to change it."),
+            _ if goes_on => format!("Sent in a moment. Press {r} to change it."),
             (_, Some(Phase::NeedsInput)) => "Waits until Claude has your answer and finishes.".into(),
             _ => format!("Not sent yet. Press {r} to send it."),
         };

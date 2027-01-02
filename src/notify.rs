@@ -40,7 +40,7 @@ impl Watch {
             let before = phases.insert(agent.key(), phase);
             // A session in another terminal is one you are typing in, and Claude Code
             // alerts you there itself.
-            if phase == Phase::Done && goes_on(agent) {
+            if matches!(phase, Phase::Done | Phase::NeedsInput) && goes_on(agent) {
                 continue;
             }
             if !first && agent.id.is_some() && before != Some(phase) && verb(phase).is_some() {
@@ -227,6 +227,7 @@ mod tests {
         let mut watch = Watch::default();
         watch.update(&[agent("working")], |_| true);
         assert_eq!(watch.update(&[agent("done")], |_| true), None);
+        assert_eq!(watch.update(&[agent("blocked")], |_| true), None);
         assert!(watch.update(&[agent("failed")], |_| true).is_some());
     }
 }

@@ -67,7 +67,8 @@ pub struct View {
     /// First conversation line shown, and how many fit.
     pub top: usize,
     pub page: usize,
-    laid_out: Option<(u64, usize)>,
+    /// The version, the width, and whether the agent goes on by itself, which typing can change.
+    laid_out: Option<(u64, usize, bool)>,
     conversation: Conversation,
     /// Whether the last of these lines has a spinner.
     waiting: bool,
@@ -916,13 +917,15 @@ fn conversation(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
         above += 1;
     }
 
-    if view.laid_out != Some((app.preview_version, width)) {
+    let goes_on = app.current().and_then(|i| i.agent.as_ref()).is_some_and(|a| app.goes_on(a));
+    let made_from = Some((app.preview_version, width, goes_on));
+    if view.laid_out != made_from {
         let mut rows = std::mem::take(&mut app.shown.rows);
         view.conversation.lay_out(app, width, &mut rows);
         app.shown.rows = rows;
         app.shown.width = width;
         view.waiting = app.progress().is_some();
-        view.laid_out = Some((app.preview_version, width));
+        view.laid_out = made_from;
     }
     if let Some(pull) = app.current().and_then(|item| app.pulls.get(&item.key)) {
         // The title comes first: the list already has the status when there is little room.
@@ -1199,8 +1202,10 @@ fn end(app: &App, item: &Item, width: usize, previous: Option<Role>) -> Vec<Line
         lines.push(Line::styled(what, dim()));
     }
 
-    // An answer that is on its way needs nothing more from you.
-    if progress.is_none() && item.group == Group::NeedsYou {
+    // An answer that is on its way needs nothing more from you, and neither does one that goes out
+    // in a moment.
+    let goes_on = item.agent.as_ref().is_some_and(|a| app.goes_on(a));
+    if progress.is_none() && !goes_on && item.group == Group::NeedsYou {
         let away = item.agent.as_ref().is_some_and(|a| a.id.is_none());
         let here = item.agent.as_ref().is_some_and(crate::reply::can_answer);
         let what = match (here, away) {

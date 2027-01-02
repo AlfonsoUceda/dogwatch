@@ -333,7 +333,16 @@ esac
     answer.send(&claude, None).unwrap();
 
     // One from the line goes only to an agent that has finished.
-    for (state, free) in [("done", true), ("stopped", false), ("blocked", false), ("working", false)] {
+    for (state, free) in [
+        ("done", true),
+        ("stopped", false),
+        ("working", false),
+        // A question in its own words, one with a command still running, and a prompt.
+        ("blocked", true),
+        (r#"blocked","status":"busy"#, false),
+        (r#"blocked","status":"waiting"#, false),
+        (r#"blocked","waitingFor":"permission prompt"#, false),
+    ] {
         let now = list.replace("done", state).replace(r#""pid":1,"#, "");
         fs::write(dir.path().join("list"), now).unwrap();
         let sent = Answer::message(&agent, "go on".into()).unwrap().once_done().send(&claude, None);

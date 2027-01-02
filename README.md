@@ -104,8 +104,10 @@ the line, press `esc` once more.
 
 ![Writing to an agent that is working, adding to the message while it waits, and the message going out when the agent finishes](docs/line.gif)
 
-- **If the agent asks you something first**, your message keeps waiting, so that it is never taken as
-  the answer. To answer, press `esc` and then `r`.
+- **If the agent ends with a question in its own words**, your message goes out all the same, as in
+  Claude Code. If you start to type an answer first, that goes before it.
+- **If the agent asks for a permission or a choice**, your message keeps waiting, so that it is never
+  taken as the answer. To answer, press `esc` and then `r`.
 - **If the agent fails or you stop it**, your message stays there. Press `r` and `enter` to send it.
 - **If you quit dogwatch**, or go to Claude Code with `c`, messages wait until you are back.
 

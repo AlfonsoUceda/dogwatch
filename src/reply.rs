@@ -244,7 +244,7 @@ enum When {
     Asked,
     /// Nothing, and waiting for nothing.
     Free,
-    /// It came to the end of its work by itself.
+    /// It came to the end of its work by itself, maybe with a question in its own words.
     Done,
 }
 
@@ -276,6 +276,21 @@ pub fn can_answer(agent: &Agent) -> bool {
 /// Whether Claude Code shows a prompt that a new message would not answer.
 pub fn is_prompt(agent: &Agent) -> bool {
     agent.status.as_deref() == Some("waiting") || agent.waiting_for.is_some()
+}
+
+/// Whether an agent ended its turn with a question in its own words, which any message can follow.
+/// Never so for a permission or a question with choices, nor while a command that it left running
+/// would end with it.
+pub fn asks_in_words(agent: &Agent) -> bool {
+    can_answer(agent)
+        && agent.request.is_none()
+        && !is_prompt(agent)
+        && agent.status.as_deref() != Some("busy")
+}
+
+/// Whether an agent came to the end of its work, where the next message can follow.
+pub fn has_finished(agent: &Agent) -> bool {
+    agent.phase() == Phase::Done || asks_in_words(agent)
 }
 
 /// Whether an agent can get messages from here, now or when it has finished.
@@ -582,7 +597,7 @@ impl Answer {
         let ready = match self.when {
             When::Asked => agent.phase() != Phase::Working,
             When::Free => !matches!(agent.phase(), Phase::Working | Phase::NeedsInput),
-            When::Done => agent.phase() == Phase::Done,
+            When::Done => has_finished(agent),
         };
         if !ready || is_prompt(agent) {
             bail!(Busy);

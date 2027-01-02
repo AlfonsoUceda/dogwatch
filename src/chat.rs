@@ -57,12 +57,14 @@ impl App {
         let phase = agent.map(Agent::phase);
         let id = agent.and_then(|a| a.id.clone());
         let asks = !sending && agent.is_some_and(|a| a.request.is_none() && reply::can_answer(a));
+        let in_words = agent.is_some_and(reply::asks_in_words);
         let Dialog::Reply(reply) = &mut self.dialog else { return };
         reply.keep_up(id, asks);
         reply.waits = match phase {
             _ if !reply.is_message() => None,
             _ if sending => Some(WORKING),
             Some(Phase::Working) => Some(WORKING),
+            Some(Phase::NeedsInput) if in_words => None,
             Some(Phase::NeedsInput) => Some("It needs your answer first. This waits."),
             _ => None,
         };
