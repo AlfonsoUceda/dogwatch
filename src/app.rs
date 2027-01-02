@@ -890,8 +890,6 @@ impl App {
             return Ok(());
         }
         self.show_older = !self.show_older;
-        // What is being read can be one that goes.
-        self.reading &= self.show_older;
         self.reload()
     }
 
@@ -1046,6 +1044,10 @@ impl App {
                 (self.reading, self.diff) = (false, false);
             }
             KeyCode::Char('d') => self.toggle_changes(),
+            // These change only the list, which is not what you look at on the right side.
+            KeyCode::Char(key @ ('p' | 'f')) if self.reading && !self.history => {
+                self.say(format!("{key} works in the list. Press tab first."));
+            }
             KeyCode::Char('p') if !self.history => self.toggle_projects()?,
             KeyCode::Char('f') if !self.history => self.toggle_older()?,
             KeyCode::Char('t') if !self.showing_changes() => self.toggle_tools()?,
