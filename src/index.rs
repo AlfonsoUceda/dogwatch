@@ -686,22 +686,25 @@ impl Index {
         Ok((others, self.db.total_changes()))
     }
 
-    /// Part of a conversation: the end of it, or the part around one message.
-    pub fn messages(&self, session: i64, around: Option<i64>) -> Result<Vec<Message>> {
+    /// Part of a conversation: the end of it, or the part around one message. Without the tools,
+    /// that message still comes along if it is one.
+    pub fn messages(&self, session: i64, around: Option<i64>, tools: bool) -> Result<Vec<Message>> {
         let (upto, before) = match around {
             Some(id) => (id, 50),
             None => (i64::MAX, PREVIEW_LIMIT),
         };
         let from: i64 = self.db.query_row(
             "SELECT coalesce(min(id), 0) FROM
-             (SELECT id FROM messages WHERE session = ? AND id <= ? ORDER BY id DESC LIMIT ?)",
-            params![session, upto, before],
+             (SELECT id FROM messages WHERE session = ?1 AND id <= ?2
+              AND (?4 OR role <> 'tool' OR id = ?2) ORDER BY id DESC LIMIT ?3)",
+            params![session, upto, before, tools],
             |r| r.get(0),
         )?;
         let mut q = self.db.prepare_cached(
-            "SELECT id, role, text FROM messages WHERE session = ? AND id >= ? ORDER BY id LIMIT ?",
+            "SELECT id, role, text FROM messages WHERE session = ?1 AND id >= ?2
+             AND (?4 OR role <> 'tool' OR id = ?5) ORDER BY id LIMIT ?3",
         )?;
-        let rows = q.query_map(params![session, from, PREVIEW_LIMIT], |r| {
+        let rows = q.query_map(params![session, from, PREVIEW_LIMIT, tools, around], |r| {
             Ok(Message { id: r.get(0)?, role: Role::parse(&r.get::<_, String>(1)?), text: r.get(2)? })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -960,7 +963,7 @@ mod tests {
         index.refresh().unwrap();
         let session = index.by_id("s1").unwrap().unwrap();
         assert_eq!((session.title.as_str(), session.cwd.as_str()), ("number0", "/work/shop"));
-        let messages = index.messages(session.row, None).unwrap();
+        let messages = index.messages(session.row, None, true).unwrap();
         let wanted: Vec<String> = (0..count).map(|i| format!("number{i}")).collect();
         assert_eq!(messages.into_iter().map(|m| m.text).collect::<Vec<_>>(), wanted);
         for i in [0, BATCH - 1, BATCH, count - 1] {
@@ -1003,7 +1006,7 @@ mod tests {
 
         let s = index.by_id("s1").unwrap().unwrap();
         assert_eq!((s.title.as_str(), s.cwd.as_str()), ("Fix the checkout", "/work/shop"));
-        assert_eq!(index.messages(s.row, None).unwrap().len(), 2);
+        assert_eq!(index.messages(s.row, None, true).unwrap().len(), 2);
     }
 
     #[test]
@@ -1050,7 +1053,7 @@ mod tests {
         let matches = index.matches(row, "number120x number130x").unwrap();
         assert_eq!(matches.len(), 2);
         assert_eq!(index.hits("number120x number130x").unwrap()[&row], 2);
-        let messages = index.messages(row, Some(matches[0])).unwrap();
+        let messages = index.messages(row, Some(matches[0]), true).unwrap();
         let hit = messages.iter().find(|m| m.id == matches[0]).unwrap();
         assert_eq!(hit.text, "message number120x");
         assert_eq!(messages.last().unwrap().text, "message number199x");
@@ -1169,7 +1172,7 @@ mod tests {
         append(&file, &line("user", "resumed", 3));
         index.restore(row).unwrap();
         index.refresh().unwrap();
-        assert_eq!(index.messages(row, None).unwrap().len(), 3);
+        assert_eq!(index.messages(row, None, true).unwrap().len(), 3);
 
         // Deleting the copy forgets the session.
         fs::remove_file(&file).unwrap();

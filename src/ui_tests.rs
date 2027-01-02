@@ -79,6 +79,8 @@ impl Screen {
         app.now = now();
         app.prompts = Some(dir.path().join("data/prompts.txt"));
         app.indexing = false;
+        // Most tests are about conversations with everything in them.
+        app.show_tools = true;
         let listed = if agents { sample_agents() } else { "[]".into() };
         app.set_agents(crate::agents::parse(listed.as_bytes())).unwrap();
         let terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -3129,4 +3131,123 @@ fn the_text_field_fits_in_any_window() {
         let text = s.text();
         assert!(text.contains("end█") && text.contains("─ It is working."), "{text}");
     }
+}
+
+/// A conversation with more tools than fit on the screen between its messages.
+const BUSY: &[Turn] = &[
+    ("user", "Upgrade the payment library."),
+    ("assistant", "I will look at what uses it."),
+    ("Bash", "echo 1"),
+    ("Bash", "echo 2"),
+    ("Bash", "echo 3"),
+    ("Bash", "echo 4"),
+    ("Bash", "echo 5"),
+    ("Bash", "echo 6"),
+    ("Bash", "echo 7"),
+    ("Bash", "echo 8"),
+    ("Bash", "echo 9"),
+    ("Bash", "echo 10"),
+    ("Bash", "echo 11"),
+    ("Bash", "echo 12"),
+    ("Bash", "echo 13"),
+    ("Bash", "echo 14"),
+    ("Bash", "echo 15"),
+    ("Bash", "echo 16"),
+    ("Bash", "echo 17"),
+    ("Bash", "echo 18"),
+    ("assistant", "One\n\ntwo\n\nthree\n\nfour\n\nfive\n\nsix\n\nseven\n\neight\n\nnine\n\nten."),
+    ("Bash", "make zebra"),
+    ("assistant", "All of it is upgraded."),
+];
+
+#[test]
+fn tools_are_hidden_until_a_key_shows_them() {
+    let mut s = Screen::new(80, 24, true, true);
+    let another_start = |s: &Screen| {
+        let index = Index::open(&s._dir.path().join("i.db"), &s._dir.path().join("projects")).unwrap();
+        App::new("/no/such/claude".into(), index, String::new(), String::new()).show_tools
+    };
+    assert!(!another_start(&s));
+    s.app.show_tools = false;
+    s.app.reload().unwrap();
+    s.press(KeyCode::Enter);
+    let text = s.text();
+    assert!(!text.contains("tool   ") && text.contains("t show tools"), "{text}");
+    assert!(text.contains("claude Each line") && text.contains("claude Tests pass."), "{text}");
+
+    s.press(KeyCode::Char('t'));
+    let text = s.text();
+    assert!(text.contains("tool   Bash  cargo test refund") && text.contains("t hide tools"), "{text}");
+    assert!(another_start(&s));
+    s.press(KeyCode::Char('t'));
+    assert!(!s.text().contains("tool   ") && !another_start(&s));
+}
+
+#[test]
+fn hiding_the_tools_keeps_your_place() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.say("docs", BUSY);
+    s.app.show("docs").unwrap();
+    s.press(KeyCode::Enter);
+    let row = |s: &mut Screen, what: &str| s.text().lines().position(|l| l.contains(what));
+    // Choose the long message in the middle.
+    s.press(KeyCode::Left);
+    s.press(KeyCode::Left);
+    let before = row(&mut s, "claude One");
+    assert!(before.is_some(), "{}", s.text());
+    for _ in 0..2 {
+        s.press(KeyCode::Char('t'));
+        s.text();
+        assert!(s.app.chosen_message().unwrap().text.starts_with("One"));
+    }
+    assert_eq!(row(&mut s, "claude One"), before);
+
+    // With only tools on screen, it goes to what was said before them.
+    s.press(KeyCode::Char('g'));
+    s.app.selection = None;
+    s.app.scroll = Some(5);
+    assert!(!s.text().contains("claude "), "{}", s.text());
+    s.press(KeyCode::Char('t'));
+    assert!(s.text().contains("claude I will look at"), "{}", s.text());
+
+    // Lines of a tool cannot stay chosen without it.
+    s.press(KeyCode::Char('t'));
+    s.press(KeyCode::End);
+    s.press(KeyCode::Up);
+    s.press(KeyCode::Char('v'));
+    s.press(KeyCode::Up);
+    assert_eq!(copied(s.press(KeyCode::Char('y'))), "Bash  make zebra");
+    s.press(KeyCode::Char('t'));
+    assert!(s.app.selection.is_none());
+    s.text();
+}
+
+#[test]
+fn a_search_still_shows_what_it_found_in_a_hidden_tool() {
+    let mut s = Screen::new(80, 24, true, true);
+    s.say("docs", BUSY);
+    s.press(KeyCode::Char('t'));
+    s.press(KeyCode::Char('/'));
+    s.write("zebra");
+    let text = s.text();
+    assert!(text.contains("make zebra") && !text.contains("echo 18"), "{text}");
+    assert!(text.contains("match 1 of 1"), "{text}");
+    // In a search, t is a letter until you read the conversation.
+    s.press(KeyCode::Enter);
+    s.press(KeyCode::Char('t'));
+    assert!(s.text().contains("t hide tools") && s.text().contains("make zebra"), "{}", s.text());
+    for _ in 0..12 {
+        s.press(KeyCode::Up);
+    }
+    assert!(s.text().contains("echo 18"), "{}", s.text());
+}
+
+#[test]
+fn says_when_a_conversation_has_nothing_but_hidden_tools() {
+    let mut s = Screen::new(80, 24, false, true);
+    s.press(KeyCode::Char('h'));
+    s.say("docs", &[("Bash", "echo 1")]);
+    s.app.show("docs").unwrap();
+    s.press(KeyCode::Char('t'));
+    assert!(s.text().contains("Only tools so far. Press t to show them."), "{}", s.text());
 }

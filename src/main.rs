@@ -198,7 +198,7 @@ fn run(cli: Cli) -> Result<()> {
             let index = history()?;
             let s = index.by_any_id(&session)?.with_context(|| format!("no session {session}"))?;
             let hit = index.matches(s.row, &query.join(" "))?.first().copied();
-            for m in index.messages(s.row, hit)?.iter().filter(|m| Some(m.id) >= hit) {
+            for m in index.messages(s.row, hit, true)?.iter().filter(|m| Some(m.id) >= hit) {
                 writeln!(out, "[{}] {}\n", m.role.as_str(), m.text)?;
             }
         }
