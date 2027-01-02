@@ -201,7 +201,7 @@ pub struct Reply {
     /// Why it would wait in line now, if it would.
     pub waits: Option<&'static str>,
     /// Whether it answers what the agent asked.
-    asked: bool,
+    pub asked: bool,
     /// The agent, or `None` for a past session and for an agent in another terminal.
     id: Option<String>,
     session: String,
@@ -370,6 +370,36 @@ impl Reply {
     /// Whether what you type is a message of its own, and not an answer.
     pub fn is_message(&self) -> bool {
         matches!(self.kind, Kind::Open) && !self.asked
+    }
+
+    /// Whether it is a text field for this conversation, and not for one request.
+    pub fn is_open_to(&self, session: &str) -> bool {
+        matches!(self.kind, Kind::Open) && self.session == session
+    }
+
+    /// Gets ready for the next message after one was sent. Returns whether there can be one.
+    pub fn go_on(&mut self) -> bool {
+        if !matches!(self.kind, Kind::Open) {
+            return false;
+        }
+        self.text.clear();
+        (self.waited, self.asked) = (false, false);
+        true
+    }
+
+    /// Takes in the id of the agent, which a past session gets when it goes on, and whether the
+    /// agent asks for a text now.
+    pub fn keep_up(&mut self, id: Option<String>, asks: bool) {
+        if !matches!(self.kind, Kind::Open) {
+            return;
+        }
+        if id.is_some() {
+            self.id = id;
+        }
+        // What you typed before the question was not meant as its answer.
+        if self.text.trim().is_empty() && !self.waited {
+            self.asked = asks;
+        }
     }
 
     /// Whether letters go into the text field.

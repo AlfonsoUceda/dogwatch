@@ -238,7 +238,9 @@ impl App {
         for i in 0..self.line.waiting.len() {
             let w = &self.line.waiting[i];
             let agent = self.agent(&w.to).filter(|a| a.phase() == Phase::Done && reply::can_take(a));
-            let open = matches!(&self.dialog, Dialog::Reply(reply) if reply.session() == w.to);
+            // One that you are changing is held. What you write next goes out after this one.
+            let open = matches!(&self.dialog, Dialog::Reply(reply)
+                if reply.session() == w.to && !reply.is_message());
             let taken = open
                 || w.failed.is_some()
                 || self.line.is_held(&w.to)
@@ -345,28 +347,16 @@ impl App {
         let item = self.current().filter(|_| self.preview.to_end)?;
         let text = self.in_line(&item.key)?.to_string();
         let phase = item.agent.as_ref().map(Agent::phase);
+        let r = if self.chatting() { "esc, then r" } else { "r" };
         let failed = self.line.get(&item.key).and_then(|w| w.failed.as_ref());
         let why = match (failed, phase) {
-            (Some(e), _) => format!("Not sent: {e}. Press r to try again."),
-            (_, Some(Phase::Working)) => "Sent when Claude finishes. Press r to change it.".into(),
-            (_, Some(Phase::Done)) => "Sent in a moment. Press r to change it.".into(),
+            (Some(e), _) => format!("Not sent: {e}. Press {r} to try again."),
+            (_, Some(Phase::Working)) => format!("Sent when Claude finishes. Press {r} to change it."),
+            (_, Some(Phase::Done)) => format!("Sent in a moment. Press {r} to change it."),
             (_, Some(Phase::NeedsInput)) => "Waits until Claude has your answer and finishes.".into(),
-            _ => "Not sent yet. Press r to send it.".into(),
+            _ => format!("Not sent yet. Press {r} to send it."),
         };
         Some((Message { id: i64::MAX, role: Role::User, text }, why))
-    }
-
-    /// Lets the dialog say why what you type would wait.
-    pub(super) fn say_why_it_waits(&mut self) {
-        let Dialog::Reply(reply) = &self.dialog else { return };
-        let waits = match self.agent(reply.session()).filter(|_| reply.is_message()).map(Agent::phase) {
-            Some(Phase::Working) => Some("It is working. This waits until it is done."),
-            Some(Phase::NeedsInput) => Some("It needs your answer first. This waits."),
-            _ => None,
-        };
-        if let Dialog::Reply(reply) = &mut self.dialog {
-            reply.waits = waits;
-        }
     }
 }
 

@@ -81,28 +81,30 @@ Claude Code has no way to attach to it. You can [answer what it asks](#answer-ag
 
 ## Write to an agent
 
-While you answer, the end of the conversation stays above the question, and `↑` goes further back.
-
 `r` on an agent that is done, or on a past session, sends your next message. dogwatch continues
 the conversation as a background agent, which joins the list. An agent that is still working gets
 your message [when it finishes](#write-while-an-agent-works).
+
+The conversation stays where it is and goes on while you type, in a field below it. `↑` and `↓` scroll it.
+After you send, the field stays open for your next message, until you press `esc`.
 
 `enter` sends it. For a new line, press `ctrl+j`, or `alt+enter` in terminals that pass it on. Text that
 you paste keeps its lines. The same goes for the prompt of a new agent.
 
 Your message shows up right away, and a spinner below it turns for as long as Claude works. If
-it could not be delivered, it goes away again, and `r` brings back what you typed.
+it could not be delivered, it goes away again, and what you typed is back in the field.
 
 ### Write while an agent works
 
 Press `r` on an agent that is working and send your next message. It waits in line, below the
 conversation and below the name of the agent in the list, and goes out a few seconds after the agent
-finishes. `r` brings it back to change it, and `esc` takes it out of the line.
+finishes. What you send after it joins it. To change it, press `esc` and then `r`, and to take it out of
+the line, press `esc` once more.
 
 ![Writing to an agent that is working, adding to the message while it waits, and the message going out when the agent finishes](docs/line.gif)
 
 - **If the agent asks you something first**, your message keeps waiting, so that it is never taken as
-  the answer.
+  the answer. To answer, press `esc` and then `r`.
 - **If the agent fails or you stop it**, your message stays there. Press `r` and `enter` to send it.
 - **If you quit dogwatch**, or go to Claude Code with `c`, messages wait until you are back.
 
@@ -157,6 +159,8 @@ Press `r` on an agent that needs you:
   `n` says no, with a reason if you type one.
 - **It asks a question with choices.** Press a number, or type your own answer.
 - **It asks anything else.** Type your reply and press `enter`.
+
+What led to the question stays above it, and `↑` goes further back.
 
 ![Allowing a push, choosing an option, refusing a command with a reason and replying to a question, all from the list](docs/replies.gif)
 
@@ -482,6 +486,7 @@ script, everything stays. `dogwatch archive` prints the folder, where you can de
 | `src/markdown.rs` | Draws Claude's Markdown, and keeps track of the text it came from |
 | `src/select.rs`, `src/ui_select.rs`, `src/clipboard.rs` | Choose text in a conversation, with the keys or the mouse, and copy it |
 | `src/reply.rs`, `src/ui_reply.rs` | Answer an agent: the hook, the dialog and the delivery |
+| `src/chat.rs`, `src/ui_chat.rs` | Write to an agent below its conversation |
 | `src/everywhere.rs` | Adds the hook to your Claude Code settings, and takes it out again |
 | `src/line.rs` | Keeps the messages that wait for an agent to finish, and sends them |
 | `src/sent.rs` | Shows a message in its conversation until the transcript has it |

@@ -443,7 +443,7 @@ impl Loop {
                 terminal.draw(|frame| ui::draw(frame, &mut self.app, &mut self.view))?;
                 drawn = Some(Instant::now());
             }
-            self.take_mouse(!self.app.shown.area.is_empty())?;
+            self.take_mouse(!self.app.shown.area.is_empty() && !self.app.chatting())?;
 
             let wait = match () {
                 _ if self.app.is_dragging_outside() => 50,
