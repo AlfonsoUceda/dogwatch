@@ -11,6 +11,8 @@ past session, searchable across all your projects.
   ones still working, then the finished ones.
 - **Answer from the list.** `r` allows a command, picks an option or sends a reply, without
   opening the agent.
+- **See what runs, and for how long.** The command an agent is on, what it left in the background, and
+  each of its subagents, whose conversations open with `s`.
 - **Write while they work.** Your message waits in line, and goes out when the agent finishes.
 - **Stay in one place.** `enter` shows a conversation next to the list, and `r` continues it, so
   there is no need to go to Claude Code and back.
@@ -49,6 +51,7 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 | `r` | Answer an agent that needs you, or write to any other one or to a past session |
 | `c` | Open the conversation in Claude Code; `ctrl+z` comes back |
 | `←` `→`, `space`, `v`, `y` | In a conversation: choose a message, choose several, choose lines, copy |
+| `s` | Open the conversation of an agent's subagent, and go to the next one; `esc` goes back to Claude |
 | `t` | Show what Claude did with its tools, or hide it again |
 | `/` | Search every conversation; `ctrl+n` and `ctrl+p` step through matches |
 | `h` | Show your past sessions by day; `←` and `→` go from one day to the next |
@@ -70,8 +73,8 @@ Then run `dogwatch`. If `claude` is not on your `PATH`, point to it with
 The blue frame is around the side that the keys go to. The other side fades, except for what
 needs you.
 
-Below the name of an agent that is working is what it said or did last, as long as the whole
-list fits. When it does not fit, the lines around it say how many agents are out of sight, and
+Below the name of an agent that is working is [what it does](#what-an-agent-is-doing), or else what it
+said last, as long as the whole list fits. When it does not fit, the lines around it say how many agents are out of sight, and
 how many of those need you.
 
 `enter` works the same on agents, search results, the sources of an answer and the sessions in
@@ -92,8 +95,8 @@ After you send, the field stays open for your next message, until you press `esc
 `enter` sends it. For a new line, press `ctrl+j`, or `alt+enter` in terminals that pass it on. Text that
 you paste keeps its lines. The same goes for the prompt of a new agent.
 
-Your message shows up right away, and a spinner below it turns for as long as Claude works. If
-it could not be delivered, it goes away again, and what you typed is back in the field.
+Your message shows up right away, and a spinner below it turns for as long as Claude works, next to
+[what it does](#what-an-agent-is-doing). If it could not be delivered, it goes away again, and what you typed is back in the field.
 
 ### Write while an agent works
 
@@ -111,8 +114,30 @@ the line, press `esc` once more.
 - **If the agent fails or you stop it**, your message stays there. Press `r` and `enter` to send it.
 - **If you quit dogwatch**, or go to Claude Code with `c`, messages wait until you are back.
 
-A command that an agent left running, such as a dev server, counts as work, so your message waits for
-that too. To send it right away, stop the agent with `x` first.
+A command that an agent left running in the background, such as a dev server, holds nothing up. Once
+Claude itself has finished, your message goes out right away and the command keeps running.
+
+## What an agent is doing
+
+While an agent works, the end of its conversation says what it is busy with, and for how long:
+
+- **The tool that runs now**, such as `Running cargo test  2m 10s`, or `Thinking…` between two of them.
+- **Its subagents**, each with its task and what it does, until all of them have finished.
+- **Commands in the background**, such as a dev server.
+
+When Claude has finished and only such a command goes on, it says so, as in `Finished. Still running:
+npm run dev  12m`. The agent is then listed as finished, and stays in the list for as long as the command
+runs. Removing the agent ends the command, so `x` names it before you confirm.
+
+Press `s` to open the conversation of a subagent in place of Claude's, and again to go to the next one.
+It follows the subagent as it works, and you can scroll, copy and show the tools as in any other.
+`esc` goes back to Claude. You cannot write to a subagent, so `r` writes to Claude. The subagents that Claude
+started last can still be opened after they have finished.
+
+![Following the command of an agent, then its three subagents, opening their conversations, and the agent finishing while its server keeps running](docs/subagents.gif)
+
+This comes from what Claude Code writes down, which is a moment behind, and it does not tell thinking and
+writing apart.
 
 ## Copy from a conversation
 
@@ -182,7 +207,7 @@ Use `c` to approve a plan, allow what a subagent asks for or network access from
 being asked about a command.
 
 To deliver a typed reply, dogwatch stops the waiting agent and resumes it with your text. A
-command that the agent left running in the background, such as a dev server, ends with that.
+command that the agent left running in the background, such as a dev server, goes on.
 
 ### Answer agents that you start elsewhere
 
@@ -480,6 +505,8 @@ script, everything stays. `dogwatch archive` prints the folder, where you can de
 | - | - |
 | `src/agents.rs` | Reads live agents from `claude agents --json`, the documented interface |
 | `src/transcript.rs` | Parses `~/.claude/projects` transcripts. The format is internal to Claude Code, so only this file knows it |
+| `src/work.rs` | The part of it that follows what an agent is busy with: tools, background commands and subagents |
+| `src/subagents.rs`, `src/ui_work.rs` | Show that, and the conversation of a subagent |
 | `src/index.rs` | Keeps a SQLite full-text index, reading only what was appended |
 | `src/ask.rs` | Runs `claude -p` to answer a question, and numbers its sources |
 | `src/history_tools.rs` | The two read-only MCP tools that the answering agent gets |

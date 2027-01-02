@@ -279,13 +279,9 @@ pub fn is_prompt(agent: &Agent) -> bool {
 }
 
 /// Whether an agent ended its turn with a question in its own words, which any message can follow.
-/// Never so for a permission or a question with choices, nor while a command that it left running
-/// would end with it.
+/// Never so for a permission or a question with choices.
 pub fn asks_in_words(agent: &Agent) -> bool {
-    can_answer(agent)
-        && agent.request.is_none()
-        && !is_prompt(agent)
-        && agent.status.as_deref() != Some("busy")
+    can_answer(agent) && agent.request.is_none() && !is_prompt(agent)
 }
 
 /// Whether an agent came to the end of its work, where the next message can follow.

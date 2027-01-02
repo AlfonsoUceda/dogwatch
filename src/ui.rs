@@ -43,6 +43,8 @@ mod reply;
 mod select;
 #[path = "ui_skills.rs"]
 mod skills;
+#[path = "ui_work.rs"]
+mod work;
 
 /// Below this width the two panes do not fit side by side, so one is shown at a time.
 const NARROW: u16 = 64;
@@ -68,7 +70,8 @@ pub struct View {
     pub top: usize,
     pub page: usize,
     /// The version, the width, and whether the agent goes on by itself, which typing can change.
-    laid_out: Option<(u64, usize, bool)>,
+    /// The seconds are for how long everything has been going on.
+    laid_out: Option<(u64, usize, bool, Option<i64>)>,
     conversation: Conversation,
     /// Whether the last of these lines has a spinner.
     waiting: bool,
@@ -263,7 +266,8 @@ pub fn name_and_waiting(app: &App) -> Vec<Span<'static>> {
 
 fn header(frame: &mut Frame, app: &App, area: Rect) {
     let mut left = name_and_waiting(app);
-    let working = app.count(Phase::Working);
+    let finished = |a: &&crate::agents::Agent| a.phase() == Phase::Working && app.left_running(a).is_some();
+    let working = app.count(Phase::Working) - app.agents.iter().filter(finished).count();
     if working > 0 && app.search.is_none() && !app.asking {
         left.push(Span::styled(format!("   {working} working"), Style::new().fg(theme().working)));
     }
@@ -294,7 +298,13 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
     if let Dialog::Remove(of) = &app.dialog {
-        let question = vec![Span::styled(format!("Remove {} from the list?", of.name), attention)];
+        let agent = app.agents.iter().find(|a| a.key() == of.key);
+        let question = match agent.and_then(|a| app.left_running(a)) {
+            Some([only]) => format!("Remove {}, and end {}?", of.name, only.what.replace('\n', " ")),
+            Some(more) => format!("Remove {}, and end the {} commands it left?", of.name, more.len()),
+            None => format!("Remove {} from the list?", of.name),
+        };
+        let question = vec![Span::styled(question, attention)];
         let keys = hints(&[("y", "remove"), ("any key", "keep it")]);
         frame.render_widget(ends(question, keys, area.width as usize), area);
         return;
@@ -400,7 +410,23 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
                 Some(Selection::Text { .. }) => keys = vec![("y", "copy again"), ("esc", "let go")],
                 None => {}
             }
+            if app.subagent.is_some() {
+                if app.selection.is_none() {
+                    keys = vec![
+                        ("s", "next subagent"),
+                        ("esc", "back to Claude"),
+                        ("↑↓", "scroll"),
+                        ("t", if app.show_tools { "hide tools" } else { "show tools" }),
+                        ("←→", "message"),
+                        ("v", "lines"),
+                    ];
+                }
+                return bar(frame, &keys, area);
+            }
             keys.extend(app.can_reply().map(|what| ("r", what)));
+            if app.has_subagents() && app.selection.is_none() {
+                keys.push(("s", "subagents"));
+            }
             keys.push(("c", "Claude Code"));
             if !matches!(app.selection, Some(Selection::Text { .. })) {
                 keys.push(("t", if app.show_tools { "hide tools" } else { "show tools" }));
@@ -459,6 +485,9 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             ];
             if app.current().is_some_and(|i| app.pulls.contains_key(&i.key)) {
                 keys.insert(3, ("o", "browser"));
+            }
+            if app.has_subagents() {
+                keys.insert(2, ("s", "subagents"));
             }
             if app.can_reply().is_none() {
                 keys.remove(1);
@@ -733,7 +762,9 @@ fn list(frame: &mut Frame, app: &App, view: &mut View, area: Rect) {
         };
         if let (None, Some(step)) = (&detail, &item.step) {
             let mut second = vec![bar.clone(), Span::raw("   ")];
-            second.extend(ends(vec![Span::styled(step.clone(), faint)], vec![], inner).spans);
+            let since = step.since.map(|at| format!("  {}", app.since(at))).unwrap_or_default();
+            let what = fit_text(&step.what.replace('\n', " "), inner.saturating_sub(since.width()));
+            second.extend(ends(vec![Span::styled(what + &since, faint)], vec![], inner).spans);
             second.push(Span::raw(" "));
             steps.push(rows.len() + lines.len());
             lines.push(Line::from(second));
@@ -894,8 +925,13 @@ fn conversation(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     } else {
         Span::styled(item.agent.as_ref().map(|a| a.kind.clone()).unwrap_or_default(), dim())
     };
-    let title = Span::styled(item.name.replace('\n', " "), bold(plain()));
-    frame.render_widget(ends(vec![title], vec![corner], width), Rect { height: 1, ..area });
+    let mut title = vec![Span::styled(item.name.replace('\n', " "), bold(plain()))];
+    let corner = if app.subagent.is_some() { Span::raw("") } else { corner };
+    if let Some(opened) = &app.subagent {
+        title.push(Span::styled(" › ", dim()));
+        title.push(Span::styled(opened.of.task.replace('\n', " "), bold(plain())));
+    }
+    frame.render_widget(ends(title, vec![corner], width), Rect { height: 1, ..area });
 
     let mut facts = vec![app.short_path(&item.cwd)];
     // Claude Code says HEAD when the folder is on no branch.
@@ -905,6 +941,9 @@ fn conversation(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
         facts.push(format!("started {}", app.started(agent.started_at)));
     } else if let Some(s) = &item.session {
         facts.push(app.started(s.updated_at));
+    }
+    if let Some(opened) = &app.subagent {
+        facts = work::facts(opened, app.now.timestamp_millis());
     }
     let facts = fit(vec![Span::styled(facts.join(" · "), dim())], width);
     frame.render_widget(Line::from(facts), Rect { y: area.y + 1, height: 1, ..area });
@@ -918,7 +957,9 @@ fn conversation(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     }
 
     let goes_on = app.current().and_then(|i| i.agent.as_ref()).is_some_and(|a| app.goes_on(a));
-    let made_from = Some((app.preview_version, width, goes_on));
+    let counts = app.progress().is_some() || app.left_here().is_some();
+    let second = counts.then(|| app.now.timestamp());
+    let made_from = Some((app.preview_version, width, goes_on, second));
     if view.laid_out != made_from {
         let mut rows = std::mem::take(&mut app.shown.rows);
         view.conversation.lay_out(app, width, &mut rows);
@@ -927,7 +968,9 @@ fn conversation(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
         view.waiting = app.progress().is_some();
         view.laid_out = made_from;
     }
-    if let Some(pull) = app.current().and_then(|item| app.pulls.get(&item.key)) {
+    if let Some(pull) =
+        app.current().filter(|_| app.subagent.is_none()).and_then(|item| app.pulls.get(&item.key))
+    {
         // The title comes first: the list already has the status when there is little room.
         let row = vec![
             Span::styled(format!("#{} ", pull.number), pull_style(pull)),
@@ -1098,12 +1141,12 @@ impl Conversation {
             self.length = rows.len();
             self.made_from = Some(made_from);
         }
-        self.end = match app.current() {
+        (self.end, self.below_progress) = match app.current() {
             Some(item) => end(app, item, width, self.blocks.last().map(|b| b.role)),
-            None => Vec::new(),
+            None => Default::default(),
         };
         let next = app.next_here().map(|(m, why)| next(&m, &why, width)).unwrap_or_default();
-        self.below_progress = next.len();
+        self.below_progress += next.len();
         self.end.extend(next);
         // These show nothing of a message that could be chosen.
         rows.resize(self.length + self.end.len(), None);
@@ -1142,7 +1185,13 @@ impl Conversation {
             let lines = self.drawn.entry(row.message).or_insert_with(|| {
                 let m = app.preview.messages.iter().find(|m| m.id == row.message);
                 let laid = m.map(|m| message(m, app.query(), app.shown.width)).unwrap_or_default();
-                laid.into_iter().map(|l| l.line).collect()
+                let mut lines: Vec<Line> = laid.into_iter().map(|l| l.line).collect();
+                if app.subagent.is_some()
+                    && let (Some(m), Some(name)) = (m, lines.first_mut().and_then(|l| l.spans.first_mut()))
+                {
+                    work::name_speaker(m.role, name);
+                }
+                lines
             });
             lines.get(row.line).cloned().unwrap_or_default()
         });
@@ -1172,8 +1221,9 @@ fn next(m: &Message, why: &str, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// What is below the messages, of which the last one is from `previous`.
-fn end(app: &App, item: &Item, width: usize, previous: Option<Role>) -> Vec<Line<'static>> {
+/// What is below the messages, of which the last one is from `previous`. Also returns how many of
+/// the lines come after the one with the spinner.
+fn end(app: &App, item: &Item, width: usize, previous: Option<Role>) -> (Vec<Line<'static>>, usize) {
     let t = theme();
     let mut lines: Vec<Line> = Vec::new();
     // It has no place in the transcript yet, so it cannot be chosen.
@@ -1186,13 +1236,16 @@ fn end(app: &App, item: &Item, width: usize, previous: Option<Role>) -> Vec<Line
     }
     let empty = previous.is_none() && lines.is_empty();
     let progress = app.progress();
-    if let Some(what) = progress {
+    let mut spinner = 0;
+    if progress.is_some() || app.left_here().is_some() {
         if !empty {
             lines.push(Line::default());
         }
-        let claude = Span::styled(format!("{:<SPEAKER$}", "claude"), bold(Style::new().fg(t.done)));
-        // The view draws the spinner itself in the space before the text.
-        lines.push(Line::from(fit(vec![claude, Span::styled(format!("  {what}"), dim())], width)));
+        spinner = lines.len();
+        lines.extend(work::lines(app, progress, width));
+    } else if empty && app.subagent.is_some() {
+        let read = app.is_subagent_read();
+        lines.push(Line::styled(if read { "No conversation to show yet." } else { "Reading it…" }, dim()));
     } else if empty {
         let what = match (&item.session, app.show_tools) {
             (Some(_), false) if app.chatting() => "Only tools so far, which are hidden.",
@@ -1205,7 +1258,7 @@ fn end(app: &App, item: &Item, width: usize, previous: Option<Role>) -> Vec<Line
     // An answer that is on its way needs nothing more from you, and neither does one that goes out
     // in a moment.
     let goes_on = item.agent.as_ref().is_some_and(|a| app.goes_on(a));
-    if progress.is_none() && !goes_on && item.group == Group::NeedsYou {
+    if (progress.is_none() || app.subagent.is_some()) && !goes_on && item.group == Group::NeedsYou {
         let away = item.agent.as_ref().is_some_and(|a| a.id.is_none());
         let here = item.agent.as_ref().is_some_and(crate::reply::can_answer);
         let what = match (here, away) {
@@ -1242,7 +1295,8 @@ fn end(app: &App, item: &Item, width: usize, previous: Option<Role>) -> Vec<Line
             lines.push(filled("Press r to tell it what to do.", width, boxed));
         }
     }
-    lines
+    let below = lines.len().saturating_sub(spinner + 1);
+    (lines, below)
 }
 
 /// The lines of a message, each with the bytes of the message that it shows.

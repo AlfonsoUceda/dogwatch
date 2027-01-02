@@ -24,6 +24,7 @@ const AGENTS: Keys = (
         ("x", "stop it, or remove it after"),
         ("m", "move it to another project"),
         ("shift+tab", "its permission mode"),
+        ("s", "its subagents, one by one"),
         ("n", "new; tab project, / skills"),
     ],
 );

@@ -7,6 +7,9 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+#[path = "work.rs"]
+pub mod work;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     User,
@@ -85,6 +88,11 @@ impl std::ops::AddAssign for Tokens {
 }
 
 pub fn parse_line(line: &str) -> Option<Entry> {
+    parse(line, false)
+}
+
+/// Reads a line of a session, or of the transcript that a subagent has for itself.
+fn parse(line: &str, of_subagent: bool) -> Option<Entry> {
     let v: Value = serde_json::from_str(line).ok()?;
     let kind = v["type"].as_str()?;
     let text = |key: &str| v[key].as_str().filter(|s| !s.is_empty()).map(str::to_string);
@@ -106,7 +114,7 @@ pub fn parse_line(line: &str) -> Option<Entry> {
         .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
         .map(|t| t.timestamp_millis());
     let usage = usage(&v["message"]);
-    if v["isSidechain"] == true {
+    if v["isSidechain"] == true && !of_subagent {
         // The words of a subagent are left out, but its tokens count.
         return usage.map(|u| Entry { at, usage: Some(u), ..Default::default() });
     }
@@ -274,7 +282,7 @@ fn usage(message: &Value) -> Option<Usage> {
 
 /// Text Claude Code adds to the user's turn by itself, such as slash command output.
 fn is_injected(text: &str) -> bool {
-    ["<command-", "<local-command-", "<system-reminder>", "<task-notification>"]
+    ["<command-", "<local-command-", "<system-reminder>", "<task-notification>", "[SYSTEM NOTIFICATION"]
         .iter()
         .any(|p| text.starts_with(p))
 }

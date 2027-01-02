@@ -147,7 +147,7 @@ fn an_agent_that_works_or_shares_its_folder_is_kept() {
     let other = r#"{"id":"b2","cwd":"ROOT/shop/.claude/worktrees/brave-fox/src","state":"done"}"#;
     stub.list(&format!("{DONE},{other}"));
     assert!(stub.error(discard(&stub.claude, "a1", &loss)).contains("another agent"));
-    stub.list(&DONE.replace("}", r#","status":"busy"}"#));
+    stub.list(&DONE.replace(r#""state":"done""#, r#""state":"working","status":"busy""#));
     assert!(stub.error(remove(&stub.claude, "a1", Some(&stub.transcript))).contains("working again"));
     assert!(stub.error(discard(&stub.claude, "a1", &loss)).contains("working again"));
     stub.list("");

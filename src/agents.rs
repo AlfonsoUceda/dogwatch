@@ -71,8 +71,9 @@ impl Agent {
             (Some("failed"), _) => Phase::Failed,
             (Some("stopped"), _) => Phase::Stopped,
             (Some("blocked"), _) | (_, Some("waiting")) => Phase::NeedsInput,
-            (_, Some("busy")) => Phase::Working,
+            // Also while a command that it left in the background keeps its process busy.
             (Some("done"), _) => Phase::Done,
+            (_, Some("busy")) => Phase::Working,
             (_, Some("idle")) => Phase::Idle,
             (Some("working"), _) => Phase::Working,
             _ => Phase::Idle,
@@ -333,9 +334,10 @@ mod tests {
     }
 
     #[test]
-    fn replied_to_session_counts_as_working() {
+    fn an_agent_is_done_when_only_a_command_in_the_background_goes_on() {
+        // As Claude Code 2.1.358 lists it. Its next turn makes it "working" again.
         let a = Agent { state: Some("done".into()), status: Some("busy".into()), ..Default::default() };
-        assert_eq!(a.phase(), Phase::Working);
+        assert_eq!(a.phase(), Phase::Done);
     }
 
     #[test]

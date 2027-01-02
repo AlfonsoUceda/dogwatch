@@ -382,6 +382,34 @@ done
         agent = self.agents[name]
         self.say(agent["sessionId"], messages, agent["cwd"], "main", time.time())
 
+    def work(self, name, *lines, subagent=None):
+        """Tools as Claude Code writes them down, with what shows that one runs or has ended. Each line is
+        (kind, seconds ago, ...): a `call` has an id, a tool and its input, a `result` has an id and facts."""
+        session = self.agents[name]["sessionId"]
+        for kind, ago, *about in lines:
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - ago))
+            line = {"timestamp": stamp, "cwd": self.agents[name]["cwd"], "isSidechain": bool(subagent)}
+            if kind == "call":
+                call, tool, tool_input = about
+                block = {"type": "tool_use", "id": call, "name": tool, "input": tool_input}
+                line |= {"type": "assistant", "message": {
+                    "id": f"{session}-{call[0]}", "stop_reason": "tool_use", "content": [block]}}
+            elif kind == "result":
+                call, facts = about
+                block = {"type": "tool_result", "tool_use_id": call, "content": "ok"}
+                line |= {"type": "user", "toolUseResult": facts, "message": {"content": [block]}}
+            else:
+                end = {"stop_reason": "end_turn", "id": f"{session}-{about[0]}"} if kind == "assistant" else {}
+                line |= {"type": kind, "message": {"content": [{"type": "text", "text": about[0]}]} | end}
+            file = f"{session}/subagents/agent-{subagent}" if subagent else session
+            self.append(file, [line])
+
+    def add_subagent(self, name, subagent, call, *lines):
+        session = self.agents[name]["sessionId"]
+        about = self.projects / session / "subagents" / f"agent-{subagent}.meta.json"
+        about.write_text(json.dumps({"toolUseId": call}))
+        self.work(name, *lines, subagent=subagent)
+
     def update_pull(self, number, title, state="OPEN", check=None):
         """`check` is how the only check ended, or None while it runs."""
         run = {"name": "test", "status": "COMPLETED" if check else "IN_PROGRESS", "conclusion": check or ""}
@@ -958,6 +986,46 @@ def line(clip):
     clip.happen(3, "it goes straight on with that")
 
 
+def subagents(clip):
+    world, name = clip.world, "flaky-login-test"
+    server = {"command": "npm run dev", "run_in_background": True}
+    world.work(name, ("call", 250, "a1", "Bash", server), ("result", 250, "a1", {"backgroundTaskId": "dev"}),
+               ("call", 65, "b1", "Bash", {"command": "npx playwright test login"}))
+    clip.press(DOWN, 0.3, "go to an agent that is working")
+    clip.press(DOWN, 0.3)
+    clip.press(DOWN, 0.5, settle=1.5)
+    clip.note = "see what it runs, and for how long"
+    clip.hold(1)
+    for _ in range(2):
+        clip.terminal.wait(1)
+        clip.hold(1)
+    tasks = [("b", "Find tests that click early"), ("c", "Check the signup form"), ("d", "Read the test reports")]
+    world.work(name, ("result", 0, "b1", {}),
+               *(("call", 0, f"e{i}", "Agent", {"description": task, "subagent_type": "Explore"})
+                 for i, (_, task) in enumerate(tasks)))
+    world.add_subagent(name, "b", "e0", ("user", 0, "Find every test that clicks before the form is ready."),
+                       ("call", 0, "a1", "Grep", {"pattern": "click("}))
+    world.add_subagent(name, "c", "e1", ("user", 0, "Does the signup form have the same problem?"),
+                       ("call", 0, "a1", "Read", {"file_path": "src/auth/signup.tsx"}))
+    world.add_subagent(name, "d", "e2", ("user", 0, "Which tests failed in the last 20 runs?"),
+                       ("call", 0, "a1", "Bash", {"command": "ls reports/"}))
+    clip.happen(3, "its subagents, with what each one does", 3.5)
+    world.work(name, ("result", 0, "e2", {}))
+    world.work(name, ("result", 0, "a1", {}), ("assistant", 0, "Six tests click before the form is ready."),
+               ("call", 0, "b1", "Read", {"file_path": "tests/cart.spec.ts"}), subagent="b")
+    clip.happen(2.5, "one has finished")
+    clip.press("s", 3, "open the first one", 1)
+    world.work(name, ("result", 0, "b1", {}), ("assistant", 0, "The cart has it too. That makes seven."),
+               ("call", 0, "c1", "Grep", {"pattern": "toBeEnabled"}), subagent="b")
+    clip.happen(3, "follow its conversation")
+    clip.press("s", 2.5, "go to the next one", 1)
+    clip.press(ESC, 1.5, "back to Claude", 1)
+    world.work(name, ("result", 0, "e0", {}), ("result", 0, "e1", {}),
+               ("assistant", 0, "All eight now wait for the form. 50 runs in a row pass."))
+    world.update_agent(name, state="done")
+    clip.happen(4, "it has finished, and its server is still running", 4)
+
+
 def history(clip):
     clip.hold(1)
     clip.press("h", 1.5, "your past sessions, by day")
@@ -1043,7 +1111,8 @@ def main():
     args = parser.parse_args()
     scenes = {"copy": copy, "demo": tour, "diff": diff, "folders": folders, "history": history, "line": line,
               "modes": modes, "move": move,
-              "projects": projects, "prompts": prompts, "pulls": pulls, "replies": replies, "review": review, "skills": skills, "search": search, "usage": usage}
+              "projects": projects, "prompts": prompts, "pulls": pulls, "replies": replies, "review": review, "skills": skills, "search": search,
+              "subagents": subagents, "usage": usage}
     with ProcessPoolExecutor() as pool:
         films = [pool.submit(film, name, scene, args.binary.resolve(), Painter(args.fonts, 22), args.out)
                  for name, scene in scenes.items() if not args.only or name in args.only]

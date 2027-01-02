@@ -337,9 +337,12 @@ esac
         ("done", true),
         ("stopped", false),
         ("working", false),
-        // A question in its own words, one with a command still running, and a prompt.
+        // A question in its own words, and a prompt.
         ("blocked", true),
-        (r#"blocked","status":"busy"#, false),
+        // A command that it left running goes on after the message.
+        (r#"blocked","status":"busy"#, true),
+        (r#"done","status":"busy"#, true),
+        (r#"working","status":"busy"#, false),
         (r#"blocked","status":"waiting"#, false),
         (r#"blocked","waitingFor":"permission prompt"#, false),
     ] {
