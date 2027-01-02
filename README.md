@@ -314,6 +314,9 @@ whole line as a prompt.
 
 ![Picking the fix-issue skill of a project from the list, adding an issue number and starting the agent](docs/skills.gif)
 
+The same list opens when a message to an agent or to a past session starts with `/`, with the skills
+of its project. There `tab` picks one too.
+
 The list comes from Claude Code, without using any tokens. Skills of plugins that only a project
 turns on can be missing from it, but work if you type their full name. Looking at the list runs none of the
 project's hooks or MCP servers.

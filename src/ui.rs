@@ -342,7 +342,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             keys.extend([("tab", "project"), ("esc", "cancel")]);
             hints(&keys)
         }
-        (Dialog::Reply(reply), _) if app.chatting() => chat::keys(reply),
+        (Dialog::Reply(reply), _) if app.chatting() => chat::keys(reply, !app.suggested().is_empty()),
         (Dialog::Reply(reply), _) => reply::keys(reply),
         (Dialog::Discard { of, loss }, _) => {
             let mut keys = vec![("ctrl+x", "delete for good"), ("any other key", "keep it")];

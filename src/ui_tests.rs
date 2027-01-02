@@ -3133,6 +3133,80 @@ fn the_text_field_fits_in_any_window() {
     }
 }
 
+#[test]
+fn a_message_can_start_with_a_skill() {
+    let skill = |name: &str, hint: &str| crate::skills::Skill {
+        name: name.into(),
+        description: format!("About {name}"),
+        argument_hint: hint.into(),
+        ..Default::default()
+    };
+    let skills = vec![skill("deploy", ""), skill("fix-issue", "[issue]"), skill("fix-tests", "")];
+    let mut s = chat_with_first("working", "busy");
+    assert_eq!(s.app.wanted_skills(), None);
+    s.write("/");
+    assert!(s.text().contains("Looking for skills"), "{}", s.text());
+    // Those of the agent's folder, not of the one that dogwatch started in.
+    let folder = s.app.wanted_skills().unwrap();
+    assert_eq!(folder, s.app.current().unwrap().cwd);
+    s.app.set_skills(folder, Ok(skills.clone()));
+    s.write("fi");
+    let text = s.text();
+    let rows: Vec<&str> = text.lines().collect();
+    assert!(rows[24].contains("─ It is working."), "{text}");
+    assert!(rows[25].contains("▌ /fix-issue  About fix-issue"), "{text}");
+    assert!(rows[26].contains("  /fix-tests") && rows[27].contains("› /fi█"), "{text}");
+    assert!(text.contains("enter pick") && text.contains("↑↓ skills"), "{text}");
+
+    // The arrows go through the skills, and the conversation stays.
+    let top = s.app.scroll;
+    s.press(KeyCode::Down);
+    assert!(s.text().contains("▌ /fix-tests") && s.app.scroll == top, "{}", s.text());
+    s.press(KeyCode::Up);
+    assert!(matches!(s.press(KeyCode::Enter), Action::None));
+    let text = s.text();
+    assert!(text.contains("› /fix-issue █") && text.contains(" [issue] About fix-issue"), "{text}");
+    assert!(text.contains("enter send when it finishes") && text.contains("↑↓ scroll"), "{text}");
+    s.write("42");
+    s.press(KeyCode::Enter);
+    assert_eq!(s.app.in_line("refund"), Some("/fix-issue 42"));
+
+    // A name typed in full is sent at once, and so is something that is no skill.
+    for typed in ["/deploy", "/etc/hosts is wrong"] {
+        let mut s = chat_with_first("done", "idle");
+        s.write(typed);
+        s.app.set_skills(s.app.wanted_skills().unwrap(), Ok(skills.clone()));
+        let Action::Reply(answer, None) = s.press(KeyCode::Enter) else { panic!("did not send") };
+        assert_eq!(answer.typed, typed);
+    }
+    let mut s = chat_with_first("done", "idle");
+    s.write("/dep");
+    s.app.set_skills(s.app.wanted_skills().unwrap(), Ok(skills));
+    s.press(KeyCode::Tab);
+    assert!(s.text().contains("› /deploy █"), "{}", s.text());
+}
+
+#[test]
+fn many_skills_fit_above_the_text_field() {
+    for (width, height) in [(30, 8), (40, 9), (60, 14), (100, 30)] {
+        let mut s = chat_with_first("working", "busy");
+        s.terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        s.write("/");
+        let skills = (1..=40).map(|n| crate::skills::Skill {
+            name: format!("skill-{n}"),
+            description: "long ".repeat(50),
+            ..Default::default()
+        });
+        s.app.set_skills(s.app.wanted_skills().unwrap(), Ok(skills.collect()));
+        for _ in 0..45 {
+            s.press(KeyCode::Down);
+        }
+        let text = s.text();
+        assert!(text.contains("▌ /skill-40") && text.contains("› /█"), "{text}");
+        assert!(text.contains("─ It is working."), "{text}");
+    }
+}
+
 /// A conversation with more tools than fit on the screen between its messages.
 const BUSY: &[Turn] = &[
     ("user", "Upgrade the payment library."),
