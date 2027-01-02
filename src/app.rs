@@ -953,7 +953,10 @@ impl App {
                 *skill = 0;
                 Some(prompt)
             }
-            Dialog::Reply(reply) if reply.typing() => Some(&mut reply.text),
+            Dialog::Reply(reply) if reply.typing() => {
+                reply.skill = 0;
+                Some(&mut reply.text)
+            }
             Dialog::Comment { comment, .. } => Some(&mut comment.text),
             _ => None,
         }
@@ -1235,8 +1238,19 @@ impl App {
 
     /// The folder whose skills the screen needs, for the event loop to read them.
     pub fn wanted_skills(&self) -> Option<String> {
-        let Dialog::NewAgent { prompt, dir, .. } = &self.dialog else { return None };
-        prompt.starts_with('/').then(|| dir.clone())
+        let folder = match &self.dialog {
+            Dialog::NewAgent { dir, .. } => dir,
+            _ => &self.chat()?.folder,
+        };
+        self.skill_field()?.0.starts_with('/').then(|| folder.clone())
+    }
+
+    /// The text that can start with a skill, and the position among the suggested ones.
+    pub fn skill_field(&self) -> Option<(&str, usize)> {
+        match &self.dialog {
+            Dialog::NewAgent { prompt, skill, .. } => Some((prompt, *skill)),
+            _ => self.chat().map(|reply| (reply.text.as_str(), reply.skill)),
+        }
     }
 
     /// The projects to pick from: the folder chosen now, if any, the project of what is selected in the
@@ -1382,17 +1396,19 @@ impl App {
         self.skills = Some((folder, result));
     }
 
-    /// The skills for the new agent, once they have been read.
+    /// The skills for the new agent or the conversation, once they have been read.
     pub fn skills(&self) -> Option<&Result<Vec<Skill>, String>> {
         let folder = self.wanted_skills()?;
         self.skills.as_ref().filter(|(of, _)| *of == folder).map(|(_, result)| result)
     }
 
-    /// The skills that fit what is typed. Empty unless the prompt is the start of a skill's name.
+    /// The skills that fit what is typed. Empty unless the text is the start of a skill's name.
     pub fn suggested(&self) -> Vec<&Skill> {
-        let Dialog::NewAgent { prompt, saved, .. } = &self.dialog else { return Vec::new() };
-        match (skills::typing(prompt), self.skills()) {
-            (Some(typed), Some(Ok(all))) if chosen(saved, prompt).is_none() => skills::matching(all, typed),
+        let Some((text, _)) = self.skill_field() else { return Vec::new() };
+        let is_saved =
+            matches!(&self.dialog, Dialog::NewAgent { saved, .. } if chosen(saved, text).is_some());
+        match (skills::typing(text), self.skills()) {
+            (Some(typed), Some(Ok(all))) if !is_saved => skills::matching(all, typed),
             _ => Vec::new(),
         }
     }
@@ -1400,16 +1416,20 @@ impl App {
     /// Keys that go through the suggested skills. Returns whether the key was one.
     fn skill_key(&mut self, code: KeyCode) -> bool {
         let names: Vec<String> = self.suggested().iter().map(|s| format!("/{}", s.name)).collect();
-        let Dialog::NewAgent { prompt, skill, .. } = &mut self.dialog else { return false };
+        let chatting = self.chatting();
+        let (text, skill) = match &mut self.dialog {
+            Dialog::NewAgent { prompt, skill, .. } => (prompt, skill),
+            Dialog::Reply(reply) if chatting => (&mut reply.text, &mut reply.skill),
+            _ => return false,
+        };
         let Some(last) = names.len().checked_sub(1) else { return false };
+        let name = &names[(*skill).min(last)];
         match code {
             KeyCode::Down => *skill = (*skill + 1).min(last),
             KeyCode::Up => *skill = skill.saturating_sub(1),
-            // A name that is complete starts the agent.
-            KeyCode::Enter if names[(*skill).min(last)] != *prompt => {
-                *prompt = format!("{} ", names[(*skill).min(last)]);
-                *skill = 0;
-            }
+            // Tab picks the project of a new agent. A name that is complete is sent by enter.
+            KeyCode::Tab if chatting => (*text, *skill) = (format!("{name} "), 0),
+            KeyCode::Enter if name != text => (*text, *skill) = (format!("{name} "), 0),
             _ => return false,
         }
         true
@@ -1422,6 +1442,9 @@ impl App {
         let found = self.found_projects();
         if self.chatting() && self.scrolls_chat(code) {
             return Action::None;
+        }
+        if let Dialog::Reply(reply) = &mut self.dialog {
+            reply.skill = 0;
         }
         match &mut self.dialog {
             Dialog::Stop { id, key, .. } => {

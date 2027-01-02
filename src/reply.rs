@@ -196,6 +196,10 @@ pub struct Reply {
     pub kind: Kind,
     pub request: Option<Request>,
     pub text: String,
+    /// Position among the suggested skills.
+    pub skill: usize,
+    /// Where the conversation goes on, whose skills it can use.
+    pub folder: String,
     /// Whether the text waited in line before this opened.
     pub waited: bool,
     /// Why it would wait in line now, if it would.
@@ -321,6 +325,8 @@ impl Reply {
             kind,
             request,
             text: String::new(),
+            skill: 0,
+            folder: agent.cwd.clone(),
             waited: false,
             waits: None,
             asked,
@@ -343,6 +349,8 @@ impl Reply {
             kind: Kind::Open,
             request: None,
             text: String::new(),
+            skill: 0,
+            folder: session.folder().to_string(),
             waited: false,
             waits: None,
             asked: false,
