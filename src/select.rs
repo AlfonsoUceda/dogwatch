@@ -456,7 +456,7 @@ impl App {
         }
     }
 
-    fn scroll_by(&mut self, lines: isize) {
+    pub(super) fn scroll_by(&mut self, lines: isize) {
         let last = self.shown.rows.len().saturating_sub(self.shown.area.height.into());
         // Changed here too, because more of the mouse can arrive before the next drawing.
         self.shown.top = self.shown.top.saturating_add_signed(lines).min(last);

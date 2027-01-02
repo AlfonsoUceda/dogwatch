@@ -28,6 +28,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
+#[path = "chat.rs"]
+mod chat;
 #[path = "line.rs"]
 pub mod line;
 #[path = "review.rs"]
@@ -519,7 +521,6 @@ impl App {
             Ok(agents) => {
                 self.agents = agents;
                 self.agents_error = None;
-                self.say_why_it_waits();
                 let new = self.agents.iter().find(|a| a.id.is_some() && a.id == self.awaited);
                 if let Some(key) = new.map(Agent::key) {
                     self.awaited = None;
@@ -644,6 +645,7 @@ impl App {
         self.items = items;
         let same = key.as_ref().and_then(|k| self.items.iter().position(|i| i.key == *k));
         self.selected = same.unwrap_or(self.selected.min(self.items.len().saturating_sub(1)));
+        self.refresh_chat();
         self.load_preview(same.is_some())
     }
 
@@ -759,7 +761,8 @@ impl App {
 
     /// Reads the end of the conversation, or the part around what is being looked at.
     fn load_messages(&mut self) -> Result<()> {
-        let around = self.preview.matches.get(self.preview.current).copied();
+        // You write at the end of a conversation, also when a search found something further up.
+        let around = self.preview.matches.get(self.preview.current).copied().filter(|_| !self.chatting());
         let row = self.current().and_then(|i| i.session.as_ref()).map(|s| s.row);
         // Asked before reading, so that what comes in between is read next time.
         let wanted = match row {
@@ -935,7 +938,7 @@ impl App {
     /// `page` is how many lines of conversation fit on the screen, `top` the first one shown.
     pub fn key(&mut self, key: KeyEvent, page: usize, top: usize) -> Result<Action> {
         // Typing must not take away an error that nobody had the time to read.
-        let typing = self.typing();
+        let typing = self.typing() && !(self.chatting() && key.code == KeyCode::Esc);
         self.notice.take_if(|n| !(typing && n.matters()));
         (self.follow, self.removing, self.awaited) = (false, false, None);
         self.opening = None;
@@ -1387,6 +1390,9 @@ impl App {
             return Action::None;
         }
         let found = self.found_projects();
+        if self.chatting() && self.scrolls_chat(code) {
+            return Action::None;
+        }
         match &mut self.dialog {
             Dialog::Stop { id, key, .. } => {
                 let (id, key) = (id.clone(), key.clone());
@@ -1537,7 +1543,11 @@ impl App {
                     if !text.trim().is_empty() {
                         line::join(drafts.entry(session.clone()).or_default(), &text);
                     }
+                    let was_chatting = self.chatting();
                     self.dialog = Dialog::None;
+                    if was_chatting && let Err(e) = self.leave_chat() {
+                        self.fail(format!("{e:#}"));
+                    }
                     let left = waited && self.leave_line(&session);
                     if !text.trim().is_empty() {
                         let kept = "Kept what you typed. Press r to go on with it.";
@@ -1552,8 +1562,14 @@ impl App {
                     }
                 }
                 Next::Send(answer) => {
-                    self.dialog = Dialog::None;
-                    return self.send(*answer);
+                    if !reply.go_on() {
+                        self.dialog = Dialog::None;
+                        return self.send(*answer);
+                    }
+                    self.scroll = None;
+                    let action = self.send(*answer);
+                    self.refresh_chat();
+                    return action;
                 }
             },
             Dialog::Comment { .. } => return self.comment_key(code, ctrl),
@@ -1931,7 +1947,12 @@ impl App {
                     reply.text = text;
                 }
                 self.dialog = Dialog::Reply(Box::new(reply));
-                self.say_why_it_waits();
+                self.refresh_chat();
+                if self.chatting()
+                    && let Err(e) = self.enter_chat()
+                {
+                    self.fail(format!("{e:#}"));
+                }
             }
             Err(e) => {
                 self.say(e.to_string());
@@ -1953,25 +1974,34 @@ impl App {
         self.drafts.len() + self.unanswered.len() + self.unstarted.len()
     }
 
-    /// Keeps a text for when you write to a conversation again.
+    /// Keeps a text for when you write to a conversation again. It goes back to the text field if
+    /// that is still open, before what you typed since.
     pub(super) fn keep(&mut self, session: &str, text: &str) {
+        if let Dialog::Reply(reply) = &mut self.dialog
+            && reply.is_open_to(session)
+        {
+            let since = std::mem::replace(&mut reply.text, text.to_string());
+            if !since.trim().is_empty() {
+                line::join(&mut reply.text, &since);
+            }
+            return;
+        }
         line::join(self.drafts.entry(session.into()).or_default(), text);
     }
 
     pub fn replied(&mut self, answer: reply::Answer, result: Result<()>) {
         self.sent_arrived(&answer.session, result.is_ok());
         if self.line_moved(&answer, &result) {
-            return;
+            return self.refresh_chat();
         }
         match result {
             Ok(()) => self.tell(Notice::done("Sent.")),
             Err(e) => {
-                if !answer.typed.is_empty() {
-                    let drafts = match answer.request() {
-                        None => &mut self.drafts,
-                        Some(_) => &mut self.unanswered,
-                    };
-                    line::join(drafts.entry(answer.session).or_default(), &answer.typed);
+                if answer.request().is_none() {
+                    self.keep(&answer.session, &answer.typed);
+                    self.answers_again(&answer);
+                } else if !answer.typed.is_empty() {
+                    line::join(self.unanswered.entry(answer.session).or_default(), &answer.typed);
                 }
                 self.notice = Some(Notice::error(format!("Not sent: {e:#}")));
             }

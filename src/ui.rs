@@ -25,6 +25,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[path = "ui_changes.rs"]
 mod changes;
+#[path = "ui_chat.rs"]
+mod chat;
 #[path = "ui_focus.rs"]
 mod focus;
 #[path = "ui_help.rs"]
@@ -340,6 +342,7 @@ fn footer(frame: &mut Frame, app: &App, area: Rect) {
             keys.extend([("tab", "project"), ("esc", "cancel")]);
             hints(&keys)
         }
+        (Dialog::Reply(reply), _) if app.chatting() => chat::keys(reply),
         (Dialog::Reply(reply), _) => reply::keys(reply),
         (Dialog::Discard { of, loss }, _) => {
             let mut keys = vec![("ctrl+x", "delete for good"), ("any other key", "keep it")];
@@ -843,6 +846,9 @@ fn tail(text: &str, width: usize) -> String {
 }
 
 fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
+    if app.chatting() {
+        return chat::draw(frame, app, view, area);
+    }
     match &mut app.dialog {
         Dialog::Help { top, below } => return help::draw(frame, top, below, area),
         dialog @ Dialog::Discard { .. } => return remove::draw(frame, dialog, area),
@@ -869,6 +875,10 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     if app.usage.is_some() && !app.reading {
         return usage_ui::detail(frame, app, area);
     }
+    conversation(frame, app, view, area);
+}
+
+fn conversation(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     let Some(item) = app.current() else { return };
     let width = area.width as usize;
 
@@ -928,6 +938,7 @@ fn right(frame: &mut Frame, app: &mut App, view: &mut View, area: Rect) {
     view.page = area.height as usize;
     let last = app.shown.rows.len().saturating_sub(view.page);
     if std::mem::take(&mut app.jump)
+        && !app.chatting()
         && let Some(line) = view.conversation.match_line
     {
         app.scroll = Some(line.saturating_sub(view.page / 3));
@@ -1179,8 +1190,13 @@ fn end(app: &App, item: &Item, width: usize, previous: Option<Role>) -> Vec<Line
         let away = item.agent.as_ref().is_some_and(|a| a.id.is_none());
         let here = item.agent.as_ref().is_some_and(crate::reply::can_answer);
         let what = match (here, away) {
+            (true, _) if app.chat().is_some_and(|c| !c.is_message()) => ["Type your answer below.", ""],
+            (true, _) if app.chatting() => ["Press esc, then r to answer it here.", ""],
             (true, _) => ["Press r to answer it here.", ""],
             (_, true) => ["It is open in another terminal.", "Go there to answer."],
+            _ if app.chatting() => {
+                ["Only Claude Code can show what it asks.", "Press esc, then c to open it."]
+            }
             _ => ["Only Claude Code can show what it asks.", "Press c to open it, and ctrl+z to return."],
         };
         // The hook does not carry other prompts, such as network access from the sandbox.
@@ -1200,10 +1216,10 @@ fn end(app: &App, item: &Item, width: usize, previous: Option<Role>) -> Vec<Line
         let boxed = Style::new().bg(t.broken).fg(t.broken_text);
         lines.push(Line::default());
         lines.push(filled("✕ It failed", width, bold(boxed.fg(t.failed))));
-        if agent.id.is_some() {
+        if agent.id.is_some() && !app.chatting() {
             lines.push(filled("Press l to read its logs.", width, boxed));
         }
-        if crate::reply::can_write(agent) {
+        if crate::reply::can_write(agent) && !app.chatting() {
             lines.push(filled("Press r to tell it what to do.", width, boxed));
         }
     }
